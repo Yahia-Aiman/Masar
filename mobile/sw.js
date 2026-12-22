@@ -1,5 +1,5 @@
 // Masar Mobile PWA Service Worker — Offline App Shell + Android Notifications
-const CACHE_NAME = 'masar-pwa-v11';
+const CACHE_NAME = 'masar-pwa-v12';
 const ALERTS_CACHE_NAME = 'masar-alerts-v1';
 const ALERTS_STATE_KEY = '/__masar_alerts_state.json';
 const ALERTS_SENT_KEY = '/__masar_alerts_sent.json';
@@ -22,7 +22,9 @@ const APP_SHELL = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => {})
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.allSettled(APP_SHELL.map((u) => cache.add(u)))
+    ).catch(() => {})
   );
   self.skipWaiting();
 });
@@ -70,7 +72,7 @@ self.addEventListener('fetch', (event) => {
           }
           return resp;
         })
-        .catch(() => caches.match(req))
+        .catch(async () => (await caches.match(req, { ignoreSearch: true })) || (await caches.match('./index.html')) || new Response('Offline', { status: 503 }))
     );
     return;
   }

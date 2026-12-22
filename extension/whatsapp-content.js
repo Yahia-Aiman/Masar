@@ -15,48 +15,59 @@ async function waBlobToB64(blobUrl) {
 }
 
 const capturedWaBlobs = new Set();
+const inFlightWaBlobs = new Set();
 window.addEventListener('message', (e) => {
   if (e.source !== window || !e.data || !e.data.__masarWaBlob || !e.data.blobUrl) return;
   const blobUrl = String(e.data.blobUrl);
-  if (capturedWaBlobs.has(blobUrl)) return;
-  capturedWaBlobs.add(blobUrl);
-  chrome.runtime.sendMessage({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {
-    if (!cfg || !cfg.autoSync) return;
-    const headerEl = document.querySelector('header [dir="auto"], header span[title]');
-    const activeGroup = (headerEl ? (headerEl.getAttribute('title') || headerEl.textContent) : '').trim();
-    const localGroups = (cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
-    const allowed = Array.from(new Set([...localGroups, ...(cfg.remoteWaGroups || [])])).map((g) => g.toLowerCase()).filter(Boolean);
-    if (!activeGroup || allowed.length === 0 || !allowed.some((g) => activeGroup.toLowerCase().includes(g))) return;
-
-    const pv = await waBlobToB64(blobUrl);
-    if (!pv) return;
-    if (e.data.mime === 'application/octet-stream' && !pv.isPdfMagic) return;
-    let fname = String(e.data.name || '').trim();
-    if (!fname) {
-      const pdfRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.pdf)/gi;
-      const nodes = Array.from(document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out')).slice(-12);
-      for (let i = nodes.length - 1; i >= 0; i--) {
-        const m = String(nodes[i].innerText || '').match(pdfRe);
-        if (m && m.length) { fname = m[m.length - 1].trim(); break; }
+  if (capturedWaBlobs.has(blobUrl) || inFlightWaBlobs.has(blobUrl)) return;
+  inFlightWaBlobs.add(blobUrl);
+  safeWaSend({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {
+    try {
+      if (!cfg || !cfg.autoSync) { inFlightWaBlobs.delete(blobUrl); return; }
+      const headerEl = document.querySelector('header [dir="auto"], header span[title]');
+      const activeGroup = (headerEl ? (headerEl.getAttribute('title') || headerEl.textContent) : '').trim();
+      const localGroups = (cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
+      const allowed = Array.from(new Set([...localGroups, ...(cfg.remoteWaGroups || [])])).map((g) => g.toLowerCase()).filter(Boolean);
+      if (!activeGroup || allowed.length === 0 || !allowed.some((g) => activeGroup.toLowerCase().includes(g))) {
+        inFlightWaBlobs.delete(blobUrl); return;
       }
-      if (!fname) fname = pv.isPdfMagic ? ('ملف_واتساب_' + Date.now() + '.pdf') : ('صورة_واتساب_' + Date.now() + '.jpg');
-    }
-    chrome.runtime.sendMessage({
-      type: 'MASAR_PUSH_SYNC',
-      sourceType: 'whatsapp',
-      sourceName: activeGroup,
-      activeCourse: activeGroup,
-      confirmedCoursesOnly: true,
-      courses: [],
-      items: [{
+
+      const pv = await waBlobToB64(blobUrl);
+      if (!pv || (e.data.mime === 'application/octet-stream' && !pv.isPdfMagic)) {
+        inFlightWaBlobs.delete(blobUrl); return;
+      }
+      let fname = String(e.data.name || '').trim();
+      if (!fname) {
+        const pdfRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.pdf)/gi;
+        const nodes = Array.from(document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out')).slice(-12);
+        for (let i = nodes.length - 1; i >= 0; i--) {
+          const m = String(nodes[i].innerText || '').match(pdfRe);
+          if (m && m.length) { fname = m[m.length - 1].trim(); break; }
+        }
+        if (!fname) fname = pv.isPdfMagic ? ('ملف_واتساب_' + Date.now() + '.pdf') : ('صورة_واتساب_' + Date.now() + '.jpg');
+      }
+      safeWaSend({
+        type: 'MASAR_PUSH_SYNC',
+        sourceType: 'whatsapp',
         sourceName: activeGroup,
-        courseGuess: activeGroup,
-        rawText: 'ملف من واتساب: ' + fname,
-        attachmentUrls: [],
-        mediaFiles: [{ name: fname, base64Data: pv.b64, mimeType: pv.mime }],
-      }],
-      force: true,
-    });
+        activeCourse: activeGroup,
+        confirmedCoursesOnly: true,
+        courses: [],
+        items: [{
+          sourceName: activeGroup,
+          courseGuess: activeGroup,
+          rawText: 'ملف من واتساب: ' + fname,
+          attachmentUrls: [],
+          mediaFiles: [{ name: fname, base64Data: pv.b64, mimeType: pv.mime }],
+        }],
+        force: true,
+      }, (resp) => {
+        inFlightWaBlobs.delete(blobUrl);
+        if (resp && resp.ok) capturedWaBlobs.add(blobUrl);
+      });
+    } catch {
+      inFlightWaBlobs.delete(blobUrl);
+    }
   });
 });
 
@@ -130,8 +141,10 @@ function safeWaSend(payload, cb) {
 }
 
 function scheduleWaAutoSync() {
+  if (document.hidden) return;
   if (waTimer) clearTimeout(waTimer);
   waTimer = setTimeout(() => {
+    if (document.hidden) return;
     safeWaSend({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {
       if (!cfg || !cfg.autoSync) return;
       const localGroups = (cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);

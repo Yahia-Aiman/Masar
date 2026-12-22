@@ -69,6 +69,8 @@ async function fetchAttachmentPreviewB64(rawUrl, fileName) {
     try {
       const resp = await fetch(cand, { credentials: 'include' });
       if (!resp.ok) continue;
+      const clLen = Number(resp.headers.get('content-length') || 0);
+      if (clLen > 10500000) continue;
       const ctype = String(resp.headers.get('content-type') || '').toLowerCase();
       if (ctype.includes('text/html')) continue;
       const blob = await resp.blob();
@@ -170,28 +172,33 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
 
-      // Enrich Teams post PDF/image attachments with inline preview bytes (up to 8 files, <= 10 MB each)
+      // Enrich Teams post PDF/image attachments with inline preview bytes (capped at 14 MB total)
       if ((msg.sourceType || 'teams') === 'teams' && filteredItems.length > 0) {
         let enrichLeft = 8;
+        let totalPvB64 = 0;
+        const MAX_TOTAL_B64 = 14000000;
         for (const it of filteredItems) {
-          if (enrichLeft <= 0) break;
+          if (enrichLeft <= 0 || totalPvB64 >= MAX_TOTAL_B64) break;
           const metas = Array.isArray(it.attachmentMeta) ? it.attachmentMeta.map((m) => ({ ...m })) : [];
           const seenMetaUrls = new Set(metas.map((m) => String(m.url || '').toLowerCase()).filter(Boolean));
           for (const rawU of (Array.isArray(it.attachmentUrls) ? it.attachmentUrls : [])) {
             const uStr = String(rawU || '').trim();
             if (uStr && !seenMetaUrls.has(uStr.toLowerCase()) && /\.(pdf|png|jpe?g|webp)(\?|$|#)/i.test(uStr)) {
-              const nmGuess = decodeURIComponent((uStr.split('/').pop() || 'file.pdf').split('?')[0]).slice(0, 140);
+              let nmGuess = (uStr.split('/').pop() || 'file.pdf').split('?')[0];
+              try { nmGuess = decodeURIComponent(nmGuess); } catch {}
+              nmGuess = nmGuess.slice(0, 140);
               metas.push({ url: uStr, name: nmGuess });
               seenMetaUrls.add(uStr.toLowerCase());
             }
           }
           for (const m of metas) {
-            if (enrichLeft <= 0) break;
+            if (enrichLeft <= 0 || totalPvB64 >= MAX_TOTAL_B64) break;
             if (!m || m.base64Data || !m.url) continue;
             const pv = await fetchAttachmentPreviewB64(m.url, m.name);
-            if (pv) {
+            if (pv && (totalPvB64 + pv.base64Data.length) <= MAX_TOTAL_B64) {
               m.base64Data = pv.base64Data;
               m.mimeType = pv.mimeType;
+              totalPvB64 += pv.base64Data.length;
               enrichLeft--;
             }
           }
@@ -237,7 +244,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (shouldSendPageText && pageHash) sentSet.add(pageHash);
 
         await chrome.storage.local.set({
-          sentHashes: Array.from(sentSet).slice(-600),
+          sentHashes: Array.from(sentSet).slice(-4000),
           lastSyncAt: new Date().toISOString(),
         });
 

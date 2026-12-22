@@ -14,6 +14,8 @@ Zero-dependency Python 3 stdlib local server:
 import base64
 import datetime
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import mimetypes
 import os
 import re
@@ -63,6 +65,14 @@ PENDING_TRAY_NOTIFICATIONS = []
 PENDING_UI_NOTIFICATIONS = []
 SERVER_INSTANCE = None
 SYNC_VERSION = 1
+DB_MUTATION_SEQ = 0
+
+_LOG_HANDLER = RotatingFileHandler(DATA_DIR / "masar.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+_LOG_HANDLER.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+LOGGER = logging.getLogger("masar")
+LOGGER.setLevel(logging.INFO)
+if not LOGGER.handlers:
+    LOGGER.addHandler(_LOG_HANDLER)
 
 COURSE_COLORS = [
     "#c099ff",  # Computer Systems (Violet)
@@ -244,28 +254,98 @@ def load_db() -> dict:
             db = default_db()
             save_db(db)
             return db
-        try:
-            raw = json.loads(DB_PATH.read_text(encoding="utf-8"))
-            return normalize_db(raw)
-        except Exception:
-            # Backup corrupted file and start fresh
+        raw_text = None
+        last_perm = None
+        for attempt in range(3):
             try:
-                shutil.copy2(DB_PATH, DATA_DIR / f"masar_db_corrupt_{int(time.time())}.json")
-            except Exception:
-                pass
+                raw_text = DB_PATH.read_text(encoding="utf-8")
+                break
+            except PermissionError as pe:
+                last_perm = pe
+                time.sleep(0.15 * (attempt + 1))
+        if raw_text is None:
+            LOGGER.error("DB file temporarily locked/unreadable: %s", last_perm)
+            raise last_perm if last_perm else PermissionError("Database file unreadable")
+        try:
+            raw = json.loads(raw_text)
+            return normalize_db(raw)
+        except json.JSONDecodeError as je:
+            LOGGER.error("Corrupted DB JSON: %s", je)
+            backup_path = DATA_DIR / f"masar_db_corrupt_{int(time.time())}.json"
+            shutil.copy2(DB_PATH, backup_path)
             db = default_db()
             save_db(db)
             return db
 
 
 def save_db(db: dict, trigger_cloud: bool = True) -> None:
+    global DB_MUTATION_SEQ
     with DB_LOCK:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = DATA_DIR / "masar_db.json.tmp"
-        tmp.write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, DB_PATH)
+        tmp = DATA_DIR / f"masar_db.{os.getpid()}.{threading.get_ident()}.tmp"
+        payload = json.dumps(db, ensure_ascii=False, indent=2)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        last_err = None
+        for attempt in range(4):
+            try:
+                os.replace(tmp, DB_PATH)
+                last_err = None
+                break
+            except PermissionError as pe:
+                last_err = pe
+                time.sleep(0.1 * (attempt + 1))
+        if last_err is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise last_err
+        DB_MUTATION_SEQ += 1
     if trigger_cloud:
         CLOUD_SYNC_EVENT.set()
+
+
+def cleanup_orphan_files(db: dict, files_dir: Path, max_age_days: int = 7) -> dict:
+    """Safely deletes unreferenced local files older than max_age_days, preserving task-referenced files & lastSchedulePdfId."""
+    referenced = set()
+    for t in (db.get("tasks") or []):
+        for a in (t.get("attachments") or []):
+            fid = str(a.get("localFileId") or "").strip()
+            if fid:
+                referenced.add(fid)
+    last_pdf_id = str((db.get("settings") or {}).get("lastSchedulePdfId") or "").strip()
+    if last_pdf_id:
+        referenced.add(last_pdf_id)
+
+    cutoff = time.time() - max(0, int(max_age_days)) * 86400
+    files_meta = db.get("filesMeta") or {}
+    deleted_count = 0
+    freed_bytes = 0
+    for fid in list(files_meta.keys()):
+        if fid in referenced:
+            continue
+        meta = files_meta.get(fid) or {}
+        stored = str(meta.get("storedFileName") or "").strip()
+        if not stored:
+            continue
+        fpath = files_dir / stored
+        if not fpath.exists():
+            del files_meta[fid]
+            deleted_count += 1
+            continue
+        try:
+            st = fpath.stat()
+            if st.st_mtime < cutoff:
+                fpath.unlink()
+                freed_bytes += st.st_size
+                del files_meta[fid]
+                deleted_count += 1
+        except Exception as exc:
+            LOGGER.warning("Failed removing orphan file %s: %s", stored, exc)
+    return {"deletedCount": deleted_count, "freedBytes": freed_bytes}
 
 
 def write_mobile_firebase_config(cfg: dict) -> None:
@@ -287,7 +367,7 @@ def write_mobile_firebase_config(cfg: dict) -> None:
 
 
 def run_cloud_sync_once() -> dict:
-    """Executes one thread-safe bidirectional Firebase Firestore sync cycle."""
+    """Executes one thread-safe bidirectional Firebase Firestore sync cycle with lost-update protection."""
     global SYNC_VERSION
     with CLOUD_SYNC_LOCK:
         with DB_LOCK:
@@ -296,35 +376,72 @@ def run_cloud_sync_once() -> dict:
             rtok = str(DB["settings"].get("firebaseRefreshToken") or "").strip()
             if not (cfg.get("apiKey") and cfg.get("projectId") and uid and rtok):
                 return {"ok": False, "skipped": True, "error": "غير مسجل الدخول في Firebase"}
+            seq_before = DB_MUTATION_SEQ
+            uid_before = uid
+            rtok_before = rtok
             db_copy = json.loads(json.dumps(DB, ensure_ascii=False))
 
         try:
             res = firebase_sync.perform_bidirectional_sync(db_copy, FILES_DIR)
         except Exception as e:
             err_msg = str(e)[:260]
+            LOGGER.warning("Cloud sync failed: %s", err_msg)
             with DB_LOCK:
-                DB["settings"]["lastCloudSyncError"] = err_msg
-                save_db(DB, trigger_cloud=False)
+                if DB["settings"].get("lastCloudSyncError") != err_msg:
+                    DB["settings"]["lastCloudSyncError"] = err_msg
+                    save_db(DB, trigger_cloud=False)
             return {"ok": False, "error": err_msg}
 
         if not res.get("ok"):
+            err_msg = str(res.get("error") or "")[:260]
+            if err_msg:
+                LOGGER.warning("Cloud sync aborted: %s", err_msg)
+                with DB_LOCK:
+                    if DB["settings"].get("lastCloudSyncError") != err_msg:
+                        DB["settings"]["lastCloudSyncError"] = err_msg
+                        save_db(DB, trigger_cloud=False)
             return res
 
+        need_resync = False
         with DB_LOCK:
+            if (
+                str(DB["settings"].get("firebaseUid") or "").strip() != uid_before
+                or str(DB["settings"].get("firebaseRefreshToken") or "").strip() != rtok_before
+            ):
+                return {"ok": False, "aborted": True, "error": "Cloud account changed during sync"}
             merged = res["mergedDb"]
+            if DB_MUTATION_SEQ != seq_before:
+                remerged, extra_pulled, need_resync = firebase_sync.merge_cloud_into_local(
+                    DB, firebase_sync.build_cloud_snapshot(merged)
+                )
+                merged = remerged
+                res["pulled"] = int(res.get("pulled", 0)) + extra_pulled
+
             DB["semesters"] = merged["semesters"]
             DB["courses"] = merged["courses"]
             DB["tasks"] = merged["tasks"]
             DB["deletedIds"] = merged.get("deletedIds") or {}
-            DB["cloudSyncedFileIds"] = merged.get("cloudSyncedFileIds") or []
+            DB["cloudSyncedFileIds"] = list(dict.fromkeys([*(DB.get("cloudSyncedFileIds") or []), *(merged.get("cloudSyncedFileIds") or [])]))
             for k in firebase_sync.SYNCABLE_SETTINGS_KEYS:
                 if k in merged["settings"]:
                     DB["settings"][k] = merged["settings"][k]
+
+            prev_err = DB["settings"].get("lastCloudSyncError", "")
             DB["settings"]["lastCloudSyncAt"] = res["syncedAt"]
             DB["settings"]["lastCloudSyncError"] = ""
-            if res.get("pulled", 0) > 0:
+            rotated_rtok = str(res.get("rotatedRefreshToken") or "").strip()
+            if rotated_rtok:
+                DB["settings"]["firebaseRefreshToken"] = rotated_rtok
+
+            pulled_n = int(res.get("pulled", 0))
+            files_n = int(res.get("filesUploaded", 0))
+            if pulled_n > 0:
                 SYNC_VERSION += 1
-            save_db(DB, trigger_cloud=False)
+            if pulled_n > 0 or files_n > 0 or rotated_rtok or prev_err:
+                save_db(DB, trigger_cloud=False)
+
+        if need_resync:
+            CLOUD_SYNC_EVENT.set()
 
         return {
             "ok": True,
@@ -336,18 +453,19 @@ def run_cloud_sync_once() -> dict:
 
 
 def cloud_sync_worker_loop():
-    """Background daemon that syncs PC <-> Firebase Firestore on local writes (2s debounce) & polls every 20s."""
+    """Background daemon that syncs PC <-> Firebase Firestore on local writes (1.5s debounce) & polls every 60s when idle."""
     time.sleep(3)
     while True:
         try:
-            triggered = CLOUD_SYNC_EVENT.wait(timeout=20)
+            triggered = CLOUD_SYNC_EVENT.wait(timeout=60)
             if triggered:
                 CLOUD_SYNC_EVENT.clear()
                 time.sleep(1.5)
                 CLOUD_SYNC_EVENT.clear()
             run_cloud_sync_once()
-        except Exception:
-            time.sleep(5)
+        except Exception as exc:
+            LOGGER.exception("cloud_sync_worker_loop error: %s", exc)
+            time.sleep(10)
 
 
 def has_warm_hosting_token() -> bool:
@@ -1485,13 +1603,13 @@ def ingest_synced_payload(payload: dict) -> dict:
 
 
 def telegram_polling_loop():
-    """Polls Telegram Bot getUpdates locally (works on localhost without any public webhook!)."""
-    offset = 0
+    """Polls Telegram Bot getUpdates locally (persists offset, logs errors, handles duplicate replies accurately)."""
     while True:
         try:
             with DB_LOCK:
                 token = str(DB["settings"].get("telegramBotToken") or "").strip()
                 saved_chat = str(DB["settings"].get("telegramChatId") or "").strip()
+                offset = int(DB["settings"].get("telegramUpdateOffset") or 0)
             if not token or len(token) < 15:
                 time.sleep(6)
                 continue
@@ -1504,51 +1622,63 @@ def telegram_polling_loop():
                 time.sleep(5)
                 continue
 
+            new_offset = offset
             for upd in data.get("result") or []:
-                offset = max(offset, int(upd.get("update_id", 0)) + 1)
-                msg = upd.get("message") or {}
-                chat_id = str((msg.get("chat") or {}).get("id") or "")
-                text = str(msg.get("text") or msg.get("caption") or "").strip()
-                if not chat_id or not text:
-                    continue
+                new_offset = max(new_offset, int(upd.get("update_id", 0)) + 1)
+                try:
+                    msg = upd.get("message") or {}
+                    chat_id = str((msg.get("chat") or {}).get("id") or "")
+                    text = str(msg.get("text") or msg.get("caption") or "").strip()
+                    if not chat_id or not text:
+                        continue
 
-                if text == "/start":
-                    if not saved_chat:
-                        with DB_LOCK:
-                            DB["settings"]["telegramChatId"] = chat_id
-                            DB["settings"]["telegramEnabled"] = True
-                            save_db(DB)
-                            saved_chat = chat_id
-                    send_telegram_direct(
-                        token,
-                        chat_id,
-                        f"مسار ✅ تم ربط حسابك تلقائيًا!\nChat ID: {chat_id}\nحوّل أي إعلان من واتساب هنا وسأضيفه لبرنامج مسار على جهازك تلقائيًا.",
-                    )
-                    continue
+                    if text.startswith("/start"):
+                        if not saved_chat:
+                            with DB_LOCK:
+                                DB["settings"]["telegramChatId"] = chat_id
+                                DB["settings"]["telegramEnabled"] = True
+                                save_db(DB)
+                                saved_chat = chat_id
+                        if chat_id == saved_chat:
+                            send_telegram_direct(
+                                token,
+                                chat_id,
+                                f"مسار ✅ تم ربط حسابك تلقائيًا!\nChat ID: {chat_id}\nحوّل أي إعلان من واتساب هنا وسأضيفه لبرنامج مسار على جهازك تلقائيًا.",
+                            )
+                        continue
 
-                if saved_chat and chat_id != saved_chat:
-                    continue
+                    if saved_chat and chat_id != saved_chat:
+                        continue
 
-                res = ingest_synced_payload({
-                    "sourceType": "telegram",
-                    "sourceName": "تحويل تليجرام",
-                    "items": [{"rawText": text, "sourceName": "Telegram Forward", "courseGuess": ""}],
-                    "confirmedCoursesOnly": False,
-                })
-                if res["accepted"] > 0:
-                    send_telegram_direct(token, chat_id, f"مسار ✓ تم سحب وإضافة {res['accepted']} موعد/مهمة إلى جدولك وتفعيل التذكيرات!")
-                else:
-                    send_telegram_direct(token, chat_id, "مسار: لم تبدُ هذه الرسالة كواجب أو امتحان أو موعد دراسي.")
-        except Exception:
-            time.sleep(5)
+                    res = ingest_synced_payload({
+                        "sourceType": "telegram",
+                        "sourceName": "تحويل تليجرام",
+                        "items": [{"rawText": text, "sourceName": "Telegram Forward", "courseGuess": ""}],
+                        "confirmedCoursesOnly": False,
+                    })
+                    if res["accepted"] > 0:
+                        send_telegram_direct(token, chat_id, f"مسار ✓ تم سحب وإضافة {res['accepted']} موعد/مهمة إلى جدولك وتفعيل التذكيرات!")
+                    elif res.get("duplicateCount", 0) > 0:
+                        send_telegram_direct(token, chat_id, "مسار: هذه المهمة مضافة مسبقاً في جدولك ✓")
+                    else:
+                        send_telegram_direct(token, chat_id, "مسار: لم تبدُ هذه الرسالة كواجب أو امتحان أو موعد دراسي.")
+                except Exception as uexc:
+                    LOGGER.warning("Telegram update handling error: %s", uexc)
+            if new_offset != offset:
+                with DB_LOCK:
+                    DB["settings"]["telegramUpdateOffset"] = new_offset
+                    save_db(DB, trigger_cloud=False)
+        except Exception as exc:
+            LOGGER.warning("telegram_polling_loop error: %s", str(exc)[:180])
+            time.sleep(8)
 
 
 def reminder_worker_loop():
     while True:
         try:
             run_reminder_tick()
-        except Exception:
-            pass
+        except Exception as exc:
+            LOGGER.exception("reminder_worker_loop error: %s", exc)
         time.sleep(20)
 
 
@@ -1776,6 +1906,16 @@ class MasarHandler(BaseHTTPRequestHandler):
         return json.loads(raw.decode("utf-8"))
 
     def do_GET(self):
+        try:
+            self._handle_get()
+        except Exception:
+            LOGGER.exception("Unhandled error in do_GET %s", self.path)
+            try:
+                self._send_json({"error": "Internal server error"}, 500)
+            except Exception:
+                pass
+
+    def _handle_get(self):
         parsed = urlparse(self.path)
         p = parsed.path
 
@@ -2076,6 +2216,17 @@ if (!cfg.apiKey || !cfg.projectId) {{
             self._send_json({"error": "UI missing"}, 404)
 
     def do_POST(self):
+        try:
+            self._handle_post()
+        except Exception:
+            LOGGER.exception("Unhandled error in do_POST %s", self.path)
+            try:
+                self._send_json({"error": "Internal server error"}, 500)
+            except Exception:
+                pass
+
+    def _handle_post(self):
+        global SYNC_VERSION
         parsed = urlparse(self.path)
         p = parsed.path
         try:
@@ -2393,7 +2544,6 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 return
             fid = f"f_{secrets.token_hex(10)}"
             stored = f"{fid}.pdf"
-            (FILES_DIR / stored).write_bytes(raw_bytes)
             now = iso_now()
             meta = {
                 "id": fid,
@@ -2404,17 +2554,24 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 "uploadedAt": now,
             }
             with DB_LOCK:
-                DB["filesMeta"][fid] = meta
-                DB["settings"]["lastSchedulePdfId"] = fid
-                DB["settings"]["lastSchedulePdfName"] = file_name
                 sem_id = DB["settings"]["activeSemesterId"]
                 sem_courses = [c for c in DB["courses"] if c.get("semesterId") == sem_id]
                 api_key = str(DB["settings"].get("geminiApiKey") or "").strip()
-                save_db(DB, trigger_cloud=False)
-            parsed = pdf_schedule_parser.extract_schedule_from_pdf_bytes(raw_bytes, sem_courses, api_key)
+            try:
+                parsed = pdf_schedule_parser.extract_schedule_from_pdf_bytes(raw_bytes, sem_courses, api_key)
+            except Exception as exc:
+                LOGGER.exception("parse-pdf failed: %s", exc)
+                self._send_json({"error": "تعذّر تحليل ملف الـ PDF."}, 422)
+                return
             if not parsed.get("ok"):
                 self._send_json({"error": parsed.get("error") or "تعذّر قراءة جدول الامتحانات من الملف"}, 422)
                 return
+            (FILES_DIR / stored).write_bytes(raw_bytes)
+            with DB_LOCK:
+                DB["filesMeta"][fid] = meta
+                DB["settings"]["lastSchedulePdfId"] = fid
+                DB["settings"]["lastSchedulePdfName"] = file_name
+                save_db(DB, trigger_cloud=False)
             self._send_json({"ok": True, "fileId": fid, "fileName": file_name, **parsed})
             return
 
@@ -2451,7 +2608,6 @@ if (!cfg.apiKey || !cfg.projectId) {{
             return
 
         if p == "/api/schedule/import-exams":
-            global SYNC_VERSION
             fid = str(body.get("fileId") or "").strip()
             file_name = str(body.get("fileName") or "جدول الفاينال.pdf").strip()[:160]
             raw_exams = body.get("exams") or []
@@ -2660,7 +2816,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 restored = normalize_db(incoming)
                 DB.clear()
                 DB.update(restored)
+                SYNC_VERSION += 1
                 save_db(DB)
+            ensure_sync_token_and_extension()
             self._send_json({"ok": True})
             return
 
@@ -2698,6 +2856,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 DB["settings"]["firebaseRefreshToken"] = rtok
                 DB["settings"]["lastCloudSyncError"] = ""
                 auto_deploy_on = bool(DB["settings"].get("autoDeployWeb", True))
+                SYNC_VERSION += 1
                 save_db(DB, trigger_cloud=False)
             if hosting_tok:
                 cache_hosting_token(hosting_tok)
@@ -2730,6 +2889,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 DB["settings"]["firebaseEmail"] = ""
                 DB["settings"]["firebaseRefreshToken"] = ""
                 DB["settings"]["lastCloudSyncError"] = ""
+                SYNC_VERSION += 1
                 save_db(DB, trigger_cloud=False)
             self._send_json({"ok": True})
             return

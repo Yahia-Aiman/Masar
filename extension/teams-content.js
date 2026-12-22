@@ -98,8 +98,10 @@ function safeSendExtMsg(payload, cb) {
 }
 
 function scheduleTeamsAutoSync() {
+  if (document.hidden) return;
   if (autoTimer) clearTimeout(autoTimer);
   autoTimer = setTimeout(() => {
+    if (document.hidden) return;
     safeSendExtMsg({ type: 'MASAR_GET_CONFIG' }, (cfg) => {
       if (!cfg || !cfg.autoSync) return;
       const confirmed = Array.isArray(cfg.confirmedCourses) ? cfg.confirmedCourses : [];

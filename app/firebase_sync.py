@@ -23,7 +23,13 @@ SECURE_TOKEN_URL = "https://securetoken.googleapis.com/v1/token"
 FIRESTORE_BASE = "https://firestore.googleapis.com/v1"
 
 SYNC_STATE_LOCK = threading.Lock()
-_CACHED_ID_TOKEN = {"token": "", "expiresAt": 0.0, "refreshToken": ""}
+_CACHED_ID_TOKEN = {"token": "", "expiresAt": 0.0, "refreshToken": "", "rotatedRefreshToken": ""}
+_OVERSIZED_FILE_IDS = set()
+
+# Local-only or truncated task fields excluded from cloud snapshot equality & payload size
+LOCAL_ONLY_TASK_FIELDS = ("studyBlocks", "sentReminderKeys", "seenHashes")
+COMPARE_IGNORE_FIELDS = ("originalMessage", "studyBlocks", "sentReminderKeys", "seenHashes", "contentHash")
+MAX_CLOUD_FILE_BYTES = 600_000
 
 # Settings keys safe to sync bidirectionally between PC and Mobile
 SYNCABLE_SETTINGS_KEYS = (
@@ -84,6 +90,7 @@ def exchange_refresh_token(api_key: str, refresh_token: str, force: bool = False
         data = json.loads(resp.read().decode("utf-8"))
 
     id_token = str(data.get("id_token") or "")
+    rotated_rtok = str(data.get("refresh_token") or "").strip()
     expires_in = int(data.get("expires_in") or 3600)
     if not id_token:
         raise RuntimeError("Firebase did not return an id_token")
@@ -91,7 +98,8 @@ def exchange_refresh_token(api_key: str, refresh_token: str, force: bool = False
     with SYNC_STATE_LOCK:
         _CACHED_ID_TOKEN["token"] = id_token
         _CACHED_ID_TOKEN["expiresAt"] = now + expires_in
-        _CACHED_ID_TOKEN["refreshToken"] = refresh_token
+        _CACHED_ID_TOKEN["refreshToken"] = rotated_rtok or refresh_token
+        _CACHED_ID_TOKEN["rotatedRefreshToken"] = rotated_rtok if (rotated_rtok and rotated_rtok != refresh_token) else ""
     return id_token
 
 
@@ -121,9 +129,11 @@ def firestore_get_doc(project_id: str, doc_path: str, id_token: str):
         raise RuntimeError(f"Firestore GET {e.code}: {detail}")
 
 
-def firestore_patch_doc(project_id: str, doc_path: str, id_token: str, fields: dict) -> dict:
-    """Writes/overwrites a Firestore document via PATCH."""
+def firestore_patch_doc(project_id: str, doc_path: str, id_token: str, fields: dict, update_time: str = "") -> dict:
+    """Writes/overwrites a Firestore document via PATCH (optional optimistic concurrency precondition)."""
     url = _firestore_doc_url(project_id, doc_path)
+    if update_time:
+        url += f"?currentDocument.updateTime={urllib.parse.quote(update_time, safe='')}"
     body = json.dumps({"fields": fields}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -152,7 +162,9 @@ def build_cloud_snapshot(db: dict) -> dict:
     compact_tasks = []
     for t in (db.get("tasks") or []):
         ct = dict(t)
-        # Trim large raw Teams scrape blobs so document stays compact & fast on mobile
+        # Strip heavy local-only caches/timelines so document stays compact & well under Firestore 1 MiB limit
+        for lf in LOCAL_ONLY_TASK_FIELDS:
+            ct.pop(lf, None)
         if ct.get("originalMessage") and len(str(ct["originalMessage"])) > 1200:
             ct["originalMessage"] = str(ct["originalMessage"])[:1200]
         compact_tasks.append(ct)
@@ -166,6 +178,10 @@ def build_cloud_snapshot(db: dict) -> dict:
         "tasks": compact_tasks,
         "deletedIds": dict(db.get("deletedIds") or {}),
     }
+
+
+def _strip_compare_fields(obj: dict) -> dict:
+    return {k: v for k, v in obj.items() if k not in COMPARE_IGNORE_FIELDS}
 
 
 def _merge_collection_by_id(local_list: list, cloud_list: list, deleted_ids: dict) -> tuple:
@@ -204,17 +220,14 @@ def _merge_collection_by_id(local_list: list, cloud_list: list, deleted_ids: dic
             if cld_ts > loc_ts + 0.5:
                 # Cloud (Mobile) is newer -> accept cloud but preserve local-only metadata if missing
                 winner = dict(cld)
-                if loc.get("originalMessage") and not winner.get("originalMessage"):
-                    winner["originalMessage"] = loc["originalMessage"]
-                if loc.get("contentHash") and not winner.get("contentHash"):
-                    winner["contentHash"] = loc["contentHash"]
-                if loc.get("seenHashes") and not winner.get("seenHashes"):
-                    winner["seenHashes"] = loc["seenHashes"]
+                for lf in ("originalMessage", "contentHash", "seenHashes", "studyBlocks", "sentReminderKeys"):
+                    if loc.get(lf) and not winner.get(lf):
+                        winner[lf] = loc[lf]
                 merged.append(winner)
                 pulled += 1
             else:
                 merged.append(loc)
-                if loc_ts > cld_ts + 0.5 or json.dumps(loc, sort_keys=True) != json.dumps(cld, sort_keys=True):
+                if loc_ts > cld_ts + 0.5 or json.dumps(_strip_compare_fields(loc), sort_keys=True) != json.dumps(_strip_compare_fields(cld), sort_keys=True):
                     local_newer = True
 
     return merged, pulled, local_newer
@@ -270,7 +283,7 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     merged_db["deletedIds"] = merged_del
 
     pulled_total = p1 + p2 + p3 + pulled_settings
-    need_push = bool(n1 or n2 or n3 or (len(merged_del) != len(cloud_snap.get("deletedIds") or {})) or (loc_set_ts > cld_set_ts + 0.5))
+    need_push = bool(n1 or n2 or n3 or (merged_del != (cloud_snap.get("deletedIds") or {})) or (loc_set_ts > cld_set_ts + 0.5))
     return merged_db, pulled_total, need_push
 
 
@@ -287,9 +300,8 @@ def sync_small_local_files(project_id: str, uid: str, id_token: str, db: dict, f
             if fid:
                 referenced_ids.add(fid)
 
-    for fid in list(referenced_ids)[:25]:
-        if fid in synced_set:
-            continue
+    pending = [fid for fid in referenced_ids if fid not in synced_set and fid not in _OVERSIZED_FILE_IDS]
+    for fid in pending[:25]:
         meta = files_meta.get(fid)
         if not meta:
             continue
@@ -298,8 +310,12 @@ def sync_small_local_files(project_id: str, uid: str, id_token: str, db: dict, f
         if not fpath.exists() or not fpath.is_file():
             continue
         try:
+            if fpath.stat().st_size > MAX_CLOUD_FILE_BYTES:
+                _OVERSIZED_FILE_IDS.add(fid)
+                continue
             raw = fpath.read_bytes()
-            if len(raw) > 650_000:
+            if len(raw) > MAX_CLOUD_FILE_BYTES:
+                _OVERSIZED_FILE_IDS.add(fid)
                 continue
             b64 = base64.b64encode(raw).decode("ascii")
             firestore_patch_doc(
@@ -339,16 +355,27 @@ def perform_bidirectional_sync(db: dict, files_dir: Path) -> dict:
     id_token = exchange_refresh_token(api_key, refresh_token)
     doc_path = f"users/{uid}/masar/state"
 
+    def _with_401_retry(fn):
+        nonlocal id_token
+        try:
+            return fn(id_token)
+        except Exception as e:
+            if "401" in str(e) or "UNAUTHENTICATED" in str(e):
+                id_token = exchange_refresh_token(api_key, refresh_token, force=True)
+                return fn(id_token)
+            raise
+
     # 1. Pull cloud state
-    remote_doc = firestore_get_doc(project_id, doc_path, id_token)
+    remote_doc = _with_401_retry(lambda tok: firestore_get_doc(project_id, doc_path, tok))
+    remote_update_time = str((remote_doc or {}).get("updateTime") or "")
     cloud_snap = None
     if remote_doc and isinstance(remote_doc.get("fields"), dict):
         pj = ((remote_doc["fields"].get("payloadJson") or {}).get("stringValue")) or ""
         if pj:
             try:
                 cloud_snap = json.loads(pj)
-            except Exception:
-                cloud_snap = None
+            except Exception as exc:
+                return {"ok": False, "error": f"بيانات السحابة تالفة ({str(exc)[:120]}) — تم إلغاء الكتابة لحماية النسخة السحابية."}
 
     # 2. Merge cloud & local
     if cloud_snap is None:
@@ -358,26 +385,49 @@ def perform_bidirectional_sync(db: dict, files_dir: Path) -> dict:
     else:
         merged_db, pulled, need_push = merge_cloud_into_local(db, cloud_snap)
 
-    # 3. Push merged snapshot if local had newer items or cloud was empty
+    # 3. Push merged snapshot with optimistic concurrency precondition if local had newer items or cloud was empty
     pushed = False
     now_iso = utc_now_iso()
     if need_push:
         snap = build_cloud_snapshot(merged_db)
         snap["updatedAt"] = now_iso
-        firestore_patch_doc(
-            project_id,
-            doc_path,
-            id_token,
-            {
-                "payloadJson": {"stringValue": json.dumps(snap, ensure_ascii=False)},
-                "updatedAt": {"stringValue": now_iso},
-                "deviceName": {"stringValue": "Masar Desktop (PC)"},
-            },
-        )
+        fields = {
+            "payloadJson": {"stringValue": json.dumps(snap, ensure_ascii=False)},
+            "updatedAt": {"stringValue": now_iso},
+            "deviceName": {"stringValue": "Masar Desktop (PC)"},
+        }
+        try:
+            _with_401_retry(lambda tok: firestore_patch_doc(project_id, doc_path, tok, fields, update_time=remote_update_time))
+        except Exception as pe:
+            if "412" in str(pe) or "FAILED_PRECONDITION" in str(pe):
+                remote_doc2 = _with_401_retry(lambda tok: firestore_get_doc(project_id, doc_path, tok))
+                remote_update_time2 = str((remote_doc2 or {}).get("updateTime") or "")
+                pj2 = (((remote_doc2 or {}).get("fields") or {}).get("payloadJson") or {}).get("stringValue") or ""
+                if pj2:
+                    try:
+                        cloud_snap2 = json.loads(pj2)
+                    except json.JSONDecodeError as je:
+                        return {"ok": False, "error": f"Remote conflict snapshot JSON corrupted; aborting retry: {je}"}
+                    merged_db, pulled2, _ = merge_cloud_into_local(merged_db, cloud_snap2)
+                    pulled += pulled2
+                snap2 = build_cloud_snapshot(merged_db)
+                snap2["updatedAt"] = now_iso
+                fields2 = {
+                    "payloadJson": {"stringValue": json.dumps(snap2, ensure_ascii=False)},
+                    "updatedAt": {"stringValue": now_iso},
+                    "deviceName": {"stringValue": "Masar Desktop (PC)"},
+                }
+                _with_401_retry(lambda tok: firestore_patch_doc(project_id, doc_path, tok, fields2, update_time=remote_update_time2))
+            else:
+                raise
         pushed = True
 
     # 4. Mirror small PC-uploaded attachments to Firestore subcollection for Mobile access
     files_uploaded = sync_small_local_files(project_id, uid, id_token, merged_db, files_dir)
+
+    with SYNC_STATE_LOCK:
+        rotated = _CACHED_ID_TOKEN.get("rotatedRefreshToken", "")
+        _CACHED_ID_TOKEN["rotatedRefreshToken"] = ""
 
     return {
         "ok": True,
@@ -385,6 +435,7 @@ def perform_bidirectional_sync(db: dict, files_dir: Path) -> dict:
         "pulled": pulled,
         "pushed": pushed,
         "filesUploaded": files_uploaded,
+        "rotatedRefreshToken": rotated,
         "syncedAt": now_iso,
         "error": "",
     }

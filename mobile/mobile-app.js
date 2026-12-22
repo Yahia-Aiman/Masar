@@ -2,8 +2,8 @@
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
-const APP_VERSION = '3.8.1';
-const APP_BUILD = '2026.12.22.15';
+const APP_VERSION = '3.9.0';
+const APP_BUILD = '2026.12.22.16';
 
 // =========================================================
 // ICONOGRAPHY & HELPERS (EXACT MASAR-UI PARITY)
@@ -266,6 +266,9 @@ let unsubSnapshot = null;
 let swReg = null;
 let deferredInstallPrompt = null;
 let lastDialogKind = '';
+let timerPresetMins = 25;
+let activePreviewBlobUrl = '';
+let sharedAudioCtx = null;
 let syncStatus = { kind: 'idle', label: 'أوفلاين', lastAt: '', error: '' };
 let knownTaskIds = new Set(dbState.tasks.map((t) => t.id));
 let firstSnapshotDone = false;
@@ -313,12 +316,14 @@ function loadFirebaseConfig() {
 
 function saveLocalState(markPending = true) {
   dbState.updatedAt = isoNow();
-  try { localStorage.setItem(LS_STATE, JSON.stringify(dbState)); } catch {}
-  void syncAlertsCacheForSW();
-  if (markPending) {
-    localStorage.setItem(LS_PENDING, '1');
-    scheduleCloudPush();
+  try {
+    localStorage.setItem(LS_STATE, JSON.stringify(dbState));
+    if (markPending) localStorage.setItem(LS_PENDING, '1');
+  } catch (err) {
+    if (err && err.name === 'QuotaExceededError') toast('ذاكرة المتصفح ممتلئة — احذف بعض العناصر القديمة.');
   }
+  void syncAlertsCacheForSW();
+  if (markPending) scheduleCloudPush();
 }
 
 function parseTs(v) {
@@ -353,9 +358,13 @@ function mergeListById(localList, cloudList, deletedIds) {
 
 function mergeCloudSnapshot(cloudSnap) {
   if (!cloudSnap || typeof cloudSnap !== 'object') return { needPush: true, newlyArrived: [] };
-  const mergedDel = { ...(dbState.deletedIds || {}) };
-  for (const [k, v] of Object.entries(cloudSnap.deletedIds || {})) {
-    if (parseTs(v) > parseTs(mergedDel[k])) mergedDel[k] = v;
+  const cutoffMs = Date.now() - 60 * 86400000;
+  const mergedDel = {};
+  for (const src of [dbState.deletedIds || {}, cloudSnap.deletedIds || {}]) {
+    for (const [k, v] of Object.entries(src)) {
+      const ts = parseTs(v);
+      if (ts > cutoffMs && ts > parseTs(mergedDel[k])) mergedDel[k] = v;
+    }
   }
   const sRes = mergeListById(dbState.semesters, cloudSnap.semesters, mergedDel);
   const cRes = mergeListById(dbState.courses, cloudSnap.courses, mergedDel);
@@ -382,7 +391,9 @@ function mergeCloudSnapshot(cloudSnap) {
   compact = Boolean(dbState.settings.compact);
   sort = ['time', 'subject', 'reverse'].includes(dbState.settings.sort) ? dbState.settings.sort : 'time';
   saveLocalState(false);
-  return { needPush: sRes.needPush || cRes.needPush || tRes.needPush || localStorage.getItem(LS_PENDING) === '1', newlyArrived };
+  const delChanged = JSON.stringify(mergedDel) !== JSON.stringify(cloudSnap.deletedIds || {});
+  const settingsNewer = parseTs(dbState.settings?.updatedAt) > parseTs(cloudSnap.settings?.updatedAt) + 500;
+  return { needPush: sRes.needPush || cRes.needPush || tRes.needPush || delChanged || settingsNewer || localStorage.getItem(LS_PENDING) === '1', newlyArrived };
 }
 
 let pushTimer = null;
@@ -397,7 +408,8 @@ function scheduleCloudPush() {
 }
 
 async function pushStateToCloud() {
-  if (!currentUser || !fbDb || !fbModules || !navigator.onLine) return;
+  if (!currentUser || !fbDb || !fbModules) return { ok: false, reason: 'غير مسجل الدخول بحساب جوجل' };
+  if (!navigator.onLine) return { ok: false, reason: 'أنت أوفلاين حالياً — سيتم الرفع فور عودة الإنترنت' };
   try {
     updateSyncPill('idle', 'جاري المزامنة...');
     const ref = fbModules.doc(fbDb, 'users', currentUser.uid, 'masar', 'state');
@@ -419,9 +431,11 @@ async function pushStateToCloud() {
     syncStatus.lastAt = snapObj.updatedAt;
     syncStatus.error = '';
     updateSyncPill('live', 'متزامن ✓');
+    return { ok: true };
   } catch (err) {
-    syncStatus.error = err.message || String(err);
-    updateSyncPill('err', 'تعذر الرفع');
+    syncStatus.error = err?.message || String(err);
+    updateSyncPill('err', 'فشلت المزامنة');
+    return { ok: false, reason: syncStatus.error };
   }
 }
 
@@ -454,6 +468,11 @@ async function initFirebase() {
       import('https://www.gstatic.com/firebasejs/11.1.0/firebase-firestore.js')
     ]);
     fbModules = { ...appMod, ...authMod, ...fsMod };
+    const existingApp = appMod.getApps().length ? appMod.getApp() : null;
+    if (existingApp && existingApp.options?.projectId !== fbConfig.projectId) {
+      if (unsubSnapshot) { unsubSnapshot(); unsubSnapshot = null; }
+      await appMod.deleteApp(existingApp).catch(() => {});
+    }
     fbApp = appMod.getApps().length ? appMod.getApp() : appMod.initializeApp(fbConfig);
     fbAuth = authMod.getAuth(fbApp);
     try {
@@ -463,7 +482,10 @@ async function initFirebase() {
     }
 
     // Complete redirect login if returning from Google Sign-In on Android
-    authMod.getRedirectResult(fbAuth).catch(() => {});
+    authMod.getRedirectResult(fbAuth).catch((err) => {
+      syncStatus.error = err?.message || String(err);
+      updateSyncPill('err', 'فشل تسجيل الدخول');
+    });
 
     authMod.onAuthStateChanged(fbAuth, (user) => {
       currentUser = user || null;
@@ -475,6 +497,7 @@ async function initFirebase() {
       }
       const ref = fsMod.doc(fbDb, 'users', user.uid, 'masar', 'state');
       unsubSnapshot = fsMod.onSnapshot(ref, (snap) => {
+        let parseFailed = false;
         if (snap.exists()) {
           const pj = snap.data()?.payloadJson;
           if (pj) {
@@ -483,16 +506,22 @@ async function initFirebase() {
               const { needPush, newlyArrived } = mergeCloudSnapshot(cloudObj);
               if (newlyArrived.length > 0) notifyNewSyncedItems(newlyArrived);
               if (needPush) scheduleCloudPush();
-            } catch {}
+            } catch (err) {
+              parseFailed = true;
+              syncStatus.error = err?.message || 'خطأ قراءة بيانات السحابة';
+            }
           }
         } else if (dbState.tasks.length > 0 || dbState.courses.length > 0) {
           scheduleCloudPush();
         }
         firstSnapshotDone = true;
-        void syncAlertsCacheForSW();
         checkUpcomingDeadlinesForMobileAlerts();
         syncStatus.lastAt = isoNow();
-        updateSyncPill(navigator.onLine ? 'live' : 'offline', navigator.onLine ? 'متزامن ✓' : 'أوفلاين ✓');
+        if (parseFailed) {
+          updateSyncPill('err', 'خطأ قراءة البيانات');
+        } else {
+          updateSyncPill(navigator.onLine ? 'live' : 'offline', navigator.onLine ? 'متزامن ✓' : 'أوفلاين ✓');
+        }
         render();
       }, (err) => {
         syncStatus.error = err.message || String(err);
@@ -668,7 +697,11 @@ function checkUpcomingDeadlinesForMobileAlerts() {
   if (!('Notification' in window) || Notification.permission !== 'granted') return;
   const rules = getReminderRules();
   if (!rules.enabled) return;
-  const sent = new Set(JSON.parse(localStorage.getItem(LS_SENT_NTF) || '[]'));
+  let sent = new Set();
+  try {
+    const rawSent = JSON.parse(localStorage.getItem(LS_SENT_NTF) || '[]');
+    if (Array.isArray(rawSent)) sent = new Set(rawSent);
+  } catch {}
   const now = Date.now();
   let changed = false;
   const stages = (rules.stages || []).filter((s) => s.enabled).sort((a, b) => Number(b.withinDays) - Number(a.withinDays));
@@ -726,18 +759,18 @@ function playChime() {
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    if (ctx.state === 'suspended') void ctx.resume();
-    const now = ctx.currentTime;
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') sharedAudioCtx = new AudioCtx();
+    if (sharedAudioCtx.state === 'suspended') void sharedAudioCtx.resume();
+    const now = sharedAudioCtx.currentTime;
     [587.33, 739.99, 880.0, 587.33, 880.0].forEach((freq, i) => {
-      const osc = ctx.createOscillator(), gain = ctx.createGain();
+      const osc = sharedAudioCtx.createOscillator(), gain = sharedAudioCtx.createGain();
       osc.type = i >= 3 ? 'triangle' : 'sine';
       const t0 = now + i * 0.13;
       osc.frequency.setValueAtTime(freq, t0);
       gain.gain.setValueAtTime(0.001, t0);
       gain.gain.exponentialRampToValueAtTime(0.22, t0 + 0.025);
       gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.34);
-      osc.connect(gain); gain.connect(ctx.destination);
+      osc.connect(gain); gain.connect(sharedAudioCtx.destination);
       osc.start(t0); osc.stop(t0 + 0.37);
     });
   } catch {}
@@ -1123,13 +1156,21 @@ function render(top = false) {
 // =========================================================
 const dlg = $('#modal');
 let toastTimer;
-const close = () => { if (dlg.open) dlg.close(); };
+function revokePreviewBlob() {
+  if (activePreviewBlobUrl) {
+    try { URL.revokeObjectURL(activePreviewBlobUrl); } catch {}
+    activePreviewBlobUrl = '';
+  }
+}
+const close = () => { revokePreviewBlob(); if (dlg.open) dlg.close(); };
 function show(title, html, drawer = false) {
+  revokePreviewBlob();
   dlg.className = drawer ? 'drawer' : '';
   dlg.innerHTML = '<div class="between dhead"><h2 id="dialogTitle">' + title + '</h2>' + ib('close', 'close', 'إغلاق') + '</div><div class="dcontent">' + html + '</div>';
   if (!dlg.open) dlg.showModal();
   dlg.scrollTop = 0;
 }
+dlg.addEventListener('close', revokePreviewBlob);
 dlg.addEventListener('click', (e) => {
   if (e.target === dlg) {
     const b = dlg.getBoundingClientRect();
@@ -1318,7 +1359,7 @@ function coursesDialog() {
   );
 }
 
-function timerPane(t, mins = 25) {
+function timerPane(t, mins = timerPresetMins) {
   const act = activeTasks(), task = t || act[0];
   if (!task) { show('التركيز', '<p class="quiet">لا توجد مهام نشطة للتركيز عليها.</p>'); return; }
   const left = focusSession && focusSession.id === task.id ? remaining() : mins * 60;
@@ -1364,11 +1405,23 @@ async function action(a, v) {
       show('ترتيب المهام', '<div class="choices">' + [['time', 'حسب الوقت'], ['subject', 'حسب المادة'], ['reverse', 'الأبعد أولًا']].map(([k, n]) => btn('order', n, sort === k ? 'check' : '', 'choice ' + (sort === k ? 'selected' : ''), k)).join('') + '</div>');
       break;
     case 'order': sort = v; dbState.settings.sort = v; dbState.settings.updatedAt = isoNow(); saveLocalState(true); close(); render(); break;
-    case 'filter':
-      show('تصفية المهام', '<form class="secondary" id="filter"><label>كلمة البحث<input dir="auto" name="q" type="search" value="' + esc(search) + '"></label><div class="quick-filters-row">' + btn('toggleWeek', 'خلال 7 أيام', '', 'control ' + (weekOnly ? 'on' : '')) + btn('toggleExams', 'امتحانات وكويزات', '', 'control ' + (examsOnly ? 'on' : '')) + '</div><div class="actions"><button type="submit" class="primary">تطبيق</button>' + btn('clear', 'مسح الكل', '', 'control', 'all') + '</div></form>');
+    case 'filter': {
+      const renderFilter = () => show('تصفية المهام', '<form class="secondary" id="filter"><label>كلمة البحث<input dir="auto" name="q" type="search" value="' + esc(search) + '"></label><div class="quick-filters-row">' + btn('toggleWeek', 'خلال 7 أيام', '', 'control ' + (weekOnly ? 'on' : '')) + btn('toggleExams', 'امتحانات وكويزات', '', 'control ' + (examsOnly ? 'on' : '')) + '</div><div class="actions"><button type="submit" class="primary">تطبيق</button>' + btn('clear', 'مسح الكل', '', 'control', 'all') + '</div></form>');
+      renderFilter();
       break;
-    case 'toggleWeek': weekOnly = !weekOnly; render(); close(); break;
-    case 'toggleExams': examsOnly = !examsOnly; render(); close(); break;
+    }
+    case 'toggleWeek':
+      search = $('#filter [name="q"]')?.value ?? search;
+      weekOnly = !weekOnly;
+      show('تصفية المهام', '<form class="secondary" id="filter"><label>كلمة البحث<input dir="auto" name="q" type="search" value="' + esc(search) + '"></label><div class="quick-filters-row">' + btn('toggleWeek', 'خلال 7 أيام', '', 'control ' + (weekOnly ? 'on' : '')) + btn('toggleExams', 'امتحانات وكويزات', '', 'control ' + (examsOnly ? 'on' : '')) + '</div><div class="actions"><button type="submit" class="primary">تطبيق</button>' + btn('clear', 'مسح الكل', '', 'control', 'all') + '</div></form>');
+      render();
+      break;
+    case 'toggleExams':
+      search = $('#filter [name="q"]')?.value ?? search;
+      examsOnly = !examsOnly;
+      show('تصفية المهام', '<form class="secondary" id="filter"><label>كلمة البحث<input dir="auto" name="q" type="search" value="' + esc(search) + '"></label><div class="quick-filters-row">' + btn('toggleWeek', 'خلال 7 أيام', '', 'control ' + (weekOnly ? 'on' : '')) + btn('toggleExams', 'امتحانات وكويزات', '', 'control ' + (examsOnly ? 'on' : '')) + '</div><div class="actions"><button type="submit" class="primary">تطبيق</button>' + btn('clear', 'مسح الكل', '', 'control', 'all') + '</div></form>');
+      render();
+      break;
     case 'clear':
       if (v === 'day') chosen = ''; else if (v === 'course') courseFilter = ''; else if (v === 'type') typeFilter = ''; else if (v === 'search') search = ''; else if (v === 'weekOnly') weekOnly = false; else if (v === 'examsOnly') examsOnly = false; else { clearAll(); matKindFilter = 'all'; gradeKindFilter = 'all'; }
       close(); render(true); break;
@@ -1461,22 +1514,31 @@ async function action(a, v) {
         return;
       }
       if (spec.mode === 'cloud') {
+        if (!currentUser || !fbDb || !fbModules) {
+          show('معاينة: ' + esc(att.name), '<div class="panel"><p class="quiet">سجّل الدخول بحساب جوجل وأنت متصل بالإنترنت لمعاينة هذا الملف من السحابة.</p></div>');
+          return;
+        }
+        revokePreviewBlob();
         show('معاينة: ' + esc(att.name), '<div id="cloudPvBox" class="panel">جاري تحميل المعاينة من السحابة...</div>');
         dlg.className = 'preview-modal';
         try {
           const ref = fbModules.doc(fbDb, 'users', currentUser.uid, 'files', spec.localFileId);
           const snap = await fbModules.getDoc(ref);
           const box = $('#cloudPvBox');
-          if (!snap.exists()) { if (box) box.textContent = 'الملف محفوظ على الكمبيوتر فقط (أكبر من 650 KB).'; return; }
+          if (!box || !dlg.open) return;
+          if (!snap.exists()) { box.textContent = 'الملف محفوظ على الكمبيوتر فقط (أكبر من 600 KB).'; return; }
           const d = snap.data(), bin = atob(d.base64Data || ''), bytes = new Uint8Array(bin.length);
           for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          const blobUrl = URL.createObjectURL(new Blob([bytes], { type: d.mimeType || 'application/pdf' }));
-          if (box) {
-            box.className = 'preview-box';
-            box.innerHTML = '<div class="preview-bar"><strong>' + esc(att.name) + '</strong><a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="' + blobUrl + '" target="_blank" download="' + esc(att.name) + '">فتح / تحميل</a></div>' +
-              (spec.isImg ? '<img class="preview-img" src="' + blobUrl + '">' : '<iframe class="preview-frame" src="' + blobUrl + '"></iframe>');
-          }
-        } catch (err) { toast('تعذر تحميل المعاينة: ' + (err.message || err)); }
+          if (!dlg.open) return;
+          activePreviewBlobUrl = URL.createObjectURL(new Blob([bytes], { type: d.mimeType || 'application/pdf' }));
+          box.className = 'preview-box';
+          box.innerHTML = '<div class="preview-bar"><strong>' + esc(att.name) + '</strong><a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="' + activePreviewBlobUrl + '" target="_blank" rel="noopener noreferrer" download="' + esc(att.name) + '">فتح / تحميل</a></div>' +
+            (spec.isImg ? '<img class="preview-img" src="' + activePreviewBlobUrl + '">' : '<iframe class="preview-frame" src="' + activePreviewBlobUrl + '"></iframe>');
+        } catch (err) {
+          const box = $('#cloudPvBox');
+          if (box) box.textContent = 'تعذر تحميل المعاينة: ' + (err?.message || err);
+          toast('تعذر تحميل المعاينة');
+        }
       } else {
         const media = spec.mode === 'img'
           ? '<img class="preview-img" src="' + esc(spec.url) + '">'
@@ -1488,11 +1550,11 @@ async function action(a, v) {
     }
     case 'timer': timerPane(byId(focusSession?.id) || upcomingTasks()[0] || activeTasks()[0]); break;
     case 'focus': timerPane(t); break;
-    case 'preset': focusSession = null; timerPane(byId($('#focusitem')?.value), Number(v)); break;
+    case 'preset': timerPresetMins = Math.max(1, Number(v) || 25); focusSession = null; timerPane(byId($('#focusitem')?.value), timerPresetMins); break;
     case 'run': {
       const target = byId($('#focusitem')?.value || v) || activeTasks()[0];
       if (!target) return;
-      const dur = focusSession && focusSession.id === target.id ? remaining() : 25 * 60;
+      const dur = focusSession && focusSession.id === target.id ? remaining() : timerPresetMins * 60;
       focusSession = { id: target.id, total: focusSession?.total || dur, left: dur, end: Date.now() + dur * 1000 };
       timerPane(target); nav(); break;
     }
@@ -1507,7 +1569,12 @@ async function action(a, v) {
       if (fbAuth && fbModules) await fbModules.signOut(fbAuth);
       currentUser = null; updateSyncPill('offline', 'سجّل بجوجل'); close(); render(); toast('تم تسجيل الخروج');
       break;
-    case 'syncNow': await pushStateToCloud(); toast('تمت المزامنة ✓'); break;
+    case 'syncNow': {
+      const res = await pushStateToCloud();
+      if (res && res.ok) toast('تمت المزامنة بنجاح ✓');
+      else toast('لم تتم المزامنة: ' + (res?.reason || 'تحقق من الاتصال'));
+      break;
+    }
     case 'checkMobileUpdate':
       try {
         try { sessionStorage.removeItem('masar_reloaded_build'); } catch {}
@@ -1522,7 +1589,7 @@ async function action(a, v) {
           if (swReg) { try { await swReg.update(); } catch {} }
           if ('caches' in window) {
             const ks = await caches.keys();
-            await Promise.all(ks.map((k) => caches.delete(k)));
+            await Promise.all(ks.filter((k) => k !== ALERTS_CACHE_NAME).map((k) => caches.delete(k)));
           }
           setTimeout(() => location.reload(), 650);
         }
@@ -1604,6 +1671,8 @@ document.addEventListener('change', async (e) => {
         mergeCloudSnapshot(parsed);
         saveLocalState(true);
         close(); render(true); toast('تم استيراد النسخة الاحتياطية ✓');
+      } else {
+        toast('ملف النسخة الاحتياطية لا يحتوي على مهام صالحة');
       }
     } catch { toast('ملف غير صالح'); }
     el.value = '';
@@ -1662,6 +1731,7 @@ document.addEventListener('submit', async (e) => {
     saveLocalState(true); showDetail(target);
   } else if (f.id === 'filter' || f.id === 'lookup') {
     search = String(fd.get('q') || '').trim();
+    if (screen === 'calendar') screen = 'agenda';
     close(); render(true);
   } else if (f.id === 'reminderRulesForm') {
     dbState.settings.reminderRules = readDraftRulesFromDOM();

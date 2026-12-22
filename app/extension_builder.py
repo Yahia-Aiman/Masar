@@ -24,7 +24,7 @@ def build_extension_files(app_url: str, sync_token: str, allowed_groups: list) -
     manifest = {
         "manifest_version": 3,
         "name": "Masar Auto-Sync — Microsoft Teams & WhatsApp Web",
-        "version": "3.3.0",
+        "version": "3.4.0",
         "description": "Automatically syncs Microsoft Teams courses, deadlines, Shared lectures/labs/sections, inline PDF & grade previews & WhatsApp Web announcements straight to Masar Desktop.",
         "permissions": ["storage", "activeTab", "scripting", "tabs"],
         "host_permissions": list(dict.fromkeys([
@@ -154,6 +154,8 @@ async function fetchAttachmentPreviewB64(rawUrl, fileName) {
     try {
       const resp = await fetch(cand, { credentials: 'include' });
       if (!resp.ok) continue;
+      const clLen = Number(resp.headers.get('content-length') || 0);
+      if (clLen > 10500000) continue;
       const ctype = String(resp.headers.get('content-type') || '').toLowerCase();
       if (ctype.includes('text/html')) continue;
       const blob = await resp.blob();
@@ -255,28 +257,33 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
 
-      // Enrich Teams post PDF/image attachments with inline preview bytes (up to 8 files, <= 10 MB each)
+      // Enrich Teams post PDF/image attachments with inline preview bytes (capped at 14 MB total)
       if ((msg.sourceType || 'teams') === 'teams' && filteredItems.length > 0) {
         let enrichLeft = 8;
+        let totalPvB64 = 0;
+        const MAX_TOTAL_B64 = 14000000;
         for (const it of filteredItems) {
-          if (enrichLeft <= 0) break;
+          if (enrichLeft <= 0 || totalPvB64 >= MAX_TOTAL_B64) break;
           const metas = Array.isArray(it.attachmentMeta) ? it.attachmentMeta.map((m) => ({ ...m })) : [];
           const seenMetaUrls = new Set(metas.map((m) => String(m.url || '').toLowerCase()).filter(Boolean));
           for (const rawU of (Array.isArray(it.attachmentUrls) ? it.attachmentUrls : [])) {
             const uStr = String(rawU || '').trim();
             if (uStr && !seenMetaUrls.has(uStr.toLowerCase()) && /\.(pdf|png|jpe?g|webp)(\?|$|#)/i.test(uStr)) {
-              const nmGuess = decodeURIComponent((uStr.split('/').pop() || 'file.pdf').split('?')[0]).slice(0, 140);
+              let nmGuess = (uStr.split('/').pop() || 'file.pdf').split('?')[0];
+              try { nmGuess = decodeURIComponent(nmGuess); } catch {}
+              nmGuess = nmGuess.slice(0, 140);
               metas.push({ url: uStr, name: nmGuess });
               seenMetaUrls.add(uStr.toLowerCase());
             }
           }
           for (const m of metas) {
-            if (enrichLeft <= 0) break;
+            if (enrichLeft <= 0 || totalPvB64 >= MAX_TOTAL_B64) break;
             if (!m || m.base64Data || !m.url) continue;
             const pv = await fetchAttachmentPreviewB64(m.url, m.name);
-            if (pv) {
+            if (pv && (totalPvB64 + pv.base64Data.length) <= MAX_TOTAL_B64) {
               m.base64Data = pv.base64Data;
               m.mimeType = pv.mimeType;
+              totalPvB64 += pv.base64Data.length;
               enrichLeft--;
             }
           }
@@ -322,7 +329,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (shouldSendPageText && pageHash) sentSet.add(pageHash);
 
         await chrome.storage.local.set({
-          sentHashes: Array.from(sentSet).slice(-600),
+          sentHashes: Array.from(sentSet).slice(-4000),
           lastSyncAt: new Date().toISOString(),
         });
 
@@ -1290,7 +1297,8 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
         if (!fpKey || visitedFolders.has(fpKey)) return false;
         visitedFolders.add(fpKey);
 
-        const apiUrl = siteUrl + "/_api/web/GetFolderByServerRelativePath(decodedurl='" + encodeURIComponent(folderPath) + "')?$expand=Folders,Files,Files/ModifiedBy";
+        const safeFolder = String(folderPath || '').replace(/'/g, "''");
+        const apiUrl = siteUrl + "/_api/web/GetFolderByServerRelativePath(decodedurl='" + encodeURIComponent(safeFolder) + "')?$expand=Folders,Files,Files/ModifiedBy";
         const resp = await fetch(apiUrl, { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' });
         if (!resp.ok) return false;
         const data = await resp.json();
@@ -1354,16 +1362,23 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
           try {
             const r = await fetch(dlUrl, { credentials: 'include' });
             if (!r.ok) return null;
+            const clLen = Number(r.headers.get('content-length') || 0);
+            if (clLen > 4500000) return null;
+            const ctype = String(r.headers.get('content-type') || '').toLowerCase();
+            if (ctype.includes('text/html')) return null;
             const blob = await r.blob();
-            if (!blob || blob.size === 0 || blob.size > 4500000) return null;
+            if (!blob || blob.size < 400 || blob.size > 4500000) return null;
             const buf = await blob.arrayBuffer();
             const bytes = new Uint8Array(buf);
-            let bin = '';
+            const isPdf = bytes.length >= 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
+            const isImg = ctype.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(String(dlUrl || '').split('?')[0]);
+            if (!isPdf && !isImg) return null;
+            const chunks = [];
             const step = 0x8000;
             for (let i = 0; i < bytes.length; i += step) {
-              bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+              chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
             }
-            return { b64: btoa(bin), mime: blob.type || 'application/pdf', size: blob.size };
+            return { b64: btoa(chunks.join('')), mime: isPdf ? 'application/pdf' : (ctype || 'image/jpeg'), size: blob.size };
           } catch {
             return null;
           }
@@ -1729,7 +1744,13 @@ sweepPostsBtn.addEventListener('click', async () => {
       }
     }
     if (errs.length && !added && !updated && !dupes) setStatus('فشلت المزامنة:\n' + errs[0], 'err');
-    else setStatus('انتهى سحب المواعيد والمنشورات ✓\n• تم فحص: ' + visited + ' من ' + confirmed.length + ' مادة\n• جديد: ' + added + (updated ? ' · محدّث: ' + updated : '') + (dupes ? ' · مكرر: ' + dupes : ''), 'ok');
+    else setStatus(
+      (errs.length ? 'انتهى سحب المواعيد مع أخطاء جزئية ⚠️' : 'انتهى سحب المواعيد والمنشورات ✓') +
+      '\n• تم فحص: ' + visited + ' من ' + confirmed.length + ' مادة' +
+      '\n• جديد: ' + added + (updated ? ' · محدّث: ' + updated : '') + (dupes ? ' · مكرر: ' + dupes : '') +
+      (errs.length ? '\n• أخطاء (' + errs.length + '): ' + errs[0] : ''),
+      errs.length ? 'err' : 'ok'
+    );
   } catch (e) { setStatus('خطأ: ' + (e.message || e), 'err'); }
   finally { setProgress(false); setBusy(false); }
 });
@@ -1846,11 +1867,12 @@ sweepSharedBtn.addEventListener('click', async () => {
     }
     if (errs.length && !added && !updated && !dupes) setStatus('فشلت المزامنة:\n' + errs[0], 'err');
     else setStatus(
-      'انتهى سحب ملفات كل المواد ✓' +
+      (errs.length ? 'انتهى سحب ملفات المواد مع أخطاء جزئية ⚠️' : 'انتهى سحب ملفات كل المواد ✓') +
       '\n• تم فحص ' + visited + ' من ' + confirmed.length + ' مادة' +
       '\n• جديد: ' + added + (updated ? ' · محدّث: ' + updated : '') + (dupes ? ' · مكرر: ' + dupes : '') +
+      (errs.length ? '\n• أخطاء (' + errs.length + '): ' + errs[0] : '') +
       (perCourseLog.length ? '\n' + perCourseLog.join('\n') : ''),
-      'ok'
+      errs.length ? 'err' : 'ok'
     );
   } catch (e) { setStatus('خطأ: ' + (e.message || e), 'err'); }
   finally { setProgress(false); setBusy(false); }
@@ -1957,8 +1979,10 @@ function safeSendExtMsg(payload, cb) {
 }
 
 function scheduleTeamsAutoSync() {
+  if (document.hidden) return;
   if (autoTimer) clearTimeout(autoTimer);
   autoTimer = setTimeout(() => {
+    if (document.hidden) return;
     safeSendExtMsg({ type: 'MASAR_GET_CONFIG' }, (cfg) => {
       if (!cfg || !cfg.autoSync) return;
       const confirmed = Array.isArray(cfg.confirmedCourses) ? cfg.confirmedCourses : [];
@@ -2057,48 +2081,59 @@ async function waBlobToB64(blobUrl) {
 }
 
 const capturedWaBlobs = new Set();
+const inFlightWaBlobs = new Set();
 window.addEventListener('message', (e) => {
   if (e.source !== window || !e.data || !e.data.__masarWaBlob || !e.data.blobUrl) return;
   const blobUrl = String(e.data.blobUrl);
-  if (capturedWaBlobs.has(blobUrl)) return;
-  capturedWaBlobs.add(blobUrl);
-  chrome.runtime.sendMessage({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {
-    if (!cfg || !cfg.autoSync) return;
-    const headerEl = document.querySelector('header [dir="auto"], header span[title]');
-    const activeGroup = (headerEl ? (headerEl.getAttribute('title') || headerEl.textContent) : '').trim();
-    const localGroups = (cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
-    const allowed = Array.from(new Set([...localGroups, ...(cfg.remoteWaGroups || [])])).map((g) => g.toLowerCase()).filter(Boolean);
-    if (!activeGroup || allowed.length === 0 || !allowed.some((g) => activeGroup.toLowerCase().includes(g))) return;
-
-    const pv = await waBlobToB64(blobUrl);
-    if (!pv) return;
-    if (e.data.mime === 'application/octet-stream' && !pv.isPdfMagic) return;
-    let fname = String(e.data.name || '').trim();
-    if (!fname) {
-      const pdfRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.pdf)/gi;
-      const nodes = Array.from(document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out')).slice(-12);
-      for (let i = nodes.length - 1; i >= 0; i--) {
-        const m = String(nodes[i].innerText || '').match(pdfRe);
-        if (m && m.length) { fname = m[m.length - 1].trim(); break; }
+  if (capturedWaBlobs.has(blobUrl) || inFlightWaBlobs.has(blobUrl)) return;
+  inFlightWaBlobs.add(blobUrl);
+  safeWaSend({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {
+    try {
+      if (!cfg || !cfg.autoSync) { inFlightWaBlobs.delete(blobUrl); return; }
+      const headerEl = document.querySelector('header [dir="auto"], header span[title]');
+      const activeGroup = (headerEl ? (headerEl.getAttribute('title') || headerEl.textContent) : '').trim();
+      const localGroups = (cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
+      const allowed = Array.from(new Set([...localGroups, ...(cfg.remoteWaGroups || [])])).map((g) => g.toLowerCase()).filter(Boolean);
+      if (!activeGroup || allowed.length === 0 || !allowed.some((g) => activeGroup.toLowerCase().includes(g))) {
+        inFlightWaBlobs.delete(blobUrl); return;
       }
-      if (!fname) fname = pv.isPdfMagic ? ('ملف_واتساب_' + Date.now() + '.pdf') : ('صورة_واتساب_' + Date.now() + '.jpg');
-    }
-    chrome.runtime.sendMessage({
-      type: 'MASAR_PUSH_SYNC',
-      sourceType: 'whatsapp',
-      sourceName: activeGroup,
-      activeCourse: activeGroup,
-      confirmedCoursesOnly: true,
-      courses: [],
-      items: [{
+
+      const pv = await waBlobToB64(blobUrl);
+      if (!pv || (e.data.mime === 'application/octet-stream' && !pv.isPdfMagic)) {
+        inFlightWaBlobs.delete(blobUrl); return;
+      }
+      let fname = String(e.data.name || '').trim();
+      if (!fname) {
+        const pdfRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.pdf)/gi;
+        const nodes = Array.from(document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out')).slice(-12);
+        for (let i = nodes.length - 1; i >= 0; i--) {
+          const m = String(nodes[i].innerText || '').match(pdfRe);
+          if (m && m.length) { fname = m[m.length - 1].trim(); break; }
+        }
+        if (!fname) fname = pv.isPdfMagic ? ('ملف_واتساب_' + Date.now() + '.pdf') : ('صورة_واتساب_' + Date.now() + '.jpg');
+      }
+      safeWaSend({
+        type: 'MASAR_PUSH_SYNC',
+        sourceType: 'whatsapp',
         sourceName: activeGroup,
-        courseGuess: activeGroup,
-        rawText: 'ملف من واتساب: ' + fname,
-        attachmentUrls: [],
-        mediaFiles: [{ name: fname, base64Data: pv.b64, mimeType: pv.mime }],
-      }],
-      force: true,
-    });
+        activeCourse: activeGroup,
+        confirmedCoursesOnly: true,
+        courses: [],
+        items: [{
+          sourceName: activeGroup,
+          courseGuess: activeGroup,
+          rawText: 'ملف من واتساب: ' + fname,
+          attachmentUrls: [],
+          mediaFiles: [{ name: fname, base64Data: pv.b64, mimeType: pv.mime }],
+        }],
+        force: true,
+      }, (resp) => {
+        inFlightWaBlobs.delete(blobUrl);
+        if (resp && resp.ok) capturedWaBlobs.add(blobUrl);
+      });
+    } catch {
+      inFlightWaBlobs.delete(blobUrl);
+    }
   });
 });
 
@@ -2172,8 +2207,10 @@ function safeWaSend(payload, cb) {
 }
 
 function scheduleWaAutoSync() {
+  if (document.hidden) return;
   if (waTimer) clearTimeout(waTimer);
   waTimer = setTimeout(() => {
+    if (document.hidden) return;
     safeWaSend({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {
       if (!cfg || !cfg.autoSync) return;
       const localGroups = (cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);

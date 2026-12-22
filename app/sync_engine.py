@@ -380,18 +380,30 @@ def extract_explicit_date_and_time(clean_body: str, task_type: str, anchor_dt=No
             except ValueError:
                 pass
 
-    # 4. Explicit numeric DD/MM/YYYY or DD/MM (strictly day-first, ignoring group codes like grp1/2/10!)
+    # 4. Explicit numeric DD/MM/YYYY or DD/MM (skip score ratios like "10/10" and chapter/page ranges like "Chapters 1-4"!)
     if not target_date:
-        m_dmy = re.search(r"(?<![A-Za-z0-9/])(\d{1,2})[/-](\d{1,2})(?:[/-](20\d{2}))?(?![A-Za-z0-9/])", text_no_urls)
-        if m_dmy:
+        for m_dmy in re.finditer(r"(?<![A-Za-z0-9/])(\d{1,2})[/-](\d{1,2})(?:[/-](20\d{2}))?(?![A-Za-z0-9/])", text_no_urls):
             d_val, mo_val = int(m_dmy.group(1)), int(m_dmy.group(2))
             y_raw = m_dmy.group(3)
+            if not y_raw:
+                sep = m_dmy.group(0)[len(m_dmy.group(1))]
+                before_ctx = lower[max(0, m_dmy.start() - 22):m_dmy.start()]
+                after_ctx = lower[m_dmy.end():min(len(lower), m_dmy.end() + 18)]
+                if sep == "/" and d_val == mo_val and re.search(r"grade|score|mark|quiz|درج|نقط|من", before_ctx + " " + after_ctx):
+                    continue
+                if sep == "/" and re.search(r"\b(?:grade|score|mark|marks|points?)\s*[:\-]?\s*$", before_ctx):
+                    continue
+                if sep == "-" and re.search(r"\b(?:ch|chap|chapter|chapters|lec|lecture|lectures|lab|labs|sec|section|page|pages|pp|sheet|sheets|slide|slides|week|weeks|part|parts|problem|problems|q|ex)\s*$", before_ctx):
+                    continue
+                if sep == "-" and re.search(r"(?:شابتر|محاضره|محاضرة|لاب|سكشن|صفحه|صفحة|شيت|مسأله|مسألة)\s*$", before_ctx):
+                    continue
             y_val = int(y_raw) if y_raw else ref_date.year
             if 1 <= mo_val <= 12 and 1 <= d_val <= 31:
                 if not y_raw and mo_val < ref_date.month - 2:
                     y_val += 1
                 try:
                     target_date = datetime.date(y_val, mo_val, d_val)
+                    break
                 except ValueError:
                     pass
 
@@ -464,10 +476,7 @@ def extract_explicit_date_and_time(clean_body: str, task_type: str, anchor_dt=No
                     h = 0
                 hour, minute = h, mi
 
-    local_dt = datetime.datetime(
-        target_date.year, target_date.month, target_date.day, hour, minute,
-        tzinfo=now_local.tzinfo,
-    )
+    local_dt = datetime.datetime(target_date.year, target_date.month, target_date.day, hour, minute).astimezone()
     return local_dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
 

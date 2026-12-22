@@ -156,16 +156,10 @@ def _norm_tokens(s: str) -> set:
     return out
 
 
+SYNONYM_MAP = {tok: f"__syn_{idx}" for idx, grp in enumerate(SYNONYM_GROUPS) for tok in grp}
+
 def _canonical_tokens(tokens: set) -> set:
-    out = set()
-    for tok in tokens:
-        mapped = tok
-        for idx, grp in enumerate(SYNONYM_GROUPS):
-            if tok in grp:
-                mapped = f"__syn_{idx}"
-                break
-        out.add(mapped)
-    return out
+    return {SYNONYM_MAP.get(tok, tok) for tok in tokens}
 
 
 def _match_course(raw_name: str, raw_code: str, courses: list) -> tuple:
@@ -216,11 +210,21 @@ def _match_course(raw_name: str, raw_code: str, courses: list) -> tuple:
     return "", ""
 
 
+def _rollover_year_if_needed(d: datetime.date, ref_today: datetime.date) -> datetime.date:
+    if (ref_today - d).days > 60:
+        try:
+            return d.replace(year=d.year + 1)
+        except ValueError:
+            return d
+    return d
+
+
 def _parse_date_str(raw: str, default_year: int = None) -> tuple:
     s = _clean_cell(raw)
     if not s:
         return "", ""
-    yr_now = default_year or datetime.date.today().year
+    today_d = datetime.date.today()
+    yr_now = default_year or today_d.year
 
     m = DATE_PATTERNS[0].search(s)
     if m:
@@ -248,7 +252,10 @@ def _parse_date_str(raw: str, default_year: int = None) -> tuple:
         mo = ENGLISH_MONTHS[m.group(2).lower()]
         y = int(m.group(3)) if m.group(3) else yr_now
         try:
-            return datetime.date(y, mo, int(m.group(1))).isoformat(), m.group(0)
+            d = datetime.date(y, mo, int(m.group(1)))
+            if not m.group(3) and default_year is None:
+                d = _rollover_year_if_needed(d, today_d)
+            return d.isoformat(), m.group(0)
         except ValueError:
             pass
 
@@ -257,7 +264,10 @@ def _parse_date_str(raw: str, default_year: int = None) -> tuple:
         mo = ENGLISH_MONTHS[m.group(1).lower()]
         y = int(m.group(3)) if m.group(3) else yr_now
         try:
-            return datetime.date(y, mo, int(m.group(2))).isoformat(), m.group(0)
+            d = datetime.date(y, mo, int(m.group(2)))
+            if not m.group(3) and default_year is None:
+                d = _rollover_year_if_needed(d, today_d)
+            return d.isoformat(), m.group(0)
         except ValueError:
             pass
 
@@ -266,7 +276,10 @@ def _parse_date_str(raw: str, default_year: int = None) -> tuple:
         mo = ARABIC_MONTHS[m.group(2)]
         y = int(m.group(3)) if m.group(3) else yr_now
         try:
-            return datetime.date(y, mo, int(m.group(1))).isoformat(), m.group(0)
+            d = datetime.date(y, mo, int(m.group(1)))
+            if not m.group(3) and default_year is None:
+                d = _rollover_year_if_needed(d, today_d)
+            return d.isoformat(), m.group(0)
         except ValueError:
             pass
 
@@ -279,7 +292,10 @@ def _parse_date_str(raw: str, default_year: int = None) -> tuple:
             span_start = max(0, m.start() - 1)
             if ":" not in s[span_start:m.end() + 1]:
                 try:
-                    return datetime.date(yr_now, b, a).isoformat(), m.group(0)
+                    d = datetime.date(yr_now, b, a)
+                    if default_year is None:
+                        d = _rollover_year_if_needed(d, today_d)
+                    return d.isoformat(), m.group(0)
                 except ValueError:
                     pass
     return "", ""
@@ -973,6 +989,8 @@ def extract_schedule_from_pdf_bytes(pdf_bytes: bytes, courses: list, api_key: st
     if not pdf_bytes or not pdf_bytes.startswith(b"%PDF"):
         return {"ok": False, "error": "الملف المرفوع ليس ملف PDF صالحاً."}
 
+    raw_text = ""
+    gemini_warning = ""
     if api_key:
         try:
             gm_exams = _gemini_extract_pdf(pdf_bytes, courses, api_key)
@@ -987,9 +1005,10 @@ def extract_schedule_from_pdf_bytes(pdf_bytes: bytes, courses: list, api_key: st
                     "hasText": True,
                     "rawPreview": "",
                     "exams": gm_exams,
+                    "tracks": [],
                 }
-        except Exception:
-            pass
+        except Exception as ge:
+            gemini_warning = str(ge)[:160]
 
     page_count = 0
     raw_text_parts = []
@@ -997,20 +1016,29 @@ def extract_schedule_from_pdf_bytes(pdf_bytes: bytes, courses: list, api_key: st
     tracks = []
 
     if pymupdf is not None:
-        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        try:
+            doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+        except Exception:
+            return {"ok": False, "error": "تعذّر فتح ملف الـ PDF — قد يكون تالفاً أو محمياً بكلمة مرور."}
         try:
             page_count = len(doc)
             exams, tracks = _extract_from_tables(doc, courses)
-            for page in doc:
-                raw_text_parts.append(page.get_text("text", sort=True) or "")
-            raw_text = "\n".join(raw_text_parts).strip()
-            if not exams and raw_text:
-                exams = _extract_from_text_lines(raw_text, courses)
+            if not exams:
+                for page in doc:
+                    raw_text_parts.append(page.get_text("text", sort=True) or "")
+                raw_text = "\n".join(raw_text_parts).strip()
+                if raw_text:
+                    exams = _extract_from_text_lines(raw_text, courses)
+            elif page_count > 0:
+                raw_text = (doc[0].get_text("text", sort=True) or "").strip()
         finally:
             doc.close()
     elif pypdf is not None:
         import io
-        reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        try:
+            reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
+        except Exception:
+            return {"ok": False, "error": "تعذّر فتح ملف الـ PDF — قد يكون تالفاً أو محمياً بكلمة مرور."}
         page_count = len(reader.pages)
         for pg in reader.pages:
             raw_text_parts.append(pg.extract_text() or "")
@@ -1024,7 +1052,7 @@ def extract_schedule_from_pdf_bytes(pdf_bytes: bytes, courses: list, api_key: st
         for e in exams:
             e["selected"] = True
 
-    return {
+    out = {
         "ok": True,
         "engine": "offline-pymupdf" if pymupdf is not None else "offline-pypdf",
         "pageCount": page_count,
@@ -1033,3 +1061,6 @@ def extract_schedule_from_pdf_bytes(pdf_bytes: bytes, courses: list, api_key: st
         "exams": exams,
         "tracks": tracks,
     }
+    if gemini_warning:
+        out["geminiWarning"] = gemini_warning
+    return out

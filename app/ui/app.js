@@ -93,6 +93,7 @@ const WA_CATS = [
 ];
 const waCatLabel = (t) => (WA_CATS.find((c) => c.key === waCategory(t))?.singular) || 'تنبيه واتساب';
 
+let cloudLoginIv = null;
 function defaultReminderRules() {
   return {
     enabled: true,
@@ -298,21 +299,25 @@ async function api(path, method = 'GET', body = null) {
   return data;
 }
 
+let sharedAudioCtx = null;
 function playChime() {
   if (!dbState.settings.soundEnabled) return;
   try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const now = ctx.currentTime;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') sharedAudioCtx = new AudioCtx();
+    if (sharedAudioCtx.state === 'suspended') void sharedAudioCtx.resume();
+    const now = sharedAudioCtx.currentTime;
     [523.25, 659.25, 783.99].forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
+      const osc = sharedAudioCtx.createOscillator();
+      const gain = sharedAudioCtx.createGain();
       osc.type = 'sine';
       osc.frequency.setValueAtTime(freq, now + i * 0.11);
       gain.gain.setValueAtTime(0.001, now + i * 0.11);
       gain.gain.exponentialRampToValueAtTime(0.14, now + i * 0.11 + 0.03);
       gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.11 + 0.35);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(sharedAudioCtx.destination);
       osc.start(now + i * 0.11);
       osc.stop(now + i * 0.11 + 0.38);
     });
@@ -1358,7 +1363,8 @@ function searchDialog() {
     });
     $('#results').innerHTML = smallTasks(list);
   };
-  s.addEventListener('input', run);
+  let searchDeb = null;
+  s.addEventListener('input', () => { clearTimeout(searchDeb); searchDeb = setTimeout(run, 140); });
   run();
   s.select();
 }
@@ -1607,19 +1613,22 @@ document.addEventListener('visibilitychange', () => {
 let lastKnownSyncVersion = 0;
 
 setInterval(async () => {
+  if (document.hidden) return;
   try {
     const res = await api('/api/desktop/notifications?consumer=ui');
-    for (const n of res.notifications || []) {
-      unreadDesktopAlerts++;
+    const list = res.notifications || [];
+    if (list.length) {
+      unreadDesktopAlerts += list.length;
       playChime();
       nav();
-      toast(n.title + ' — ' + String(n.body || '').replace(/\n/g, ' · '));
+      const last = list[list.length - 1];
+      toast(last.title + ' — ' + String(last.body || '').replace(/\n/g, ' · '));
     }
   } catch {}
 }, 12000);
 
 setInterval(async () => {
-  if (loadState !== 'ready') return;
+  if (loadState !== 'ready' || document.hidden) return;
   try {
     const v = await api('/api/sync/version');
     if (lastKnownSyncVersion && v.syncVersion > lastKnownSyncVersion) {
@@ -2278,10 +2287,12 @@ async function action(a, v) {
       filterDialog();
       break;
     case 'toggleWeek':
+      search = $('#filter [name="q"]')?.value ?? search;
       weekOnly = !weekOnly;
       filterDialog();
       break;
     case 'toggleExams':
+      search = $('#filter [name="q"]')?.value ?? search;
       examsOnly = !examsOnly;
       filterDialog();
       break;
@@ -2295,8 +2306,8 @@ async function action(a, v) {
       else if (v === 'search') search = '';
       else if (v === 'weekOnly') weekOnly = false;
       else if (v === 'examsOnly') examsOnly = false;
-      else { clearAll(); matKindFilter = 'all'; gradeKindFilter = 'all'; }
-      if (screen === 'materials' || screen === 'grades') {
+      else { clearAll(); matKindFilter = 'all'; gradeKindFilter = 'all'; waGroupFilter = ''; waCatFilter = 'all'; }
+      if (screen === 'materials' || screen === 'grades' || screen === 'whatsapp') {
         close();
         render(true);
       } else {
@@ -2388,11 +2399,30 @@ async function action(a, v) {
         toast(nextAuto ? 'تم تفعيل النشر التلقائي للويب عند تحديث الكمبيوتر ✓' : 'تم إيقاف النشر التلقائي (يبقى النشر اليدوي متاحاً)');
       } catch (err) { toast(err.message); }
       break;
-    case 'cloudGoogleLogin':
-      window.open('http://localhost:47821/cloud-login', '_blank', 'width=520,height=660');
+    case 'cloudGoogleLogin': {
+      window.open(location.origin + '/cloud-login', '_blank', 'width=520,height=660');
       toast('أكمل تسجيل الدخول بحساب جوجل في النافذة المفتوحة...');
-      setTimeout(async () => { try { await syncFromServer(); if (popup === 'cloud') cloudSyncDialog(); } catch {} }, 4000);
+      if (cloudLoginIv) clearInterval(cloudLoginIv);
+      let loginPoll = 0;
+      cloudLoginIv = setInterval(async () => {
+        loginPoll++;
+        try {
+          await syncFromServer();
+          if (dbState.settings?.cloudConnected || loginPoll >= 20) {
+            clearInterval(cloudLoginIv);
+            cloudLoginIv = null;
+            if (popup === 'cloud') cloudSyncDialog();
+            render();
+          }
+        } catch {
+          if (loginPoll >= 20) {
+            clearInterval(cloudLoginIv);
+            cloudLoginIv = null;
+          }
+        }
+      }, 2500);
       break;
+    }
     case 'cloudSyncNow':
       try {
         toast('جاري المزامنة مع Firebase...');
@@ -2435,11 +2465,21 @@ async function action(a, v) {
       window.location.href = '/api/extension/download';
       break;
     case 'delWaGroup': {
-      const next = (dbState.settings.monitoredWhatsAppGroups || []).filter((g) => g !== v);
-      await api('/api/settings', 'POST', { monitoredWhatsAppGroups: next });
-      dbState.settings.monitoredWhatsAppGroups = next;
-      autoSyncDialog();
-      toast('تم تحديث قائمة جروبات واتساب');
+      try {
+        const next = (dbState.settings.monitoredWhatsAppGroups || []).filter((g) => g !== v);
+        await api('/api/settings', 'POST', { monitoredWhatsAppGroups: next });
+        dbState.settings.monitoredWhatsAppGroups = next;
+        autoSyncDialog();
+        toast('تم تحديث قائمة جروبات واتساب');
+      } catch (err) { toast('تعذر التحديث: ' + err.message); }
+      break;
+    }
+    case 'previewLocal': {
+      const fid = String(v || '').trim();
+      if (!fid) return;
+      const pvUrl = '/api/files/' + encodeURIComponent(fid) + '#view=FitH';
+      show('pdfPreview', 'معاينة جدول الفاينال (PDF)', '<div class="preview-box"><div class="preview-bar"><strong>معاينة الملف المرفوع</strong><a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="/api/files/' + encodeURIComponent(fid) + '?download=1">تحميل</a></div><iframe class="preview-frame" src="' + pvUrl + '"></iframe></div>');
+      dlg.className = 'preview-modal';
       break;
     }
     case 'new':
@@ -2601,21 +2641,25 @@ async function action(a, v) {
       const [tid, rid] = v.split('|');
       const target = byId(tid);
       if (!target) return;
-      const next = (target.requirements || []).filter((r) => r.id !== rid);
-      const res = await api(`/api/tasks/${tid}/update`, 'POST', { requirements: next });
-      Object.assign(target, res.task);
-      showDetail(target);
+      try {
+        const next = (target.requirements || []).filter((r) => r.id !== rid);
+        const res = await api(`/api/tasks/${tid}/update`, 'POST', { requirements: next });
+        Object.assign(target, res.task);
+        showDetail(target);
+      } catch (err) { toast(err.message); }
       break;
     }
     case 'delAtt': {
       const [tid, aid] = v.split('|');
       const target = byId(tid);
       if (!target) return;
-      const next = (target.attachments || []).filter((a) => a.id !== aid);
-      const res = await api(`/api/tasks/${tid}/update`, 'POST', { attachments: next });
-      Object.assign(target, res.task);
-      render();
-      showDetail(target);
+      try {
+        const next = (target.attachments || []).filter((a) => a.id !== aid);
+        const res = await api(`/api/tasks/${tid}/update`, 'POST', { attachments: next });
+        Object.assign(target, res.task);
+        render();
+        showDetail(target);
+      } catch (err) { toast(err.message); }
       break;
     }
     case 'openFile':
@@ -2731,7 +2775,7 @@ async function action(a, v) {
 // =========================================================
 document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-act]');
-  if (b && !b.disabled) void action(b.dataset.act, b.dataset.v);
+  if (b && !b.disabled) action(b.dataset.act, b.dataset.v).catch((err) => toast(err?.message || 'تعذر تنفيذ الإجراء'));
 });
 
 document.addEventListener('change', async (e) => {
@@ -2943,28 +2987,34 @@ document.addEventListener('submit', async (e) => {
     if (!text) return;
     const target = byId(tid);
     if (!target) return;
-    const next = [...(target.requirements || []), { id: 'req_' + Date.now(), text, done: false }];
-    const res = await api(`/api/tasks/${tid}/update`, 'POST', { requirements: next });
-    Object.assign(target, res.task);
-    showDetail(target);
+    try {
+      const next = [...(target.requirements || []), { id: 'req_' + Date.now(), text, done: false }];
+      const res = await api(`/api/tasks/${tid}/update`, 'POST', { requirements: next });
+      Object.assign(target, res.task);
+      showDetail(target);
+    } catch (err) { toast('تعذرت إضافة المتطلب: ' + err.message); }
   } else if (f.id === 'addWaGroupForm') {
     const g = String(fd.get('waGroup') || '').trim();
     if (!g) return;
-    const cur = Array.isArray(dbState.settings.monitoredWhatsAppGroups) ? dbState.settings.monitoredWhatsAppGroups : [];
-    if (!cur.includes(g)) {
-      const next = [...cur, g];
-      await api('/api/settings', 'POST', { monitoredWhatsAppGroups: next });
-      dbState.settings.monitoredWhatsAppGroups = next;
-    }
-    autoSyncDialog();
-    toast('تمت إضافة الجروب للمراقبة التلقائية');
+    try {
+      const cur = Array.isArray(dbState.settings.monitoredWhatsAppGroups) ? dbState.settings.monitoredWhatsAppGroups : [];
+      if (!cur.includes(g)) {
+        const next = [...cur, g];
+        await api('/api/settings', 'POST', { monitoredWhatsAppGroups: next });
+        dbState.settings.monitoredWhatsAppGroups = next;
+      }
+      autoSyncDialog();
+      toast('تمت إضافة الجروب للمراقبة التلقائية');
+    } catch (err) { toast('تعذرت إضافة الجروب: ' + err.message); }
   } else if (f.id === 'quickTgForm') {
     const telegramBotToken = String(fd.get('telegramBotToken') || '').trim();
     const geminiApiKey = String(fd.get('geminiApiKey') || '').trim();
-    await api('/api/settings', 'POST', { telegramBotToken, geminiApiKey, telegramEnabled: Boolean(telegramBotToken) });
-    await syncFromServer();
-    autoSyncDialog();
-    toast('تم تفعيل السحب التلقائي ✓');
+    try {
+      await api('/api/settings', 'POST', { telegramBotToken, geminiApiKey, telegramEnabled: Boolean(telegramBotToken) });
+      await syncFromServer();
+      autoSyncDialog();
+      toast('تم تفعيل السحب التلقائي ✓');
+    } catch (err) { toast('فشل الحفظ: ' + err.message); }
   } else if (f.id === 'importPdfExamsForm') {
     readPdfDraftFromDOM();
     const chosenExams = (pdfImportDraft.exams || []).filter((e) => e.selected && e.date).map((e) => ({

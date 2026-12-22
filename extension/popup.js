@@ -686,7 +686,8 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
         if (!fpKey || visitedFolders.has(fpKey)) return false;
         visitedFolders.add(fpKey);
 
-        const apiUrl = siteUrl + "/_api/web/GetFolderByServerRelativePath(decodedurl='" + encodeURIComponent(folderPath) + "')?$expand=Folders,Files,Files/ModifiedBy";
+        const safeFolder = String(folderPath || '').replace(/'/g, "''");
+        const apiUrl = siteUrl + "/_api/web/GetFolderByServerRelativePath(decodedurl='" + encodeURIComponent(safeFolder) + "')?$expand=Folders,Files,Files/ModifiedBy";
         const resp = await fetch(apiUrl, { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' });
         if (!resp.ok) return false;
         const data = await resp.json();
@@ -750,16 +751,23 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
           try {
             const r = await fetch(dlUrl, { credentials: 'include' });
             if (!r.ok) return null;
+            const clLen = Number(r.headers.get('content-length') || 0);
+            if (clLen > 4500000) return null;
+            const ctype = String(r.headers.get('content-type') || '').toLowerCase();
+            if (ctype.includes('text/html')) return null;
             const blob = await r.blob();
-            if (!blob || blob.size === 0 || blob.size > 4500000) return null;
+            if (!blob || blob.size < 400 || blob.size > 4500000) return null;
             const buf = await blob.arrayBuffer();
             const bytes = new Uint8Array(buf);
-            let bin = '';
+            const isPdf = bytes.length >= 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
+            const isImg = ctype.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(String(dlUrl || '').split('?')[0]);
+            if (!isPdf && !isImg) return null;
+            const chunks = [];
             const step = 0x8000;
             for (let i = 0; i < bytes.length; i += step) {
-              bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+              chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
             }
-            return { b64: btoa(bin), mime: blob.type || 'application/pdf', size: blob.size };
+            return { b64: btoa(chunks.join('')), mime: isPdf ? 'application/pdf' : (ctype || 'image/jpeg'), size: blob.size };
           } catch {
             return null;
           }
@@ -1125,7 +1133,13 @@ sweepPostsBtn.addEventListener('click', async () => {
       }
     }
     if (errs.length && !added && !updated && !dupes) setStatus('فشلت المزامنة:\n' + errs[0], 'err');
-    else setStatus('انتهى سحب المواعيد والمنشورات ✓\n• تم فحص: ' + visited + ' من ' + confirmed.length + ' مادة\n• جديد: ' + added + (updated ? ' · محدّث: ' + updated : '') + (dupes ? ' · مكرر: ' + dupes : ''), 'ok');
+    else setStatus(
+      (errs.length ? 'انتهى سحب المواعيد مع أخطاء جزئية ⚠️' : 'انتهى سحب المواعيد والمنشورات ✓') +
+      '\n• تم فحص: ' + visited + ' من ' + confirmed.length + ' مادة' +
+      '\n• جديد: ' + added + (updated ? ' · محدّث: ' + updated : '') + (dupes ? ' · مكرر: ' + dupes : '') +
+      (errs.length ? '\n• أخطاء (' + errs.length + '): ' + errs[0] : ''),
+      errs.length ? 'err' : 'ok'
+    );
   } catch (e) { setStatus('خطأ: ' + (e.message || e), 'err'); }
   finally { setProgress(false); setBusy(false); }
 });
@@ -1242,11 +1256,12 @@ sweepSharedBtn.addEventListener('click', async () => {
     }
     if (errs.length && !added && !updated && !dupes) setStatus('فشلت المزامنة:\n' + errs[0], 'err');
     else setStatus(
-      'انتهى سحب ملفات كل المواد ✓' +
+      (errs.length ? 'انتهى سحب ملفات المواد مع أخطاء جزئية ⚠️' : 'انتهى سحب ملفات كل المواد ✓') +
       '\n• تم فحص ' + visited + ' من ' + confirmed.length + ' مادة' +
       '\n• جديد: ' + added + (updated ? ' · محدّث: ' + updated : '') + (dupes ? ' · مكرر: ' + dupes : '') +
+      (errs.length ? '\n• أخطاء (' + errs.length + '): ' + errs[0] : '') +
       (perCourseLog.length ? '\n' + perCourseLog.join('\n') : ''),
-      'ok'
+      errs.length ? 'err' : 'ok'
     );
   } catch (e) { setStatus('خطأ: ' + (e.message || e), 'err'); }
   finally { setProgress(false); setBusy(false); }
