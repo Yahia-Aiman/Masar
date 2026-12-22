@@ -2,6 +2,7 @@
 data/
 mobile/firebase-config.js
 extension/masar-config.json
+app/cloud_defaults.json
 .ecc/
 
 # Python caches
@@ -11,4 +12,6 @@ extension/masar-config.json
 
 # Packaged binaries & archives
 *.zip
+*.tar.gz
 *.exe
+python/

@@ -13,6 +13,7 @@ Zero-dependency Python 3 stdlib local server:
 
 import base64
 import datetime
+import html
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -37,6 +38,7 @@ import extension_builder  # noqa: E402
 import firebase_hosting_deploy  # noqa: E402
 import firebase_sync  # noqa: E402
 import pdf_schedule_parser  # noqa: E402
+import release_builder  # noqa: E402
 import sync_engine  # noqa: E402
 
 PORT = int(os.environ.get("MASAR_PORT", "47821"))
@@ -256,12 +258,93 @@ def sanitize_url(raw: str) -> str:
     return ""
 
 
+def get_default_cloud_bundle() -> dict:
+    return release_builder.load_default_cloud_config(APP_DIR, MOBILE_DIR)
+
+
+def is_friend_distribution() -> bool:
+    return get_default_cloud_bundle().get("distributionMode") == "friend"
+
+
+def open_path_in_os(target_path: Path) -> bool:
+    """Opens a file or folder safely across Windows, Linux, and macOS."""
+    p_str = str(target_path)
+    try:
+        if os.name == "nt":
+            os.startfile(p_str)
+            return True
+        opener = "xdg-open" if sys.platform.startswith("linux") else ("open" if sys.platform == "darwin" else "")
+        opener_bin = shutil.which(opener) if opener else None
+        if not opener_bin:
+            return False
+        resolved_p = os.path.realpath(p_str)
+        proc = subprocess.Popen(
+            [opener_bin, resolved_p],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        threading.Thread(target=proc.wait, daemon=True).start()
+        return True
+    except OSError as exc:
+        LOGGER.warning("open_path_in_os failed for %s: %s", p_str, exc)
+        return False
+
+
+def detect_installed_browsers() -> dict:
+    """Detects installed Edge/Chrome executables on Windows and Linux using fixed allowlists."""
+    found = {}
+    if os.name == "nt":
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        local_app = os.environ.get("LocalAppData", "")
+        roots = [r for r in (pf86, pf, local_app) if r]
+        specs = (
+            ("edge", r"Microsoft\Edge\Application\msedge.exe"),
+            ("chrome", r"Google\Chrome\Application\chrome.exe"),
+        )
+        for key, rel in specs:
+            for base in roots:
+                cand = Path(base) / rel
+                if cand.exists() and cand.is_file():
+                    found[key] = str(cand)
+                    break
+        return found
+    if sys.platform.startswith("linux"):
+        linux_specs = (
+            ("chrome", ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")),
+            ("edge", ("microsoft-edge", "microsoft-edge-stable")),
+        )
+        for key, bins in linux_specs:
+            for bname in bins:
+                resolved = shutil.which(bname)
+                if resolved:
+                    found[key] = resolved
+                    break
+    return found
+
+
+def get_friends_release_zip_path() -> Path:
+    ver = str(firebase_hosting_deploy.LOCAL_VERSION_INFO.get("version") or "4.0.0").strip()
+    safe_ver = re.sub(r"[^0-9A-Za-z._\-]", "", ver) or "4.0.0"
+    return ROOT_DIR / f"Masar-Friends-v{safe_ver}.zip"
+
+
+def get_ubuntu_release_tar_path() -> Path:
+    ver = str(firebase_hosting_deploy.LOCAL_VERSION_INFO.get("version") or "4.0.0").strip()
+    safe_ver = re.sub(r"[^0-9A-Za-z._\-]", "", ver) or "4.0.0"
+    return ROOT_DIR / f"Masar-Ubuntu-v{safe_ver}.tar.gz"
+
+
 # =========================================================
 # 1. PERSISTENT ATOMIC DATABASE
 # =========================================================
 def default_db() -> dict:
     now = iso_now()
     sem_id = "sem_current"
+    cloud_defaults = get_default_cloud_bundle()
+    is_friend = cloud_defaults.get("distributionMode") == "friend"
     return {
         "version": 2,
         "settings": {
@@ -282,15 +365,16 @@ def default_db() -> dict:
             "syncToken": f"msr_{secrets.token_hex(20)}",
             "monitoredWhatsAppGroups": [],
             "lastSyncAt": "",
-            "firebaseConfig": {},
+            "firebaseConfig": dict(cloud_defaults.get("firebaseConfig") or {}),
             "firebaseUid": "",
             "firebaseEmail": "",
             "firebaseRefreshToken": "",
-            "firebaseHostingUrl": "",
+            "firebaseHostingUrl": str(cloud_defaults.get("firebaseHostingUrl") or ""),
             "lastCloudSyncAt": "",
             "lastCloudSyncError": "",
-            "autoDeployWeb": True,
+            "autoDeployWeb": False if is_friend else True,
             "lastWebDeployAt": "",
+            "onboardingCompleted": False,
             "dailyDigestEnabled": False,
             "dailyDigestHour": 8,
             "lastDailyDigestDate": "",
@@ -324,11 +408,23 @@ def normalize_db(data: dict) -> dict:
     base = default_db()
     if not isinstance(data, dict):
         return base
-    merged_settings = {**base["settings"], **(data.get("settings") or {})}
+    raw_settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
+    merged_settings = {**base["settings"], **raw_settings}
     semesters = data.get("semesters") if isinstance(data.get("semesters"), list) and data.get("semesters") else base["semesters"]
     courses = data.get("courses") if isinstance(data.get("courses"), list) else []
     tasks = data.get("tasks") if isinstance(data.get("tasks"), list) else []
     files_meta = data.get("filesMeta") if isinstance(data.get("filesMeta"), dict) else {}
+
+    cloud_defaults = get_default_cloud_bundle()
+    if not (isinstance(merged_settings.get("firebaseConfig"), dict) and merged_settings["firebaseConfig"].get("projectId")):
+        if cloud_defaults.get("firebaseConfig"):
+            merged_settings["firebaseConfig"] = dict(cloud_defaults["firebaseConfig"])
+            if not merged_settings.get("firebaseHostingUrl"):
+                merged_settings["firebaseHostingUrl"] = str(cloud_defaults.get("firebaseHostingUrl") or "")
+    if cloud_defaults.get("distributionMode") == "friend":
+        merged_settings["autoDeployWeb"] = False
+    if "onboardingCompleted" not in raw_settings:
+        merged_settings["onboardingCompleted"] = bool(courses or tasks or merged_settings.get("firebaseUid"))
 
     # Normalize task requirements (support both string[] and {id,text,done}[])
     for t in tasks:
@@ -626,6 +722,8 @@ def refresh_web_version_check() -> dict:
 
 def run_web_deploy(access_token: str = "", auto: bool = False) -> dict:
     global LAST_WEB_VERSION_CHECK, SYNC_VERSION
+    if is_friend_distribution():
+        return {"ok": False, "error": "متاح لمالك النسخة فقط"}
     with WEB_DEPLOY_LOCK:
         if access_token:
             cache_hosting_token(access_token)
@@ -698,9 +796,10 @@ def web_version_watcher_loop():
     time.sleep(2.5)
     while True:
         try:
-            chk = refresh_web_version_check()
-            if chk.get("status") == "outdated" and chk.get("autoDeployWeb") and has_warm_hosting_token():
-                run_web_deploy(auto=True)
+            if not is_friend_distribution():
+                chk = refresh_web_version_check()
+                if chk.get("status") == "outdated" and chk.get("autoDeployWeb") and has_warm_hosting_token():
+                    run_web_deploy(auto=True)
         except Exception:
             pass
         time.sleep(1800)
@@ -1010,6 +1109,21 @@ def enqueue_desktop_notification(title: str, body: str, task_id: str = "", urgen
             del PENDING_TRAY_NOTIFICATIONS[:-30]
         if len(PENDING_UI_NOTIFICATIONS) > 30:
             del PENDING_UI_NOTIFICATIONS[:-30]
+    if sys.platform.startswith("linux"):
+        ns_bin = shutil.which("notify-send")
+        if ns_bin:
+            try:
+                urgency = "critical" if urgent else "normal"
+                proc = subprocess.Popen(
+                    [ns_bin, "-u", urgency, "-a", "Masar", "--", html.escape(str(title)[:120]), html.escape(str(body)[:400])],
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                threading.Thread(target=proc.wait, daemon=True).start()
+            except OSError:
+                pass
     return notif
 
 
@@ -2086,7 +2200,53 @@ def get_exe_path() -> Path:
     return ROOT_DIR / "Masar.exe"
 
 
+def _escape_desktop_exec_arg(val: str) -> str:
+    s = str(val)
+    if any(ch in s for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid control character in desktop entry path")
+    for a, b in (("\\", "\\\\"), ('"', '\\"'), ("`", "\\`"), ("$", "\\$"), ("%", "%%")):
+        s = s.replace(a, b)
+    return s
+
+
+def _write_desktop_file_safe(path: Path, content: str, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def _linux_desktop_entry(minimized: bool = False) -> str:
+    start_sh = ROOT_DIR / "start-masar.sh"
+    if start_sh.exists():
+        exec_cmd = f'"{_escape_desktop_exec_arg(str(start_sh))}"' + (" --minimized" if minimized else "")
+    else:
+        py_bin = _escape_desktop_exec_arg(sys.executable or "python3")
+        srv_path = _escape_desktop_exec_arg(str(APP_DIR / "masar_server.py"))
+        exec_cmd = f'"{py_bin}" "{srv_path}"'
+    icon_str = str(MOBILE_DIR / "icon-192.png")
+    if any(ch in icon_str for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid control character in desktop entry icon path")
+    return (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Masar (مسار)\n"
+        "Comment=Masar Academic Deadline & Study Planner\n"
+        f"Exec={exec_cmd}\n"
+        f"Icon={icon_str}\n"
+        "Terminal=false\n"
+        "Categories=Education;Office;\n"
+    )
+
+
 def is_startup_enabled() -> bool:
+    if sys.platform.startswith("linux"):
+        return (Path.home() / ".config" / "autostart" / "masar.desktop").exists()
     if os.name != "nt":
         return False
     try:
@@ -2099,6 +2259,13 @@ def is_startup_enabled() -> bool:
 
 
 def set_startup_enabled(enable: bool) -> bool:
+    if sys.platform.startswith("linux"):
+        autostart_path = Path.home() / ".config" / "autostart" / "masar.desktop"
+        if enable:
+            _write_desktop_file_safe(autostart_path, _linux_desktop_entry(minimized=True), 0o600)
+        else:
+            autostart_path.unlink(missing_ok=True)
+        return is_startup_enabled()
     if os.name != "nt":
         return False
     import winreg
@@ -2114,9 +2281,36 @@ def set_startup_enabled(enable: bool) -> bool:
     return is_startup_enabled()
 
 
+def _create_linux_desktop_shortcut() -> str:
+    apps_file = Path.home() / ".local" / "share" / "applications" / "masar.desktop"
+    content = _linux_desktop_entry(minimized=False)
+    _write_desktop_file_safe(apps_file, content, 0o644)
+    desktop_dir = Path.home() / "Desktop"
+    if desktop_dir.is_dir():
+        desk_file = desktop_dir / "masar.desktop"
+        _write_desktop_file_safe(desk_file, content, 0o700)
+        gio_bin = shutil.which("gio")
+        if gio_bin:
+            try:
+                subprocess.run(
+                    [gio_bin, "set", str(desk_file), "metadata::trusted", "true"],
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return str(apps_file)
+
+
 def create_desktop_shortcut() -> str:
+    if sys.platform.startswith("linux"):
+        return _create_linux_desktop_shortcut()
     if os.name != "nt":
-        raise RuntimeError("Windows only")
+        raise RuntimeError("Windows or Linux only")
     exe = str(get_exe_path())
     icon = str(ASSETS_DIR / "masar.ico")
     workdir = str(ROOT_DIR)
@@ -2202,7 +2396,7 @@ class MasarHandler(BaseHTTPRequestHandler):
         try:
             self._handle_get()
         except Exception:
-            LOGGER.exception("Unhandled error in do_GET %s", self.path)
+            LOGGER.exception("Unhandled error in do_GET %s", urlparse(self.path).path)
             try:
                 self._send_json({"error": "Internal server error"}, 500)
             except Exception:
@@ -2262,7 +2456,8 @@ class MasarHandler(BaseHTTPRequestHandler):
         if p == "/cloud-login":
             qs = parse_qs(parsed.query)
             mode = (qs.get("mode") or ["login"])[0]
-            is_deploy_mode = mode == "deploy"
+            friend_mode = is_friend_distribution()
+            is_deploy_mode = (mode == "deploy") and (not friend_mode)
             with DB_LOCK:
                 cfg = DB["settings"].get("firebaseConfig") or {}
             cfg_json = json.dumps(cfg, ensure_ascii=False).replace("<", "\\u003c")
@@ -2367,6 +2562,14 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "X-Frame-Options": "DENY",
                     "Referrer-Policy": "no-referrer",
                     "Cache-Control": "no-store",
+                    "Content-Security-Policy": (
+                        "default-src 'self'; "
+                        "script-src 'self' 'unsafe-inline' https://www.gstatic.com; "
+                        "style-src 'self' 'unsafe-inline'; "
+                        "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; "
+                        "frame-src https://*.firebaseapp.com https://accounts.google.com; "
+                        "frame-ancestors 'none'"
+                    ),
                 },
             )
             return
@@ -2411,6 +2614,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         "webVersionCheck": LAST_WEB_VERSION_CHECK or None,
                         "hasWarmDeployToken": has_warm_hosting_token(),
                         "lastSchedulePdf": last_pdf,
+                        "isFriendDistribution": is_friend_distribution(),
+                        "hasSharedFirebaseDefaults": bool(get_default_cloud_bundle().get("firebaseConfig")),
+                        "detectedBrowsers": list(detect_installed_browsers().keys()),
                     },
                 })
             return
@@ -2480,6 +2686,54 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     items = list(PENDING_TRAY_NOTIFICATIONS)
                     PENDING_TRAY_NOTIFICATIONS.clear()
             self._send_json({"notifications": items})
+            return
+
+        if p == "/api/release/download-friends-zip":
+            if is_friend_distribution():
+                self._send_json({"error": "متاح لمالك النسخة فقط"}, 403)
+                return
+            zip_path = get_friends_release_zip_path()
+            if not zip_path.exists():
+                with DB_LOCK:
+                    fb_cfg = dict(DB["settings"].get("firebaseConfig") or {})
+                    h_url = get_effective_hosting_url()
+                ver = str(firebase_hosting_deploy.LOCAL_VERSION_INFO.get("version") or "4.0.0")
+                release_builder.build_friend_release_zip(ROOT_DIR, zip_path, fb_cfg or None, h_url, version=ver)
+            safe_fname = re.sub(r"[^0-9A-Za-z._\-]", "_", zip_path.name)
+            self._send_bytes(
+                zip_path.read_bytes(),
+                "application/zip",
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="{safe_fname}"',
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                    "Cache-Control": "no-store",
+                },
+            )
+            return
+
+        if p == "/api/release/download-ubuntu-tar":
+            if is_friend_distribution():
+                self._send_json({"error": "متاح لمالك النسخة فقط"}, 403)
+                return
+            tar_path = get_ubuntu_release_tar_path()
+            if not tar_path.exists():
+                with DB_LOCK:
+                    fb_cfg = dict(DB["settings"].get("firebaseConfig") or {})
+                    h_url = get_effective_hosting_url()
+                ver = str(firebase_hosting_deploy.LOCAL_VERSION_INFO.get("version") or "4.0.0")
+                release_builder.build_ubuntu_release_tar_gz(ROOT_DIR, tar_path, fb_cfg or None, h_url, version=ver)
+            safe_fname = re.sub(r"[^0-9A-Za-z._\-]", "_", tar_path.name)
+            self._send_bytes(
+                tar_path.read_bytes(),
+                "application/gzip",
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="{safe_fname}"',
+                    "X-Content-Type-Options": "nosniff",
+                    "Referrer-Policy": "no-referrer",
+                    "Cache-Control": "no-store",
+                },
+            )
             return
 
         if p == "/api/export/ics":
@@ -2599,7 +2853,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
         try:
             self._handle_post()
         except Exception:
-            LOGGER.exception("Unhandled error in do_POST %s", self.path)
+            LOGGER.exception("Unhandled error in do_POST %s", urlparse(self.path).path)
             try:
                 self._send_json({"error": "Internal server error"}, 500)
             except Exception:
@@ -2631,7 +2885,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "desktopNotificationsEnabled", "geminiApiKey",
                     "telegramBotToken", "telegramChatId", "telegramEnabled",
                     "monitoredWhatsAppGroups", "freeSlots", "reminderRules", "autoDeployWeb",
-                    "dailyDigestEnabled", "dailyDigestHour",
+                    "dailyDigestEnabled", "dailyDigestHour", "onboardingCompleted",
                 }
                 free_slots_changed = "freeSlots" in body
                 wa_changed = "monitoredWhatsAppGroups" in body
@@ -2641,7 +2895,11 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         if k in ("geminiApiKey", "telegramBotToken") and not str(v or "").strip():
                             # Write-only secret fields: empty input preserves stored secret unless explicitly cleared
                             continue
-                        if k == "dailyDigestHour":
+                        if k == "onboardingCompleted":
+                            DB["settings"][k] = bool(v)
+                        elif k == "autoDeployWeb" and is_friend_distribution():
+                            DB["settings"][k] = False
+                        elif k == "dailyDigestHour":
                             try:
                                 DB["settings"][k] = max(0, min(23, int(8 if v is None or str(v).strip() == "" else v)))
                             except Exception:
@@ -2697,9 +2955,112 @@ if (!cfg.apiKey || !cfg.projectId) {{
 
         if p == "/api/extension/open-folder":
             ensure_sync_token_and_extension()
-            if os.name == "nt" and EXTENSION_DIR.exists():
-                os.startfile(str(EXTENSION_DIR))
+            if EXTENSION_DIR.exists():
+                open_path_in_os(EXTENSION_DIR)
             self._send_json({"ok": True, "path": str(EXTENSION_DIR)})
+            return
+
+        if p == "/api/extension/prepare-install":
+            ensure_sync_token_and_extension()
+            req_browser = str(body.get("browser") or "").strip().lower()
+            open_folder = bool(body.get("openFolder", True))
+            browsers = detect_installed_browsers()
+            if open_folder and EXTENSION_DIR.exists():
+                open_path_in_os(EXTENSION_DIR)
+            chosen_browser = req_browser if req_browser in browsers else next(iter(browsers.keys()), "")
+            browser_opened = ""
+            if chosen_browser:
+                ext_page = f"{chosen_browser}://extensions"
+                try:
+                    subprocess.Popen(
+                        [browsers[chosen_browser], ext_page],
+                        shell=False,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    browser_opened = chosen_browser
+                except OSError as exc:
+                    LOGGER.warning("prepare-install browser launch failed: %s", exc)
+            self._send_json({
+                "ok": True,
+                "extensionDir": str(EXTENSION_DIR),
+                "browserOpened": browser_opened,
+                "detectedBrowsers": list(browsers.keys()),
+            })
+            return
+
+        if p == "/api/extension/launch-browser-with-ext":
+            ensure_sync_token_and_extension()
+            browsers = detect_installed_browsers()
+            req_browser = str(body.get("browser") or "").strip().lower()
+            chosen_browser = req_browser if req_browser in browsers else (next(iter(browsers.keys()), ""))
+            if not chosen_browser:
+                self._send_json({"error": "لم يتم العثور على متصفح Edge أو Chrome على الجهاز."}, 400)
+                return
+            target_map = {
+                "teams": "https://teams.microsoft.com",
+                "whatsapp": "https://web.whatsapp.com",
+            }
+            req_target = str(body.get("target") or "teams").strip().lower()
+            target_url = target_map.get(req_target, target_map["teams"])
+            profile_dir = DATA_DIR / "browser_sync_profile"
+            profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                os.chmod(profile_dir, 0o700)
+            except OSError:
+                pass
+            try:
+                subprocess.Popen(
+                    [
+                        browsers[chosen_browser],
+                        f"--user-data-dir={profile_dir}",
+                        f"--load-extension={EXTENSION_DIR}",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        target_url,
+                    ],
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError as exc:
+                LOGGER.warning("launch-browser-with-ext failed: %s", exc)
+                self._send_json({"error": "تعذر تشغيل المتصفح المحدد."}, 500)
+                return
+            self._send_json({
+                "ok": True,
+                "browser": chosen_browser,
+                "targetUrl": target_url,
+                "extensionDir": str(EXTENSION_DIR),
+            })
+            return
+
+        if p == "/api/release/build-friends-zip":
+            if is_friend_distribution():
+                self._send_json({"error": "متاح لمالك النسخة فقط"}, 403)
+                return
+            with DB_LOCK:
+                fb_cfg = dict(DB["settings"].get("firebaseConfig") or {})
+                h_url = get_effective_hosting_url()
+            ver = str(firebase_hosting_deploy.LOCAL_VERSION_INFO.get("version") or "4.0.0")
+            zip_path = get_friends_release_zip_path()
+            res = release_builder.build_friend_release_zip(ROOT_DIR, zip_path, fb_cfg or None, h_url, version=ver)
+            self._send_json({**res, "downloadUrl": "/api/release/download-friends-zip"})
+            return
+
+        if p == "/api/release/build-ubuntu-tar":
+            if is_friend_distribution():
+                self._send_json({"error": "متاح لمالك النسخة فقط"}, 403)
+                return
+            with DB_LOCK:
+                fb_cfg = dict(DB["settings"].get("firebaseConfig") or {})
+                h_url = get_effective_hosting_url()
+            ver = str(firebase_hosting_deploy.LOCAL_VERSION_INFO.get("version") or "4.0.0")
+            tar_path = get_ubuntu_release_tar_path()
+            res = release_builder.build_ubuntu_release_tar_gz(ROOT_DIR, tar_path, fb_cfg or None, h_url, version=ver)
+            self._send_json({**res, "downloadUrl": "/api/release/download-ubuntu-tar"})
             return
 
         # --- Semesters ---
@@ -3190,8 +3551,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not fpath:
                 self._send_json({"error": "File missing"}, 404)
                 return
-            if os.name == "nt":
-                os.startfile(str(fpath))
+            open_path_in_os(fpath)
             self._send_json({"ok": True})
             return
 
@@ -3293,11 +3653,11 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 auto_deploy_on = bool(DB["settings"].get("autoDeployWeb", True))
                 SYNC_VERSION += 1
                 save_db(DB, trigger_cloud=False)
-            if hosting_tok:
+            if hosting_tok and not is_friend_distribution():
                 cache_hosting_token(hosting_tok)
             sync_res = run_cloud_sync_once()
             auto_deploy_started = False
-            if hosting_tok and auto_deploy_on and not skip_auto_deploy:
+            if hosting_tok and auto_deploy_on and (not skip_auto_deploy) and (not is_friend_distribution()):
                 def _maybe_auto_deploy():
                     chk = refresh_web_version_check()
                     if chk.get("status") == "outdated":
@@ -3308,6 +3668,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
             return
 
         if p == "/api/cloud/deploy-web":
+            if is_friend_distribution():
+                self._send_json({"error": "متاح لمالك النسخة فقط"}, 403)
+                return
             tok = str(body.get("hostingAccessToken") or "").strip()[:4096]
             res = run_web_deploy(tok, auto=False)
             self._send_json(res, 200 if (res.get("ok") or res.get("needsAuth")) else 502)
@@ -3331,8 +3694,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
 
         if p == "/api/cloud/open-mobile-folder":
             MOBILE_DIR.mkdir(parents=True, exist_ok=True)
-            if os.name == "nt":
-                os.startfile(str(MOBILE_DIR))
+            open_path_in_os(MOBILE_DIR)
             self._send_json({"ok": True, "path": str(MOBILE_DIR)})
             return
 

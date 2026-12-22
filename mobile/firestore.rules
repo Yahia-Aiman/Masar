@@ -8,7 +8,11 @@ service cloud.firestore {
         && request.auth.uid == userId
         && request.resource.data.keys().hasOnly(['payloadJson', 'updatedAt', 'deviceName'])
         && request.resource.data.payloadJson is string
-        && request.resource.data.payloadJson.size() <= 950000;
+        && request.resource.data.payloadJson.size() <= 950000
+        && request.resource.data.updatedAt is string
+        && request.resource.data.updatedAt.size() <= 40
+        && request.resource.data.deviceName is string
+        && request.resource.data.deviceName.size() <= 120;
       allow delete: if request.auth != null && request.auth.uid == userId;
     }
     match /users/{userId}/files/{fileId} {
@@ -17,8 +21,14 @@ service cloud.firestore {
         && request.auth.uid == userId
         && fileId.matches('^f_[a-f0-9]{12,24}$')
         && request.resource.data.keys().hasOnly(['name', 'mimeType', 'base64Data', 'updatedAt'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 240
+        && request.resource.data.mimeType is string
+        && request.resource.data.mimeType.size() <= 120
         && request.resource.data.base64Data is string
-        && request.resource.data.base64Data.size() <= 850000;
+        && request.resource.data.base64Data.size() <= 850000
+        && request.resource.data.updatedAt is string
+        && request.resource.data.updatedAt.size() <= 40;
       allow delete: if request.auth != null && request.auth.uid == userId;
     }
   }

@@ -62,7 +62,7 @@ namespace MasarDesktop
                     if (!StartPythonBackend())
                     {
                         MessageBox.Show(
-                            "تعذر تشغيل خادم مسار المحلي (Python).\nتأكد من وجود Python على الجهاز وملف app\\masar_server.py.",
+                            "تعذر تشغيل خادم مسار المحلي (Python).\nتأكد من تثبيت Python 3 على الجهاز أو شغّل ملف ابدأ-مسار.bat.",
                             "مسار - خطأ في التشغيل",
                             MessageBoxButtons.OK,
                             MessageBoxIcon.Error
@@ -90,8 +90,15 @@ namespace MasarDesktop
 
         static string FindPythonExecutable()
         {
-            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var candidates = new List<string>();
+
+            // Check bundled portable Python first for zero-setup friend distributions
+            string bundledPyw = Path.Combine(_rootDir, "python", "pythonw.exe");
+            string bundledPy = Path.Combine(_rootDir, "python", "python.exe");
+            if (File.Exists(bundledPyw)) return bundledPyw;
+            if (File.Exists(bundledPy)) return bundledPy;
+
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
 
             // Check specific installed Python 3.x folders first (pythonw avoids console flash)
             string pyBase = Path.Combine(localApp, "Python");

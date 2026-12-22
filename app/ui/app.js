@@ -1759,6 +1759,7 @@ function autoSyncDialog() {
     ? new Date(s.lastSyncAt).toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' })
     : 'لم تتم مزامنة بعد';
 
+  const defaultBrowser = Array.isArray(sys.detectedBrowsers) && sys.detectedBrowsers.length ? sys.detectedBrowsers[0] : '';
   show(
     'autosync',
     'السحب التلقائي (Teams وواتساب وتليجرام)',
@@ -1771,8 +1772,13 @@ function autoSyncDialog() {
     '<li>افتح <strong>Microsoft Teams</strong> واضغط أيقونة الإضافة لتأكيد موادك مرة واحدة — بعدها أي بوست أو واجب جديد يتسحب تلقائيًا!</li>' +
     '</ol>' +
     '<div class="actions">' +
-    btn('openExtFolder', 'فتح مجلد الإضافة الجاهزة', 'external', 'primary') +
+    btn('launchBrowserWithExt', 'تشغيل متصفح جاهز بالإضافة على Teams', 'external', 'primary', 'teams') +
+    btn('prepareExtInstall', 'فتح صفحة الإضافات + نسخ المسار', 'clip', 'control', defaultBrowser) +
+    '</div>' +
+    '<div class="actions">' +
+    btn('openExtFolder', 'فتح مجلد الإضافة', 'external', 'control') +
     btn('downloadExtZip', 'تحميل الإضافة (.zip)', 'download', 'control') +
+    btn('openOnboarding', 'معالج البدء السريع', 'bolt', 'control') +
     '</div>' +
     '<div class="actions">' +
     '<a class="control" style="text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:7px" href="https://teams.microsoft.com" target="_blank" rel="noopener noreferrer">' + icon('external') + 'فتح Teams</a>' +
@@ -1823,13 +1829,58 @@ function parseFirebaseConfigInput(rawText) {
   return (out.apiKey && out.projectId) ? out : null;
 }
 
-function cloudSyncDialog() {
+function onboardingDialog() {
   const s = dbState.settings || {};
   const sys = dbState.system || {};
   const cfg = (s.firebaseConfig && s.firebaseConfig.projectId) ? s.firebaseConfig : null;
   const connected = Boolean(s.cloudConnected);
-  const hostUrl = String(s.firebaseHostingUrl || (cfg ? ('https://' + cfg.projectId + '.web.app') : '')).trim();
-  const locVer = sys.localVersion || { version: '3.5.0', build: '', changes: [] };
+  const hostUrl = safeHttpUrl(String(s.firebaseHostingUrl || (cfg ? ('https://' + cfg.projectId + '.web.app') : '')).trim());
+  const extDir = sys.extensionDir || '';
+  const hasBrowsers = Array.isArray(sys.detectedBrowsers) && sys.detectedBrowsers.length > 0;
+  const defaultBrowser = hasBrowsers ? sys.detectedBrowsers[0] : '';
+
+  show(
+    'onboarding',
+    'أهلاً بك في مسار — الإعداد في 3 خطوات سريعة',
+    '<div class="panel secondary">' +
+    '<div class="between"><strong>1) حسابك والمزامنة مع الموبايل</strong><span class="' + (connected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (connected ? 'متصل ✓' : 'جاهز بضغطة واحدة') + '</span></div>' +
+    '<p class="quiet" style="font-size:.84rem;line-height:1.6">سجّل الدخول بحساب Google فقط (بدون أي إعداد Firebase). بياناتك وموادك معزولة تماماً داخل حسابك.</p>' +
+    '<div class="actions">' +
+    (connected
+      ? '<span class="good" style="font-size:.86rem">تم الربط بنجاح: ' + esc(s.firebaseEmail || 'Google') + ' ✓</span>'
+      : (cfg ? btn('cloudGoogleLogin', 'تسجيل الدخول بحساب Google', 'bolt', 'primary') : '<span class="quiet">افتح «تطبيق الموبايل» لضبط Firebase.</span>')) +
+    '</div>' +
+    (hostUrl ? '<div class="quiet" style="font-size:.82rem">رابط الموبايل (افتحه من Chrome واضغط إضافة للشاشة الرئيسية): <a href="' + esc(hostUrl) + '" target="_blank" rel="noopener noreferrer" dir="ltr" style="color:var(--accent)">' + esc(hostUrl) + '</a></div>' : '') +
+    '</div>' +
+
+    '<div class="panel secondary">' +
+    '<strong>2) تشغيل إضافة المتصفح (Teams و WhatsApp Web)</strong>' +
+    '<p class="quiet" style="font-size:.84rem;line-height:1.6">اختر الطريقة الأسهل لك:</p>' +
+    '<div class="actions">' +
+    btn('launchBrowserWithExt', 'تشغيل متصفح جاهز بالإضافة على Teams فوراً', 'external', 'primary', 'teams') +
+    btn('prepareExtInstall', 'تثبيت دائم في متصفحك (فتح الإضافات + نسخ المسار)', 'clip', 'control', defaultBrowser) +
+    '</div>' +
+    '<p class="quiet" style="font-size:.78rem;line-height:1.55">للتثبيت الدائم: فعّل <strong>Developer mode</strong> ثم اضغط <strong>Load unpacked</strong> والصق المسار المنسوخ: <bdi dir="ltr" style="color:var(--accent)">' + esc(extDir) + '</bdi></p>' +
+    '</div>' +
+
+    '<div class="panel secondary">' +
+    '<strong>3) اسحب موادك وابدأ فوراً</strong>' +
+    '<p class="quiet" style="font-size:.84rem;line-height:1.6">افتح <strong>Microsoft Teams</strong> ← اضغط أيقونة مسار ← حدّد موادك، وبعدها كل واجب وامتحان ومحاضرة هتنزل تلقائياً على جهازك وموبايلك!</p>' +
+    '<div class="actions">' +
+    btn('completeOnboarding', 'ابدأ استخدام مسار الآن', 'check', 'primary') +
+    btn('autosync', 'إعدادات السحب التلقائي', 'bolt', 'control') +
+    '</div></div>'
+  );
+}
+
+function cloudSyncDialog() {
+  const s = dbState.settings || {};
+  const sys = dbState.system || {};
+  const isFriend = Boolean(sys.isFriendDistribution);
+  const cfg = (s.firebaseConfig && s.firebaseConfig.projectId) ? s.firebaseConfig : null;
+  const connected = Boolean(s.cloudConnected);
+  const hostUrl = safeHttpUrl(String(s.firebaseHostingUrl || (cfg ? ('https://' + cfg.projectId + '.web.app') : '')).trim());
+  const locVer = sys.localVersion || { version: '4.0.0', build: '', changes: [] };
   const chk = sys.webVersionCheck || null;
   const webVerLabel = chk?.web?.version
     ? (/^\d/.test(chk.web.version) ? 'v' + chk.web.version : chk.web.version)
@@ -1844,16 +1895,14 @@ function cloudSyncDialog() {
   const autoDeployOn = s.autoDeployWeb !== false;
 
   let magicLink = '';
-  if (hostUrl && cfg) {
+  if (!isFriend && hostUrl && cfg) {
     try {
       const b64 = btoa(JSON.stringify(cfg));
       magicLink = hostUrl.replace(/\/+$/, '') + '/#cfg=' + encodeURIComponent(b64);
     } catch {}
   }
 
-  show(
-    'cloud',
-    'تطبيق الموبايل والمزامنة السحابية',
+  const ownerDeployPanel = isFriend ? '' : (
     '<div class="panel secondary">' +
     '<div class="between"><strong>مقارنة الإصدار والنشر المباشر على الويب</strong>' + statusBadge + '</div>' +
     '<div class="ver-grid">' +
@@ -1870,11 +1919,18 @@ function cloudSyncDialog() {
     '<div class="actions">' +
     (cfg ? btn('deployWebNow', isOutdated ? 'نشر التحديث على الويب الآن (ثانيتين)' : 'إعادة نشر نسخة الويب الآن', 'bolt', isOutdated ? 'primary' : 'control') : '') +
     btn('checkWebVersion', 'فحص الإصدار الآن', 'reset', 'control') +
-    '</div></div>' +
+    '</div></div>'
+  );
+
+  show(
+    'cloud',
+    'تطبيق الموبايل والمزامنة السحابية',
+    ownerDeployPanel +
 
     '<div class="panel secondary">' +
-    '<div class="between"><strong>حالة الربط مع Firebase (جوجل)</strong><span class="' + (connected ? 'good' : 'quiet') + '" style="font-size:.84rem">' +
+    '<div class="between"><strong>' + (isFriend ? 'حسابك السحابي (Google)' : 'حالة الربط مع Firebase (جوجل)') + '</strong><span class="' + (connected ? 'good' : 'quiet') + '" style="font-size:.84rem">' +
     (connected ? 'متصل ✓ (' + esc(s.firebaseEmail || 'Google') + ')' : 'غير مربوط بعد') + '</span></div>' +
+    (isFriend ? '<p class="quiet" style="font-size:.82rem;line-height:1.55">بياناتك معزولة تماماً داخل حساب جوجل الخاص بك — لا يحتاج أي إعداد قاعدة بيانات.</p>' : '') +
     (s.lastCloudSyncAt ? '<p class="quiet" style="font-size:.82rem">آخر مزامنة للبيانات: ' + new Date(s.lastCloudSyncAt).toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' }) + '</p>' : '') +
     (s.lastCloudSyncError ? '<p class="warn" style="font-size:.82rem">' + esc(s.lastCloudSyncError) + '</p>' : '') +
     '<div class="actions">' +
@@ -1886,14 +1942,14 @@ function cloudSyncDialog() {
     '</div></div>' +
 
     '<div class="panel secondary">' +
-    '<h3>رابط تطبيق الموبايل (Firebase Hosting)</h3>' +
-    '<p class="quiet" style="font-size:.83rem;line-height:1.6">رابط موبايلك المباشر: ' + (hostUrl ? '<a href="' + esc(hostUrl) + '" target="_blank" dir="ltr" style="color:var(--accent)">' + esc(hostUrl) + '</a>' : 'غير مضبوط') + '. افتحه من كروم على الموبايل واضغط <b>إضافة إلى الشاشة الرئيسية</b> — وأي تحديث جديد على الكمبيوتر يمكنك رفعه بضغطة واحدة من الزر بالأعلى بدون Cloud Shell!</p>' +
+    '<h3>رابط تطبيق الموبايل</h3>' +
+    '<p class="quiet" style="font-size:.83rem;line-height:1.6">رابط موبايلك المباشر: ' + (hostUrl ? '<a href="' + esc(hostUrl) + '" target="_blank" rel="noopener noreferrer" dir="ltr" style="color:var(--accent)">' + esc(hostUrl) + '</a>' : 'غير مضبوط') + '. افتحه من كروم على الموبايل وسجّل بنفس حساب جوجل ثم اضغط <b>إضافة إلى الشاشة الرئيسية</b>.</p>' +
     '<div class="actions">' +
-    (magicLink ? btn('copyMagicLink', 'نسخ رابط الموبايل السريع', 'clip', 'control', magicLink) : '') +
-    btn('openMobileFolder', 'فتح مجلد تطبيق الموبايل', 'external', 'control') +
+    (hostUrl ? btn('copyMagicLink', isFriend ? 'نسخ رابط الموبايل' : 'نسخ رابط الموبايل السريع', 'clip', 'control', magicLink || hostUrl) : '') +
+    (!isFriend ? btn('openMobileFolder', 'فتح مجلد تطبيق الموبايل', 'external', 'control') : '') +
     '</div></div>' +
 
-    '<details class="panel"><summary style="cursor:pointer;font-weight:650">إعدادات مشروع Firebase (مضبوطة مسبقاً)</summary>' +
+    '<details class="panel"><summary style="cursor:pointer;font-weight:650">' + (isFriend ? 'إعدادات متقدمة (استخدام مشروع Firebase خاص بك)' : 'إعدادات مشروع Firebase (مضبوطة مسبقاً)') + '</summary>' +
     '<form id="desktopFbForm" class="secondary" style="margin-top:12px">' +
     '<textarea name="fbConfigText" dir="ltr" rows="5" placeholder="const firebaseConfig = { apiKey: &quot;...&quot;, authDomain: &quot;...&quot;, projectId: &quot;...&quot; };">' + esc(cfg ? JSON.stringify(cfg, null, 2) : '') + '</textarea>' +
     '<label>رابط موقع الموبايل (Firebase Hosting)<input name="hostingUrl" dir="ltr" type="url" value="' + esc(hostUrl) + '" placeholder="https://masar-c074a.web.app"></label>' +
@@ -2100,19 +2156,38 @@ function readDraftRulesFromDOM() {
 function settingsDialog() {
   const s = dbState.settings;
   const sys = dbState.system || {};
+  const isFriend = Boolean(sys.isFriendDistribution);
   const isLight = s.theme === 'light';
 
   show(
     'setting',
     'الإعدادات',
-    '<div class="panel secondary">' +
-    '<div class="between"><strong>تطبيق الموبايل والمزامنة السحابية (Google / Firebase)</strong><span class="' + (s.cloudConnected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.cloudConnected ? 'متصل ✓' : 'جاهز للإعداد') + '</span></div>' +
-    '<p class="quiet">إصدار الكمبيوتر: <bdi dir="ltr">v' + esc(sys.localVersion?.version || '3.5.0') + '</bdi> · إصدار الويب: <bdi dir="ltr">' + esc(sys.webVersionCheck?.web?.version ? (/^\d/.test(sys.webVersionCheck.web.version) ? 'v' + sys.webVersionCheck.web.version : sys.webVersionCheck.web.version) : 'اضغط للفحص') + '</bdi>' +
-    (sys.webVersionCheck?.status === 'outdated' ? ' <span class="ver-badge-old">يحتاج نشر ⚠️</span>' : (sys.webVersionCheck?.status === 'up_to_date' ? ' <span class="ver-badge-ok">مطابق ✓</span>' : '')) + '</p>' +
-    '<div class="actions">' +
-    btn('cloudSync', 'مقارنة الإصدار والنشر على الويب', 'bolt', 'primary') +
-    (sys.webVersionCheck?.status === 'outdated' ? btn('deployWebNow', 'نشر الآن', 'download', 'control') : '') +
-    '</div></div>' +
+    (isFriend
+      ? '<div class="panel secondary">' +
+        '<div class="between"><strong>حسابك والمزامنة مع الموبايل</strong><span class="' + (s.cloudConnected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.cloudConnected ? 'متصل ✓' : 'غير متصل') + '</span></div>' +
+        '<p class="quiet">اربط حساب جوجل الخاص بك لمزامنة جدولك وموادك مع الموبايل تلقائياً.</p>' +
+        '<div class="actions">' +
+        btn('cloudSync', 'إدارة الحساب ورابط الموبايل', 'bolt', 'primary') +
+        btn('openOnboarding', 'معالج البدء السريع', 'reset', 'control') +
+        '</div></div>'
+      : '<div class="panel secondary">' +
+        '<div class="between"><strong>تطبيق الموبايل والمزامنة السحابية (Google / Firebase)</strong><span class="' + (s.cloudConnected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.cloudConnected ? 'متصل ✓' : 'جاهز للإعداد') + '</span></div>' +
+        '<p class="quiet">إصدار الكمبيوتر: <bdi dir="ltr">v' + esc(sys.localVersion?.version || '4.0.0') + '</bdi> · إصدار الويب: <bdi dir="ltr">' + esc(sys.webVersionCheck?.web?.version ? (/^\d/.test(sys.webVersionCheck.web.version) ? 'v' + sys.webVersionCheck.web.version : sys.webVersionCheck.web.version) : 'اضغط للفحص') + '</bdi>' +
+        (sys.webVersionCheck?.status === 'outdated' ? ' <span class="ver-badge-old">يحتاج نشر ⚠️</span>' : (sys.webVersionCheck?.status === 'up_to_date' ? ' <span class="ver-badge-ok">مطابق ✓</span>' : '')) + '</p>' +
+        '<div class="actions">' +
+        btn('cloudSync', 'مقارنة الإصدار والنشر على الويب', 'bolt', 'primary') +
+        (sys.webVersionCheck?.status === 'outdated' ? btn('deployWebNow', 'نشر الآن', 'download', 'control') : '') +
+        '</div></div>' +
+
+        '<div class="panel secondary">' +
+        '<div class="between"><strong>مشاركة مسار مع أصدقائك</strong><span class="good" style="font-size:.82rem">آمن بدون أسرار ✓</span></div>' +
+        '<p class="quiet">يبني نسخة نظيفة تماماً (بدون بياناتك أو توكناتك) مربوطة مسبقاً بنفس مشروع Firebase بحيث يدخل كل صديق بحسابه فقط.</p>' +
+        '<div class="actions">' +
+        btn('buildFriendsRelease', 'نسخة Windows للأصدقاء (.zip)', 'download', 'primary') +
+        btn('buildUbuntuRelease', 'نسخة Ubuntu / Linux (.tar.gz)', 'download', 'control') +
+        btn('copyFirestoreRules', 'نسخ قواعد Firestore المحصّنة', 'file', 'control') +
+        btn('openOnboarding', 'معاينة معالج البداية', 'eye', 'control') +
+        '</div></div>') +
 
     '<div class="panel secondary">' +
     '<div class="between"><strong>السحب التلقائي (Teams · واتساب · تليجرام)</strong><span class="good" style="font-size:.82rem">جاهز</span></div>' +
@@ -2563,8 +2638,93 @@ async function action(a, v) {
       } catch (err) { toast(err.message); }
       break;
     case 'copyFirestoreRules': {
-      const rules = "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /users/{userId}/{document=**} {\n      allow read, write: if request.auth != null && request.auth.uid == userId;\n    }\n  }\n}";
-      try { await navigator.clipboard.writeText(rules); toast('تم نسخ قواعد أمان Firestore ✓'); } catch { toast('ملف القواعد موجود في mobile/firestore.rules'); }
+      const rules = [
+        "rules_version = '2';",
+        "service cloud.firestore {",
+        "  match /databases/{database}/documents {",
+        "    match /users/{userId}/masar/state {",
+        "      allow read: if request.auth != null && request.auth.uid == userId;",
+        "      allow create, update: if request.auth != null",
+        "        && request.auth.uid == userId",
+        "        && request.resource.data.keys().hasOnly(['payloadJson', 'updatedAt', 'deviceName'])",
+        "        && request.resource.data.payloadJson is string",
+        "        && request.resource.data.payloadJson.size() <= 950000",
+        "        && request.resource.data.updatedAt is string",
+        "        && request.resource.data.updatedAt.size() <= 40",
+        "        && request.resource.data.deviceName is string",
+        "        && request.resource.data.deviceName.size() <= 120;",
+        "      allow delete: if request.auth != null && request.auth.uid == userId;",
+        "    }",
+        "    match /users/{userId}/files/{fileId} {",
+        "      allow read: if request.auth != null && request.auth.uid == userId;",
+        "      allow create, update: if request.auth != null",
+        "        && request.auth.uid == userId",
+        "        && fileId.matches('^f_[a-f0-9]{12,24}$')",
+        "        && request.resource.data.keys().hasOnly(['name', 'mimeType', 'base64Data', 'updatedAt'])",
+        "        && request.resource.data.name is string",
+        "        && request.resource.data.name.size() <= 240",
+        "        && request.resource.data.mimeType is string",
+        "        && request.resource.data.mimeType.size() <= 120",
+        "        && request.resource.data.base64Data is string",
+        "        && request.resource.data.base64Data.size() <= 850000",
+        "        && request.resource.data.updatedAt is string",
+        "        && request.resource.data.updatedAt.size() <= 40;",
+        "      allow delete: if request.auth != null && request.auth.uid == userId;",
+        "    }",
+        "  }",
+        "}"
+      ].join('\n');
+      try { await navigator.clipboard.writeText(rules); toast('تم نسخ قواعد أمان Firestore المحصّنة ✓'); } catch { toast('ملف القواعد موجود في mobile/firestore.rules'); }
+      break;
+    }
+    case 'openOnboarding':
+      onboardingDialog();
+      break;
+    case 'completeOnboarding':
+      try {
+        await api('/api/settings', 'POST', { onboardingCompleted: true });
+        dbState.settings.onboardingCompleted = true;
+        close();
+        toast('أهلاً بك في مسار! تقدر تفتح المعالج بأي وقت من السحب التلقائي ✓');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'prepareExtInstall': {
+      try {
+        const res = await api('/api/extension/prepare-install', 'POST', { browser: v || '', openFolder: true });
+        if (res.extensionDir && navigator.clipboard) {
+          try { await navigator.clipboard.writeText(res.extensionDir); } catch {}
+        }
+        toast('تم نسخ مسار الإضافة وفتح المجلد' + (res.browserOpened ? (' وصفحة إضافات ' + res.browserOpened) : '') + ' — فعّل Developer mode ثم Load unpacked ✓');
+      } catch (err) { toast('تعذر تجهيز الإضافة: ' + err.message); }
+      break;
+    }
+    case 'launchBrowserWithExt': {
+      try {
+        const res = await api('/api/extension/launch-browser-with-ext', 'POST', { target: v || 'teams' });
+        toast('تم تشغيل ' + (res.browser || 'المتصفح') + ' بالإضافة محمّلة جاهزة على Teams ✓');
+      } catch (err) { toast('تعذر تشغيل المتصفح: ' + err.message); }
+      break;
+    }
+    case 'buildFriendsRelease': {
+      try {
+        toast('جاري تجهيز نسخة الأصدقاء النظيفة...');
+        const res = await api('/api/release/build-friends-zip', 'POST', {});
+        const mb = Math.round(((Number(res.sizeBytes || 0)) / 1048576) * 100) / 100;
+        toast('تم تجهيز ' + (res.fileName || 'Masar-Friends.zip') + ' (' + mb + ' MB · ' + (res.fileCount || 0) + ' ملف) بدون أي أسرار ✓');
+        const dl = String(res.downloadUrl || '');
+        if (dl.startsWith('/') && !dl.startsWith('//') && !dl.startsWith('/\\')) window.location.href = apiDirectUrl(dl);
+      } catch (err) { toast('تعذر بناء نسخة الأصدقاء: ' + err.message); }
+      break;
+    }
+    case 'buildUbuntuRelease': {
+      try {
+        toast('جاري تجهيز نسخة Ubuntu / Linux النظيفة...');
+        const res = await api('/api/release/build-ubuntu-tar', 'POST', {});
+        const mb = Math.round(((Number(res.sizeBytes || 0)) / 1048576) * 100) / 100;
+        toast('تم تجهيز ' + (res.fileName || 'Masar-Ubuntu.tar.gz') + ' (' + mb + ' MB · ' + (res.fileCount || 0) + ' ملف) بدون أي أسرار ✓');
+        const dl = String(res.downloadUrl || '');
+        if (dl.startsWith('/') && !dl.startsWith('//') && !dl.startsWith('/\\')) window.location.href = apiDirectUrl(dl);
+      } catch (err) { toast('تعذر بناء نسخة Ubuntu: ' + err.message); }
       break;
     }
     case 'copyMagicLink':
@@ -3283,13 +3443,23 @@ async function boot() {
     await syncFromServer();
     loadState = 'ready';
     render();
-    setTimeout(async () => {
-      try {
-        const chk = await api('/api/cloud/version-check');
-        if (dbState.system) dbState.system.webVersionCheck = chk;
-        render();
-      } catch {}
-    }, 1500);
+    if (
+      !dbState.settings?.onboardingCompleted
+      && !(dbState.courses || []).length
+      && !(dbState.tasks || []).length
+      && !dbState.settings?.cloudConnected
+    ) {
+      onboardingDialog();
+    }
+    if (!dbState.system?.isFriendDistribution) {
+      setTimeout(async () => {
+        try {
+          const chk = await api('/api/cloud/version-check');
+          if (dbState.system) dbState.system.webVersionCheck = chk;
+          render();
+        } catch {}
+      }, 1500);
+    }
   } catch (err) {
     loadState = 'error';
     loadErrorMsg = err.message || 'Server unavailable';
