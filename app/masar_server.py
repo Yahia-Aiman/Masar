@@ -1,0 +1,2792 @@
+#!/usr/bin/env python3
+"""
+Masar Desktop Backend Server (مسار)
+Zero-dependency Python 3 stdlib local server:
+- Atomic local JSON persistence (data/masar_db.json)
+- Local file attachment storage & native Windows open (os.startfile)
+- Fixed multi-stage reminder engine + Windows System Tray notification queue
+- Optional Telegram Bot & Gemini 2.5 Flash extraction + Smart Offline AR/EN parser
+- Collision-free Time-Blocking & Task Deduplication
+- Full JSON Backup/Restore & .ics Calendar export
+- Windows Startup & Desktop Shortcut helpers
+"""
+
+import base64
+import datetime
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import extension_builder  # noqa: E402
+import firebase_hosting_deploy  # noqa: E402
+import firebase_sync  # noqa: E402
+import pdf_schedule_parser  # noqa: E402
+import sync_engine  # noqa: E402
+
+PORT = int(os.environ.get("MASAR_PORT", "47821"))
+HOST = "127.0.0.1"
+
+APP_DIR = Path(__file__).resolve().parent
+ROOT_DIR = APP_DIR.parent
+UI_DIR = APP_DIR / "ui"
+ASSETS_DIR = APP_DIR / "assets"
+EXTENSION_DIR = ROOT_DIR / "extension"
+MOBILE_DIR = ROOT_DIR / "mobile"
+DATA_DIR = ROOT_DIR / "data"
+FILES_DIR = DATA_DIR / "files"
+DB_PATH = DATA_DIR / "masar_db.json"
+
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+FILES_DIR.mkdir(parents=True, exist_ok=True)
+
+DB_LOCK = threading.RLock()
+NOTIF_LOCK = threading.Lock()
+CLOUD_SYNC_LOCK = threading.Lock()
+CLOUD_SYNC_EVENT = threading.Event()
+WEB_DEPLOY_LOCK = threading.Lock()
+HOSTING_OAUTH_TOKEN = {"token": "", "expiresAt": 0.0}
+LAST_WEB_VERSION_CHECK = {}
+PENDING_TRAY_NOTIFICATIONS = []
+PENDING_UI_NOTIFICATIONS = []
+SERVER_INSTANCE = None
+SYNC_VERSION = 1
+
+COURSE_COLORS = [
+    "#c099ff",  # Computer Systems (Violet)
+    "#86adff",  # Linear Algebra (Periwinkle)
+    "#59daba",  # Programming I (Mint)
+    "#ffb575",  # Data Science (Amber)
+    "#eb91ce",  # Discrete Math (Pink)
+    "#66cced",  # Technical Writing (Sky)
+]
+
+COURSE_ICONS = ["computer", "matrix", "code", "chart", "network", "file"]
+
+VALID_TASK_TYPES = ("assignment", "exam", "quiz", "announcement", "project", "material", "grade", "wa_notice")
+
+
+def default_reminder_rules() -> dict:
+    """User-customizable multi-stage reminder cadence (synced PC <-> Mobile)."""
+    return {
+        "enabled": True,
+        "stages": [
+            {"id": "st_week", "label": "خلال أسبوع من الموعد", "withinDays": 7, "everyHours": 24, "enabled": True},
+            {"id": "st_2days", "label": "قبل الموعد بيومين", "withinDays": 2, "everyHours": 12, "enabled": True},
+            {"id": "st_sameday", "label": "في نفس اليوم (آخر 24 ساعة)", "withinDays": 1, "everyHours": 2, "enabled": True},
+        ],
+        "finalMinutes": [60, 15, 0],
+    }
+
+
+def utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def iso_now() -> str:
+    return utc_now().isoformat().replace("+00:00", "Z")
+
+
+def parse_iso(value: str):
+    if not value or not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.astimezone()
+        return dt.astimezone(datetime.timezone.utc)
+    except Exception:
+        return None
+
+
+def safe_id(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(6)}"
+
+
+def sanitize_url(raw: str) -> str:
+    if not isinstance(raw, str):
+        return ""
+    u = raw.strip()
+    if u.startswith("http://") or u.startswith("https://"):
+        return u[:1024]
+    return ""
+
+
+# =========================================================
+# 1. PERSISTENT ATOMIC DATABASE
+# =========================================================
+def default_db() -> dict:
+    now = iso_now()
+    sem_id = "sem_current"
+    return {
+        "version": 2,
+        "settings": {
+            "language": "ar",
+            "theme": "dark",
+            "compact": False,
+            "sort": "time",
+            "seenAlertsDate": "",
+            "focusSession": None,
+            "displayName": "مسار",
+            "activeSemesterId": sem_id,
+            "soundEnabled": True,
+            "desktopNotificationsEnabled": True,
+            "geminiApiKey": "",
+            "telegramBotToken": "",
+            "telegramChatId": "",
+            "telegramEnabled": False,
+            "syncToken": f"msr_{secrets.token_hex(20)}",
+            "monitoredWhatsAppGroups": [],
+            "lastSyncAt": "",
+            "firebaseConfig": {},
+            "firebaseUid": "",
+            "firebaseEmail": "",
+            "firebaseRefreshToken": "",
+            "firebaseHostingUrl": "",
+            "lastCloudSyncAt": "",
+            "lastCloudSyncError": "",
+            "autoDeployWeb": True,
+            "lastWebDeployAt": "",
+            "reminderRules": default_reminder_rules(),
+            "freeSlots": [
+                {"id": f"slot_def_{d}", "dayOfWeek": d, "startTime": "18:00", "endTime": "21:00"}
+                for d in [0, 1, 2, 3, 4]
+            ],
+            "updatedAt": now,
+        },
+        "semesters": [
+            {
+                "id": sem_id,
+                "name": "الفصل الدراسي الحالي",
+                "status": "active",
+                "startDate": now[:10],
+                "createdAt": now,
+                "updatedAt": now,
+            }
+        ],
+        "courses": [],
+        "tasks": [],
+        "filesMeta": {},
+        "deletedIds": {},
+        "cloudSyncedFileIds": [],
+    }
+
+
+def normalize_db(data: dict) -> dict:
+    base = default_db()
+    if not isinstance(data, dict):
+        return base
+    merged_settings = {**base["settings"], **(data.get("settings") or {})}
+    semesters = data.get("semesters") if isinstance(data.get("semesters"), list) and data.get("semesters") else base["semesters"]
+    courses = data.get("courses") if isinstance(data.get("courses"), list) else []
+    tasks = data.get("tasks") if isinstance(data.get("tasks"), list) else []
+    files_meta = data.get("filesMeta") if isinstance(data.get("filesMeta"), dict) else {}
+
+    # Normalize task requirements (support both string[] and {id,text,done}[])
+    for t in tasks:
+        reqs = t.get("requirements") or []
+        norm_reqs = []
+        for idx, r in enumerate(reqs):
+            if isinstance(r, str) and r.strip():
+                norm_reqs.append({"id": f"req_{idx}_{secrets.token_hex(3)}", "text": r.strip(), "done": False})
+            elif isinstance(r, dict) and str(r.get("text", "")).strip():
+                norm_reqs.append({
+                    "id": str(r.get("id") or safe_id("req")),
+                    "text": str(r.get("text", "")).strip()[:240],
+                    "done": bool(r.get("done", False)),
+                })
+        t["requirements"] = norm_reqs
+        t.setdefault("priority", "high" if t.get("type") == "exam" else "medium")
+        t.setdefault("notes", "")
+        t.setdefault("deadlineHistory", [])
+        t.setdefault("attachments", [])
+        t.setdefault("studyBlocks", [])
+        t.setdefault("sentReminderKeys", [])
+        t.setdefault("sources", [])
+        t.setdefault("estimatedMinutes", 240 if t.get("type") == "exam" else 120)
+
+    if not any(s.get("id") == merged_settings.get("activeSemesterId") for s in semesters):
+        active = next((s for s in semesters if s.get("status") == "active"), semesters[0])
+        merged_settings["activeSemesterId"] = active["id"]
+
+    return {
+        "version": 2,
+        "settings": merged_settings,
+        "semesters": semesters,
+        "courses": courses,
+        "tasks": tasks,
+        "filesMeta": files_meta,
+        "deletedIds": data.get("deletedIds") if isinstance(data.get("deletedIds"), dict) else {},
+        "cloudSyncedFileIds": data.get("cloudSyncedFileIds") if isinstance(data.get("cloudSyncedFileIds"), list) else [],
+    }
+
+
+def load_db() -> dict:
+    with DB_LOCK:
+        if not DB_PATH.exists():
+            db = default_db()
+            save_db(db)
+            return db
+        try:
+            raw = json.loads(DB_PATH.read_text(encoding="utf-8"))
+            return normalize_db(raw)
+        except Exception:
+            # Backup corrupted file and start fresh
+            try:
+                shutil.copy2(DB_PATH, DATA_DIR / f"masar_db_corrupt_{int(time.time())}.json")
+            except Exception:
+                pass
+            db = default_db()
+            save_db(db)
+            return db
+
+
+def save_db(db: dict, trigger_cloud: bool = True) -> None:
+    with DB_LOCK:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = DATA_DIR / "masar_db.json.tmp"
+        tmp.write_text(json.dumps(db, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, DB_PATH)
+    if trigger_cloud:
+        CLOUD_SYNC_EVENT.set()
+
+
+def write_mobile_firebase_config(cfg: dict) -> None:
+    """Auto-writes Firebase web config into D:\\gemini\\Masar\\mobile\\firebase-config.js for zero-edit mobile deployment."""
+    try:
+        if MOBILE_DIR.exists():
+            clean_cfg = {
+                k: str(cfg.get(k) or "").strip()
+                for k in ("apiKey", "authDomain", "projectId", "storageBucket", "messagingSenderId", "appId")
+                if str(cfg.get(k) or "").strip()
+            }
+            content = (
+                "// Auto-generated by Masar Desktop (مسار) — pre-links your Android PWA to your Firebase project\n"
+                "window.MASAR_FIREBASE_CONFIG = " + json.dumps(clean_cfg, ensure_ascii=False, indent=2) + ";\n"
+            )
+            (MOBILE_DIR / "firebase-config.js").write_text(content, encoding="utf-8")
+    except Exception:
+        pass
+
+
+def run_cloud_sync_once() -> dict:
+    """Executes one thread-safe bidirectional Firebase Firestore sync cycle."""
+    global SYNC_VERSION
+    with CLOUD_SYNC_LOCK:
+        with DB_LOCK:
+            cfg = DB["settings"].get("firebaseConfig") or {}
+            uid = str(DB["settings"].get("firebaseUid") or "").strip()
+            rtok = str(DB["settings"].get("firebaseRefreshToken") or "").strip()
+            if not (cfg.get("apiKey") and cfg.get("projectId") and uid and rtok):
+                return {"ok": False, "skipped": True, "error": "غير مسجل الدخول في Firebase"}
+            db_copy = json.loads(json.dumps(DB, ensure_ascii=False))
+
+        try:
+            res = firebase_sync.perform_bidirectional_sync(db_copy, FILES_DIR)
+        except Exception as e:
+            err_msg = str(e)[:260]
+            with DB_LOCK:
+                DB["settings"]["lastCloudSyncError"] = err_msg
+                save_db(DB, trigger_cloud=False)
+            return {"ok": False, "error": err_msg}
+
+        if not res.get("ok"):
+            return res
+
+        with DB_LOCK:
+            merged = res["mergedDb"]
+            DB["semesters"] = merged["semesters"]
+            DB["courses"] = merged["courses"]
+            DB["tasks"] = merged["tasks"]
+            DB["deletedIds"] = merged.get("deletedIds") or {}
+            DB["cloudSyncedFileIds"] = merged.get("cloudSyncedFileIds") or []
+            for k in firebase_sync.SYNCABLE_SETTINGS_KEYS:
+                if k in merged["settings"]:
+                    DB["settings"][k] = merged["settings"][k]
+            DB["settings"]["lastCloudSyncAt"] = res["syncedAt"]
+            DB["settings"]["lastCloudSyncError"] = ""
+            if res.get("pulled", 0) > 0:
+                SYNC_VERSION += 1
+            save_db(DB, trigger_cloud=False)
+
+        return {
+            "ok": True,
+            "pulled": res.get("pulled", 0),
+            "pushed": bool(res.get("pushed", False)),
+            "filesUploaded": res.get("filesUploaded", 0),
+            "lastCloudSyncAt": res["syncedAt"],
+        }
+
+
+def cloud_sync_worker_loop():
+    """Background daemon that syncs PC <-> Firebase Firestore on local writes (2s debounce) & polls every 20s."""
+    time.sleep(3)
+    while True:
+        try:
+            triggered = CLOUD_SYNC_EVENT.wait(timeout=20)
+            if triggered:
+                CLOUD_SYNC_EVENT.clear()
+                time.sleep(1.5)
+                CLOUD_SYNC_EVENT.clear()
+            run_cloud_sync_once()
+        except Exception:
+            time.sleep(5)
+
+
+def has_warm_hosting_token() -> bool:
+    return bool(HOSTING_OAUTH_TOKEN.get("token")) and time.time() < float(HOSTING_OAUTH_TOKEN.get("expiresAt") or 0) - 60
+
+
+def cache_hosting_token(token: str) -> None:
+    tok = str(token or "").strip()
+    if tok:
+        HOSTING_OAUTH_TOKEN["token"] = tok
+        HOSTING_OAUTH_TOKEN["expiresAt"] = time.time() + 3300.0
+
+
+def get_effective_hosting_url() -> str:
+    with DB_LOCK:
+        u = str(DB["settings"].get("firebaseHostingUrl") or "").strip()
+        if u:
+            return u
+        pid = str((DB["settings"].get("firebaseConfig") or {}).get("projectId") or "").strip()
+        return f"https://{pid}.web.app" if pid else ""
+
+
+def refresh_web_version_check() -> dict:
+    global LAST_WEB_VERSION_CHECK
+    hosting_url = get_effective_hosting_url()
+    res = firebase_hosting_deploy.check_live_web_version(hosting_url)
+    with DB_LOCK:
+        res["autoDeployWeb"] = bool(DB["settings"].get("autoDeployWeb", True))
+        res["lastWebDeployAt"] = str(DB["settings"].get("lastWebDeployAt") or "")
+    res["hasWarmDeployToken"] = has_warm_hosting_token()
+    LAST_WEB_VERSION_CHECK = res
+    return res
+
+
+def run_web_deploy(access_token: str = "", auto: bool = False) -> dict:
+    global LAST_WEB_VERSION_CHECK, SYNC_VERSION
+    with WEB_DEPLOY_LOCK:
+        if access_token:
+            cache_hosting_token(access_token)
+        tok = str(access_token or "").strip() or (HOSTING_OAUTH_TOKEN["token"] if has_warm_hosting_token() else "")
+        with DB_LOCK:
+            cfg = DB["settings"].get("firebaseConfig") or {}
+            project_id = str(cfg.get("projectId") or "").strip()
+            write_mobile_firebase_config(cfg)
+        if not project_id:
+            return {"ok": False, "error": "أضف إعدادات مشروع Firebase (projectId) أولاً."}
+        if not tok:
+            return {
+                "ok": False,
+                "needsAuth": True,
+                "authUrl": f"http://localhost:{PORT}/cloud-login?mode=deploy",
+                "error": "يلزم تأكيد حساب جوجل لنشر التحديث على Firebase Hosting.",
+            }
+        try:
+            res = firebase_hosting_deploy.deploy_mobile_to_firebase_hosting(project_id, tok, MOBILE_DIR)
+        except Exception as e:
+            msg = str(e)[:260]
+            if "401" in msg or "403" in msg:
+                HOSTING_OAUTH_TOKEN["token"] = ""
+                HOSTING_OAUTH_TOKEN["expiresAt"] = 0.0
+                return {
+                    "ok": False,
+                    "needsAuth": True,
+                    "authUrl": f"http://localhost:{PORT}/cloud-login?mode=deploy",
+                    "error": "انتهت صلاحية جلسة النشر أو الحساب المختار لا يملك صلاحية المشروع — أعد التأكيد بحساب مشروع Firebase.",
+                }
+            return {"ok": False, "error": msg}
+
+        with DB_LOCK:
+            DB["settings"]["lastWebDeployAt"] = res["deployedAt"]
+            if not DB["settings"].get("firebaseHostingUrl"):
+                DB["settings"]["firebaseHostingUrl"] = res["liveUrl"]
+            SYNC_VERSION += 1
+            save_db(DB, trigger_cloud=False)
+            auto_pref = bool(DB["settings"].get("autoDeployWeb", True))
+
+        LAST_WEB_VERSION_CHECK = {
+            "ok": True,
+            "hostingUrl": res["liveUrl"],
+            "local": firebase_hosting_deploy.LOCAL_VERSION_INFO,
+            "web": firebase_hosting_deploy.LOCAL_VERSION_INFO,
+            "upToDate": True,
+            "status": "up_to_date",
+            "checkedAt": res["deployedAt"],
+            "error": "",
+            "autoDeployWeb": auto_pref,
+            "lastWebDeployAt": res["deployedAt"],
+            "hasWarmDeployToken": has_warm_hosting_token(),
+        }
+        prefix = "تلقائياً " if auto else ""
+        enqueue_desktop_notification(
+            f"مسار • تم تحديث موقع الموبايل {prefix}(v{res['version']}) ✓",
+            f"تم نشر التحديث على {res['liveUrl']} ({res['uploadedFiles']} ملف محدّث).",
+            "",
+            False,
+        )
+        return {**res, "webVersionCheck": LAST_WEB_VERSION_CHECK}
+
+
+def web_version_watcher_loop():
+    """Checks PC vs live web version on startup & periodically; auto-deploys if outdated & token is warm."""
+    try:
+        firebase_hosting_deploy.write_local_version_json(MOBILE_DIR)
+    except Exception:
+        pass
+    time.sleep(2.5)
+    while True:
+        try:
+            chk = refresh_web_version_check()
+            if chk.get("status") == "outdated" and chk.get("autoDeployWeb") and has_warm_hosting_token():
+                run_web_deploy(auto=True)
+        except Exception:
+            pass
+        time.sleep(1800)
+
+
+DB = load_db()
+
+
+# =========================================================
+# 2. FIXED TIME-BLOCKING ENGINE
+# =========================================================
+def parse_hhmm(val: str) -> int:
+    try:
+        h, m = val.split(":")
+        return int(h) * 60 + int(m)
+    except Exception:
+        return 0
+
+
+def format_hhmm(total_min: int) -> str:
+    clamped = max(0, min(23 * 60 + 59, int(round(total_min))))
+    return f"{clamped // 60:02d}:{clamped % 60:02d}"
+
+
+def js_day_of_week(dt: datetime.date) -> int:
+    # Python: Mon=0..Sun=6 -> JS: Sun=0..Sat=6
+    return (dt.weekday() + 1) % 7
+
+
+def generate_task_study_blocks(task: dict, free_slots: list, occupied_by_date: dict = None) -> list:
+    if occupied_by_date is None:
+        occupied_by_date = {}
+    if task.get("status") == "done" or not free_slots:
+        return []
+    due_utc = parse_iso(task.get("dueAt", ""))
+    if not due_utc:
+        return []
+    now_local = datetime.datetime.now().astimezone()
+    due_local = due_utc.astimezone()
+    if due_local <= now_local:
+        return []
+
+    default_min = 240 if task.get("type") == "exam" else (120 if task.get("type") == "assignment" else 30)
+    remaining = max(15, min(2400, int(task.get("estimatedMinutes") or default_min)))
+
+    start_day = now_local.date()
+    end_day = due_local.date()
+    max_days = min(45, max(1, (end_day - start_day).days + 1))
+
+    windows = []
+    for offset in range(max_days):
+        day = start_day + datetime.timedelta(days=offset)
+        if day > end_day:
+            break
+        dow = js_day_of_week(day)
+        date_str = day.isoformat()
+        day_slots = sorted(
+            [
+                (parse_hhmm(s.get("startTime", "00:00")), parse_hhmm(s.get("endTime", "00:00")))
+                for s in free_slots
+                if int(s.get("dayOfWeek", -1)) == dow
+            ],
+            key=lambda pair: pair[0],
+        )
+        day_slots = [(s, e) for s, e in day_slots if e > s]
+        occupied = occupied_by_date.get(date_str, [])
+
+        for s_min, e_min in day_slots:
+            if offset == 0:
+                now_min = now_local.hour * 60 + now_local.minute
+                rounded_now = ((now_min + 14) // 15) * 15
+                s_min = max(s_min, rounded_now)
+            if day == end_day:
+                due_min = due_local.hour * 60 + due_local.minute
+                e_min = min(e_min, max(0, due_min - 30))
+
+            free_segments = [(s_min, e_min)] if (e_min - s_min) >= 15 else []
+            for occ_s, occ_e in occupied:
+                next_segs = []
+                for seg_s, seg_e in free_segments:
+                    if occ_e <= seg_s or occ_s >= seg_e:
+                        next_segs.append((seg_s, seg_e))
+                    else:
+                        if occ_s > seg_s and (occ_s - seg_s) >= 15:
+                            next_segs.append((seg_s, occ_s))
+                        if occ_e < seg_e and (seg_e - occ_e) >= 15:
+                            next_segs.append((occ_e, seg_e))
+                free_segments = next_segs
+
+            for seg_s, seg_e in free_segments:
+                windows.append({"date": date_str, "start": seg_s, "end": seg_e, "cursor": seg_s})
+
+    if not windows:
+        return []
+
+    blocks = []
+    max_block = 90
+    for _ in range(8):
+        if remaining < 15:
+            break
+        allocated = False
+        for w in windows:
+            if remaining < 15:
+                break
+            avail = w["end"] - w["cursor"]
+            if avail < 15:
+                continue
+            chunk = min(remaining, avail, max_block)
+            if chunk < 15:
+                continue
+            b_start = w["cursor"]
+            b_end = b_start + chunk
+            w["cursor"] = b_end
+            remaining -= chunk
+            allocated = True
+            occupied_by_date.setdefault(w["date"], []).append((b_start, b_end))
+            blocks.append({
+                "id": f"blk_{task['id']}_{w['date']}_{b_start}",
+                "date": w["date"],
+                "startTime": format_hhmm(b_start),
+                "endTime": format_hhmm(b_end),
+                "durationMinutes": chunk,
+                "completed": False,
+            })
+        if not allocated:
+            break
+
+    blocks.sort(key=lambda b: f"{b['date']}T{b['startTime']}")
+    return blocks
+
+
+def rebuild_semester_schedules(db: dict, semester_id: str) -> None:
+    free_slots = db["settings"].get("freeSlots") or []
+    occupied = {}
+    sem_tasks = [t for t in db["tasks"] if t.get("semesterId") == semester_id and t.get("status") != "done"]
+
+    def sort_key(t):
+        dt = parse_iso(t.get("dueAt", ""))
+        ts = dt.timestamp() if dt else float("inf")
+        # Exams get priority if within 24h of another deadline
+        prio = 0 if t.get("type") == "exam" else (1 if t.get("priority") == "high" else 2)
+        return (ts // 86400, prio, ts)
+
+    sem_tasks.sort(key=sort_key)
+    now = iso_now()
+    for t in sem_tasks:
+        # Preserve already-completed blocks if desired, or regenerate fresh clean schedule
+        t["studyBlocks"] = generate_task_study_blocks(t, free_slots, occupied)
+        t["updatedAt"] = now
+
+
+# =========================================================
+# 3. FIXED MULTI-STAGE REMINDER ENGINE + DESKTOP & TELEGRAM
+# =========================================================
+def normalize_reminder_rules(raw) -> dict:
+    base = default_reminder_rules()
+    if not isinstance(raw, dict):
+        return base
+    stages = []
+    for idx, st in enumerate(raw.get("stages") or base["stages"]):
+        if not isinstance(st, dict):
+            continue
+        try:
+            wd = max(0.25, min(60.0, float(st.get("withinDays") or 1)))
+            eh = max(0.25, min(168.0, float(st.get("everyHours") or 24)))
+        except Exception:
+            continue
+        stages.append({
+            "id": str(st.get("id") or f"st_{idx}")[:32],
+            "label": str(st.get("label") or f"قبل {wd:g} يوم")[:80],
+            "withinDays": wd,
+            "everyHours": eh,
+            "enabled": bool(st.get("enabled", True)),
+        })
+    final_mins = []
+    for m in (raw.get("finalMinutes") if isinstance(raw.get("finalMinutes"), list) else base["finalMinutes"]):
+        try:
+            mi = max(0, min(1440, int(m)))
+            if mi not in final_mins:
+                final_mins.append(mi)
+        except Exception:
+            pass
+    final_mins.sort(reverse=True)
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+        "stages": stages[:8],
+        "finalMinutes": final_mins[:8],
+    }
+
+
+def build_reminder_timeline(task: dict, reminder_rules: dict = None) -> list:
+    if task.get("status") == "done" or task.get("type") in ("material", "grade"):
+        return []
+    due_dt = parse_iso(task.get("dueAt", ""))
+    if not due_dt:
+        return []
+    created_dt = parse_iso(task.get("createdAt", "")) or utc_now()
+    if due_dt <= created_dt:
+        return []
+
+    rules = normalize_reminder_rules(reminder_rules)
+    if not rules.get("enabled", True):
+        return []
+
+    reminders = []
+    enabled_stages = sorted(
+        [s for s in rules["stages"] if s.get("enabled", True)],
+        key=lambda s: float(s["withinDays"]),
+        reverse=True,
+    )
+
+    # Build exact cadence inside each user-defined stage window (e.g. 7d->2d every 24h, 2d->1d every 12h, 1d->0 every 2h)
+    for i, st in enumerate(enabled_stages):
+        win_start = due_dt - datetime.timedelta(days=float(st["withinDays"]))
+        next_days = float(enabled_stages[i + 1]["withinDays"]) if (i + 1 < len(enabled_stages)) else 0.0
+        win_end = due_dt - datetime.timedelta(days=next_days)
+        step = datetime.timedelta(hours=float(st["everyHours"]))
+        if step.total_seconds() < 900:
+            step = datetime.timedelta(minutes=15)
+
+        cursor = win_start
+        idx = 0
+        while cursor < (win_end - datetime.timedelta(minutes=5)) and idx < 48:
+            if cursor > created_dt:
+                reminders.append({
+                    "key": f"rule_{st['id']}_{idx}",
+                    "stage": st["label"],
+                    "scheduledAt": cursor.isoformat().replace("+00:00", "Z"),
+                    "urgent": float(st["withinDays"]) <= 2.0,
+                })
+            cursor += step
+            idx += 1
+
+    # Add user-selected final urgent lead reminders (e.g. 60m, 15m, at deadline)
+    for mins in rules.get("finalMinutes") or []:
+        trig = due_dt - datetime.timedelta(minutes=int(mins))
+        if trig > created_dt:
+            key = "at_deadline" if mins == 0 else f"before_{mins}m"
+            stage_code = (
+                "at_deadline" if mins == 0
+                else ("before_1h" if mins == 60 else ("before_3h" if mins == 180 else f"before_{mins}m"))
+            )
+            reminders.append({
+                "key": key,
+                "stage": stage_code,
+                "scheduledAt": trig.isoformat().replace("+00:00", "Z"),
+                "urgent": True,
+            })
+
+    reminders.sort(key=lambda r: r["scheduledAt"])
+    return reminders
+
+
+def format_reminder_message(task: dict, course_name: str, stage: str, lang: str) -> tuple:
+    due_dt = parse_iso(task.get("dueAt", ""))
+    due_local = due_dt.astimezone().strftime("%Y-%m-%d %I:%M %p") if due_dt else ""
+    if lang == "ar":
+        if task.get("sourceType") == "whatsapp" or task.get("type") == "wa_notice":
+            wa_grp = str(task.get("whatsappGroup") or task.get("sourceName") or "واتساب").strip()
+            t_label = f"واتساب ({wa_grp})"
+            title = f"مسار • {t_label}"
+        else:
+            t_label = "امتحان" if task.get("type") == "exam" else ("كويز" if task.get("type") == "quiz" else ("تكليف" if task.get("type") == "assignment" else "تنبيه"))
+            title = f"مسار • {t_label}" + (f" ({course_name})" if course_name else "")
+        stage_map = {
+            "snooze_wakeup": "انتهت الغفوة — تذكير بالمهمة",
+            "at_deadline": "وصل الموعد النهائي الآن!",
+            "before_15m": "متبقي 15 دقيقة فقط!",
+            "before_30m": "متبقي 30 دقيقة فقط!",
+            "before_60m": "متبقي ساعة واحدة فقط",
+            "before_1h": "متبقي ساعة واحدة فقط",
+            "before_180m": "متبقي 3 ساعات",
+            "before_3h": "متبقي 3 ساعات",
+            "daily_last_5_days": "تذكير يومي",
+            "every_2_days": "تذكير دوري",
+        }
+        if stage in stage_map:
+            u_label = stage_map[stage]
+        elif str(stage).startswith("before_") and str(stage).endswith("m"):
+            u_label = f"متبقي {stage[7:-1]} دقيقة"
+        else:
+            u_label = f"تذكير ({stage})" if stage else "تذكير بالمهمة"
+        body = f"{task.get('title', '')}\n{u_label}\nالموعد: {due_local}"
+        return title, body
+    else:
+        t_label = "Exam" if task.get("type") == "exam" else ("Assignment" if task.get("type") == "assignment" else "Notice")
+        u_label = stage or "Task reminder"
+        title = f"Masar • {t_label}" + (f" ({course_name})" if course_name else "")
+        body = f"{task.get('title', '')}\n{u_label}\nDue: {due_local}"
+        return title, body
+
+
+def enqueue_desktop_notification(title: str, body: str, task_id: str = "", urgent: bool = False) -> dict:
+    notif = {
+        "id": safe_id("ntf"),
+        "taskId": task_id,
+        "title": title,
+        "body": body,
+        "urgent": urgent,
+        "createdAt": iso_now(),
+    }
+    with NOTIF_LOCK:
+        PENDING_TRAY_NOTIFICATIONS.append(notif)
+        PENDING_UI_NOTIFICATIONS.append(notif)
+        # Keep queues bounded
+        if len(PENDING_TRAY_NOTIFICATIONS) > 30:
+            del PENDING_TRAY_NOTIFICATIONS[:-30]
+        if len(PENDING_UI_NOTIFICATIONS) > 30:
+            del PENDING_UI_NOTIFICATIONS[:-30]
+    return notif
+
+
+def send_telegram_direct(bot_token: str, chat_id: str, text: str) -> None:
+    url = f"https://api.telegram.org/bot{bot_token.strip()}/sendMessage"
+    payload = json.dumps({
+        "chat_id": chat_id.strip(),
+        "text": text,
+        "disable_web_page_preview": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        if resp.status >= 400:
+            raise RuntimeError(f"Telegram HTTP {resp.status}")
+
+
+def run_reminder_tick() -> None:
+    now = utc_now()
+    dirty = False
+    to_dispatch = []
+
+    with DB_LOCK:
+        settings = DB["settings"]
+        lang = settings.get("language", "ar")
+        course_map = {c["id"]: c.get("name", "") for c in DB["courses"]}
+        desktop_on = bool(settings.get("desktopNotificationsEnabled", True))
+        tg_on = bool(settings.get("telegramEnabled") and settings.get("telegramBotToken") and settings.get("telegramChatId"))
+        tg_token = settings.get("telegramBotToken", "")
+        tg_chat = settings.get("telegramChatId", "")
+
+        for task in DB["tasks"]:
+            if task.get("status") == "done" or task.get("type") in ("material", "grade"):
+                continue
+            due_dt = parse_iso(task.get("dueAt", ""))
+            if not due_dt:
+                continue
+
+            # Handle Snooze cleanly!
+            snooze_str = task.get("snoozedUntil")
+            if snooze_str:
+                snooze_dt = parse_iso(snooze_str)
+                if snooze_dt:
+                    if now < snooze_dt:
+                        continue
+                    # Snooze just expired -> fire wakeup reminder and clear snooze
+                    task["snoozedUntil"] = ""
+                    title, body = format_reminder_message(task, course_map.get(task.get("courseId", ""), ""), "snooze_wakeup", lang)
+                    to_dispatch.append((task["id"], title, body, True))
+                    dirty = True
+                    continue
+
+            # Stop firing brand-new reminders > 2h past deadline
+            if now > due_dt + datetime.timedelta(hours=2):
+                continue
+
+            sent_keys = set(task.get("sentReminderKeys") or [])
+            timeline = build_reminder_timeline(task, settings.get("reminderRules"))
+            due_now = [r for r in timeline if r["key"] not in sent_keys and parse_iso(r["scheduledAt"]) <= now]
+            if not due_now:
+                continue
+
+            latest = due_now[-1]
+            title, body = format_reminder_message(task, course_map.get(task.get("courseId", ""), ""), latest["stage"], lang)
+            to_dispatch.append((task["id"], title, body, bool(latest["urgent"])))
+
+            for r in due_now:
+                if r["key"] not in sent_keys:
+                    task.setdefault("sentReminderKeys", []).append(r["key"])
+                    sent_keys.add(r["key"])
+            dirty = True
+
+        if dirty:
+            save_db(DB)
+
+    for task_id, title, body, urgent in to_dispatch:
+        if desktop_on:
+            enqueue_desktop_notification(title, body, task_id, urgent)
+        if tg_on:
+            try:
+                send_telegram_direct(tg_token, tg_chat, f"{title}\n{body}")
+            except Exception:
+                pass
+
+
+def ensure_sync_token_and_extension():
+    with DB_LOCK:
+        tok = str(DB["settings"].get("syncToken") or "").strip()
+        if not tok:
+            tok = f"msr_{secrets.token_hex(20)}"
+            DB["settings"]["syncToken"] = tok
+            save_db(DB)
+        groups = DB["settings"].get("monitoredWhatsAppGroups") or []
+    try:
+        extension_builder.write_unpacked_extension(
+            EXTENSION_DIR,
+            f"http://{HOST}:{PORT}",
+            tok,
+            groups,
+        )
+    except Exception:
+        pass
+
+
+def classify_academic_badge(title: str, t_type: str, notes: str = "") -> tuple:
+    """Returns (short_badge, arabic_drop_verb) for desktop notifications."""
+    hay = f"{title} {notes[:250]}".lower()
+    if t_type == "grade":
+        return "درجات", "نزلت درجات جديدة"
+    if re.search(r"\b(?:lab|labs)\b|لاب|معمل", hay):
+        return "لاب", "نزل لاب جديد"
+    if re.search(r"\b(?:lecture|lectures|lec\s*\d*|slides?)\b|محاضرة|محاضرات|سلايدز", hay):
+        return "محاضرة", "نزلت محاضرة جديدة"
+    if re.search(r"\b(?:section|sections|sec\s*\d*)\b|سكشن|سكاشن", hay):
+        return "سكشن", "نزل سكشن جديد"
+    if re.search(r"\b(?:sheet|sheets|tutorial)\b|شيت|شيتات", hay):
+        return "شيت", "نزل شيت جديد"
+    if re.search(r"\b(?:report|reports)\b|ريبورت|تقرير", hay):
+        return "ريبورت", "نزل ريبورت جديد"
+    if t_type == "quiz" or re.search(r"\bquiz\b|كويز", hay):
+        return "كويز", "نزل كويز جديد"
+    if t_type == "exam" or re.search(r"\b(?:exam|midterm|final|practical)\b|امتحان|ميدتيرم|فاينال|عملي", hay):
+        return "امتحان", "نزل امتحان جديد"
+    if t_type == "project" or re.search(r"\bproject\b|مشروع|بروجكت", hay):
+        return "مشروع", "نزل مشروع جديد"
+    if t_type == "assignment" or re.search(r"\b(?:assignment|hw|homework|sheet|task|bonus)\b|تكليف|واجب|شيت|اسايمنت|أساينمنت", hay):
+        return "تكليف", "نزل تكليف جديد"
+    return "إعلان", "نزل إعلان جديد"
+
+
+def ingest_synced_payload(payload: dict) -> dict:
+    """Core Auto-Sync ingest pipeline (used by Teams/WhatsApp Extension AND Telegram Polling)."""
+    global SYNC_VERSION
+    source_type = payload.get("sourceType") if payload.get("sourceType") in ("teams", "whatsapp", "telegram") else "teams"
+    active_course = str(payload.get("activeCourse") or "").strip()[:120]
+    source_name = str(payload.get("sourceName") or active_course or ("WhatsApp" if source_type == "whatsapp" else "Microsoft Teams"))[:160]
+    channel_url = sanitize_url(str(payload.get("channelUrl") or ""))
+    confirmed_only = bool(payload.get("confirmedCoursesOnly", False))
+    raw_courses = [str(c).strip()[:120] for c in (payload.get("courses") or []) if str(c).strip()][:40]
+    raw_items = list(payload.get("items") or [])[:35]
+    raw_shared_files = list(payload.get("sharedFiles") or [])[:300]
+    page_text = str(payload.get("pageText") or "").strip()
+    page_links = [sanitize_url(str(u)) for u in (payload.get("pageLinks") or []) if sanitize_url(str(u))][:35]
+
+    # Collect human-readable labels captured by the extension
+    captured_labels = {}
+    for r in raw_items:
+        for m in (r.get("attachmentMeta") or []):
+            u = sanitize_url(str(m.get("url") or ""))
+            nm = str(m.get("name") or "").strip()[:140]
+            if u and nm and not sync_engine.is_cryptic_name(nm):
+                captured_labels[u] = nm
+
+    with DB_LOCK:
+        sem_id = DB["settings"]["activeSemesterId"]
+        api_key = str(DB["settings"].get("geminiApiKey") or "").strip()
+        existing_sem_courses = [c for c in DB["courses"] if c.get("semesterId") == sem_id]
+
+    # Build combined text for batch extraction
+    post_chunks = []
+    all_links = list(page_links)
+    for r in raw_items:
+        txt = str(r.get("rawText") or "").strip()
+        if not txt:
+            continue
+        cg = str(r.get("courseGuess") or active_course).strip()
+        hdr = f"--- COURSE: {cg} ---\n" if cg else ""
+        r_urls = [sanitize_url(str(u)) for u in (r.get("attachmentUrls") or []) if sanitize_url(str(u))]
+        for u in r_urls:
+            if u not in all_links:
+                all_links.append(u)
+        lnks_line = ("\nLinks: " + " | ".join(r_urls)) if r_urls else ""
+        post_chunks.append(f"{hdr}{txt}{lnks_line}")
+    if page_text:
+        post_chunks.append(page_text)
+    combined_text = "\n===\n".join(post_chunks)[:14000]
+
+    extracted_courses = []
+    extracted_items = []
+
+    if combined_text and len(combined_text) >= 15 and api_key:
+        try:
+            batch = sync_engine.gemini_extract_batch(
+                api_key,
+                combined_text,
+                raw_courses or [c["name"] for c in existing_sem_courses],
+                active_course,
+                all_links,
+            )
+            extracted_courses = [str(c).strip() for c in (batch.get("courses") or []) if str(c).strip()]
+            extracted_items = [it for it in (batch.get("items") or []) if it and it.get("isAcademicRelevant", True) and str(it.get("title") or "").strip()]
+        except Exception:
+            extracted_items = []
+
+    if not extracted_items and (raw_items or len(page_text) >= 25):
+        off_batch = sync_engine.offline_extract_batch(
+            raw_items, page_text, existing_sem_courses, active_course, offline_extract_message
+        )
+        extracted_items = off_batch.get("items") or []
+
+    # Resolve public link titles for Drive/Forms/YouTube URLs
+    resolved_titles = {}
+    urls_to_check = set()
+    for it in extracted_items:
+        for u in (it.get("attachmentUrls") or []):
+            cu = sanitize_url(str(u))
+            if cu and cu not in captured_labels:
+                urls_to_check.add(cu)
+    for u in list(urls_to_check)[:12]:
+        t_res = sync_engine.resolve_public_link_title(u)
+        if t_res:
+            resolved_titles[u] = t_res
+
+    merged_labels = {**resolved_titles, **captured_labels}
+    now = iso_now()
+    courses_added = 0
+    added_count = 0
+    updated_count = 0
+    duplicate_count = 0
+    duplicate_titles = []
+    newly_added_items = []
+    tg_notify_cfg = (False, "", "")
+
+    with DB_LOCK:
+        sem_id = DB["settings"]["activeSemesterId"]
+        tg_notify_cfg = (
+            bool(DB["settings"].get("telegramEnabled") and DB["settings"].get("telegramBotToken") and DB["settings"].get("telegramChatId")),
+            str(DB["settings"].get("telegramBotToken") or ""),
+            str(DB["settings"].get("telegramChatId") or ""),
+        )
+        target_courses = raw_courses if confirmed_only else list(dict.fromkeys([*raw_courses, *extracted_courses]))
+
+        GENERIC_COURSE_NAMES = {
+            "microsoft teams", "teams", "whatsapp", "whatsapp web", "general",
+            "shared", "files", "documents", "posts", "all teams", "عامة", "الملفات", "المشتركة",
+        }
+
+        def _slug_alnum(s: str) -> str:
+            return re.sub(r"[^a-z0-9\u0600-\u06ff]+", "", str(s or "").lower())
+
+        def find_or_create_course(c_name: str, url_hint: str = ""):
+            nonlocal courses_added
+            clean = str(c_name or "").strip()[:120]
+            if clean.lower() in GENERIC_COURSE_NAMES:
+                clean = ""
+
+            # Extract SharePoint site slug from URL (e.g. /sites/ProgrammingIfall2026) FIRST
+            # so a stale iframe/channel header never contaminates another course!
+            slug_hint = ""
+            if url_hint:
+                m_site = re.search(r"/(?:sites|teams)/([^/?#]+)", str(url_hint), re.I)
+                if m_site:
+                    slug_hint = urllib.parse.unquote(m_site.group(1)).strip()
+
+            if slug_hint:
+                sh_slug = _slug_alnum(slug_hint)
+                sh_spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", slug_hint)
+                sh_toks = {t for t in re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", sh_spaced.lower()).split() if len(t) >= 3 and t not in ("fall", "spring", "summer", "anu", "fcds", "intro", "and", "the", "2025", "2026", "2027")}
+                if len(sh_slug) >= 5:
+                    for c in DB["courses"]:
+                        if c.get("semesterId") != sem_id:
+                            continue
+                        c_slug = _slug_alnum(c.get("name", ""))
+                        if c_slug and (sh_slug == c_slug or sh_slug in c_slug or c_slug in sh_slug):
+                            return c
+                if sh_toks:
+                    best_c = None
+                    best_hits = 0
+                    for c in DB["courses"]:
+                        if c.get("semesterId") != sem_id:
+                            continue
+                        c_toks = {t for t in re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", c.get("name", "").lower()).split() if len(t) >= 3 and t not in ("fall", "spring", "summer", "anu", "fcds", "intro", "and", "the", "2025", "2026", "2027")}
+                        hits = len(sh_toks & c_toks)
+                        if hits > best_hits:
+                            best_hits = hits
+                            best_c = c
+                    if best_c and best_hits >= 1:
+                        return best_c
+
+            if clean:
+                low = clean.lower()
+                clean_slug = _slug_alnum(clean)
+                for c in DB["courses"]:
+                    if c.get("semesterId") != sem_id:
+                        continue
+                    cname_low = c.get("name", "").lower()
+                    if cname_low == low or (c.get("teamsChannel") and c["teamsChannel"].lower() == low) or (c.get("code") and c["code"].lower() in low):
+                        return c
+                    if len(low) >= 4 and (low in cname_low or cname_low in low):
+                        return c
+                    if len(clean_slug) >= 6 and clean_slug == _slug_alnum(cname_low):
+                        return c
+
+            if slug_hint and not clean and slug_hint.lower() not in GENERIC_COURSE_NAMES:
+                clean = re.sub(r"([a-z])([A-Z])", r"\1 \2", slug_hint).replace("_", " ").replace("-", " ").strip()[:120]
+
+            if not clean or clean.lower() in GENERIC_COURSE_NAMES:
+                return None
+
+            idx = len(DB["courses"])
+            new_c = {
+                "id": safe_id("crs"),
+                "semesterId": sem_id,
+                "name": clean,
+                "code": "",
+                "color": COURSE_COLORS[idx % len(COURSE_COLORS)],
+                "icon": COURSE_ICONS[idx % len(COURSE_ICONS)],
+                "teamsChannel": clean if source_type == "teams" else "",
+                "whatsappGroup": clean if source_type == "whatsapp" else "",
+                "createdAt": now,
+                "updatedAt": now,
+            }
+            DB["courses"].append(new_c)
+            courses_added += 1
+            return new_c
+
+        for cname in target_courses:
+            find_or_create_course(cname)
+
+        def _store_inline_preview_file(fname: str, b64_data: str, mime_hint: str = "") -> str:
+            if not b64_data or len(b64_data) > 14_500_000:
+                return ""
+            try:
+                raw_bytes = base64.b64decode(b64_data)
+                if not raw_bytes or len(raw_bytes) > 10_500_000:
+                    return ""
+                ext = Path(fname).suffix[:10] or (".jpg" if "jpeg" in mime_hint else (".png" if "png" in mime_hint else ".pdf"))
+                if not re.match(r"^\.[a-zA-Z0-9]+$", ext):
+                    ext = ".bin"
+                fid = f"f_{secrets.token_hex(10)}"
+                stored = f"{fid}{ext}"
+                (FILES_DIR / stored).write_bytes(raw_bytes)
+                mime_t = str(mime_hint or mimetypes.guess_type(fname)[0] or "application/pdf")[:100]
+                DB["filesMeta"][fid] = {
+                    "id": fid,
+                    "originalName": fname[:160],
+                    "mimeType": mime_t,
+                    "sizeBytes": len(raw_bytes),
+                    "storedFileName": stored,
+                    "uploadedAt": now,
+                }
+                return fid
+            except Exception:
+                return ""
+
+        for it in extracted_items:
+            guess = str(it.get("courseGuess") or active_course or (raw_courses[0] if raw_courses else "")).strip()
+            wa_group = active_course or source_name if source_type == "whatsapp" else ""
+            matched_c = None if source_type == "whatsapp" else (find_or_create_course(guess) if guess else None)
+            if source_type == "whatsapp" and guess:
+                # Match existing course if mentioned in WhatsApp text, without creating fake course for group name
+                for c in DB["courses"]:
+                    if c.get("semesterId") == sem_id and c.get("name", "").lower() in (str(it.get("title") or "") + " " + str(it.get("notes") or "")).lower():
+                        matched_c = c
+                        break
+            cid = matched_c["id"] if matched_c else ""
+
+            in_type = str(it.get("type") or "assignment")
+            due_parsed = None if in_type in ("material", "grade") else parse_iso(str(it.get("dueAt") or ""))
+            clean_due = due_parsed.isoformat().replace("+00:00", "Z") if due_parsed else ""
+            if source_type == "whatsapp" and not clean_due and in_type not in ("material", "grade"):
+                in_type = "wa_notice"
+
+            item_urls = list(dict.fromkeys([sanitize_url(str(u)) for u in (it.get("attachmentUrls") or []) if sanitize_url(str(u))]))
+            atts = []
+            seen_att_urls = set()
+            seen_att_names = set()
+
+            # 0. Embedded media files captured directly (e.g. WhatsApp schedule photo / PDF)
+            upgraded_wa_existing = False
+            if source_type == "whatsapp":
+                for mf_obj in (it.get("mediaFiles") or [])[:6]:
+                    if not isinstance(mf_obj, dict):
+                        continue
+                    mn = str(mf_obj.get("name") or "").strip()[:140]
+                    mb64 = str(mf_obj.get("base64Data") or "").strip()
+                    mmime = str(mf_obj.get("mimeType") or "").strip()
+                    if not mn or not mb64:
+                        continue
+                    norm_mn = re.sub(r"[\s_\-]+", "", mn.lower())
+                    for ex_t in DB["tasks"]:
+                        if ex_t.get("semesterId") != sem_id:
+                            continue
+                        if ex_t.get("sourceType") != "whatsapp" and ex_t.get("type") != "wa_notice":
+                            continue
+                        ex_grp = str(ex_t.get("whatsappGroup") or ex_t.get("sourceName") or "").strip().lower()
+                        if wa_group and ex_grp and ex_grp != wa_group.lower():
+                            continue
+                        for ex_a in (ex_t.get("attachments") or []):
+                            ex_an = re.sub(r"[\s_\-]+", "", str(ex_a.get("name") or "").lower())
+                            if ex_an and ex_an == norm_mn and not ex_a.get("localFileId"):
+                                lfid = _store_inline_preview_file(mn, mb64, mmime)
+                                if lfid:
+                                    ex_a["localFileId"] = lfid
+                                    ex_t["updatedAt"] = now
+                                    updated_count += 1
+                                    upgraded_wa_existing = True
+                                break
+                        if upgraded_wa_existing:
+                            break
+                    if upgraded_wa_existing:
+                        break
+            if upgraded_wa_existing:
+                continue
+
+            for mf_obj in (it.get("mediaFiles") or [])[:6]:
+                if not isinstance(mf_obj, dict):
+                    continue
+                mn = str(mf_obj.get("name") or "ملف واتساب.jpg").strip()[:140]
+                mb64 = str(mf_obj.get("base64Data") or "").strip()
+                mmime = str(mf_obj.get("mimeType") or "").strip()
+                if not mn or mn.lower() in seen_att_names:
+                    continue
+                lfid = _store_inline_preview_file(mn, mb64, mmime) if mb64 else ""
+                att_o = {"id": safe_id("att"), "name": mn, "originalUrl": ""}
+                if lfid:
+                    att_o["localFileId"] = lfid
+                atts.append(att_o)
+                seen_att_names.add(mn.lower())
+
+            # 1. Explicit attachmentMeta from DOM (including Teams Fluent UI file cards + optional inline PDF bytes)
+            for m in (it.get("attachmentMeta") or [])[:12]:
+                nm = str(m.get("name") or "").strip()[:140]
+                u = sanitize_url(str(m.get("url") or ""))
+                mb64 = str(m.get("base64Data") or "").strip()
+                mmime = str(m.get("mimeType") or "").strip()
+                if not nm and not u:
+                    continue
+                if nm and sync_engine.is_cryptic_name(nm):
+                    nm = sync_engine.derive_smart_attachment_name("", u, str(it.get("title") or "")) if u else ""
+                if not nm:
+                    continue
+                nm_low = nm.lower()
+                u_low = u.rstrip("/").lower() if u else ""
+                if nm_low in seen_att_names or (u_low and u_low != channel_url.rstrip("/").lower() and u_low in seen_att_urls):
+                    continue
+                att_obj = {
+                    "id": safe_id("att"),
+                    "name": nm,
+                    "originalUrl": u or channel_url,
+                }
+                if mb64:
+                    lfid = _store_inline_preview_file(nm, mb64, mmime)
+                    if lfid:
+                        att_obj["localFileId"] = lfid
+                atts.append(att_obj)
+                seen_att_names.add(nm_low)
+                if u_low:
+                    seen_att_urls.add(u_low)
+
+            # 2. URL-backed attachments not already added above
+            for u in item_urls[:10]:
+                u_low = u.rstrip("/").lower()
+                if u_low in seen_att_urls or (channel_url and u_low == channel_url.rstrip("/").lower()):
+                    continue
+                smart_name = sync_engine.derive_smart_attachment_name(merged_labels.get(u, ""), u, str(it.get("title") or ""))
+                atts.append({
+                    "id": safe_id("att"),
+                    "name": smart_name,
+                    "originalUrl": u,
+                })
+                seen_att_urls.add(u_low)
+                seen_att_names.add(smart_name.lower())
+
+            # 3. Explicitly mentioned files from the original post author (e.g. Report.pdf, Lab_06.mp4)
+            for mf in (it.get("mentionedFiles") or [])[:10]:
+                fname = str(mf or "").strip()[:140]
+                if not fname:
+                    continue
+                fl = fname.lower()
+                if fl in seen_att_names or any(fl in ex_nm or ex_nm in fl for ex_nm in seen_att_names if len(ex_nm) >= 5):
+                    continue
+                atts.append({
+                    "id": safe_id("att"),
+                    "name": fname,
+                    "originalUrl": channel_url,
+                })
+                seen_att_names.add(fl)
+
+            atts = atts[:15]
+
+            task_obj, outcome, _ = sync_engine.merge_or_create_task(
+                DB,
+                sem_id,
+                cid,
+                {
+                    "title": it.get("title"),
+                    "author": it.get("author") or "",
+                    "type": in_type,
+                    "dueAt": clean_due,
+                    "sourceType": source_type,
+                    "sourceName": source_name,
+                    "whatsappGroup": wa_group,
+                    "completedHint": bool(it.get("completedHint", False)),
+                    "originalMessage": str(it.get("originalMessage") or combined_text[:2500]),
+                    "notes": str(it.get("notes") or "")[:3000],
+                    "requirements": it.get("requirements") or [],
+                    "attachments": atts,
+                    "estimatedMinutes": it.get("estimatedMinutes") or 120,
+                },
+                generate_task_study_blocks,
+                now,
+            )
+            if outcome == "created":
+                added_count += 1
+                badge, verb = classify_academic_badge(
+                    str(task_obj.get("title") or ""),
+                    str(task_obj.get("type") or ""),
+                    str(task_obj.get("notes") or ""),
+                )
+                newly_added_items.append({
+                    "id": task_obj.get("id", ""),
+                    "course": matched_c["name"] if matched_c else source_name,
+                    "badge": badge,
+                    "verb": verb,
+                    "title": str(task_obj.get("title") or ""),
+                    "files": [str(a.get("name") or "") for a in (task_obj.get("attachments") or []) if a.get("name")],
+                })
+            elif outcome == "updated":
+                updated_count += 1
+            else:
+                duplicate_count += 1
+                if len(duplicate_titles) < 10:
+                    duplicate_titles.append(task_obj.get("title") or str(it.get("title") or ""))
+
+        # Process Teams Shared / SharePoint Files (Lectures, Labs, Sections, Sheets, Grades, etc.)
+        for sf in raw_shared_files:
+            if not isinstance(sf, dict):
+                continue
+            fname = str(sf.get("name") or "").strip()[:140]
+            if not fname or fname.startswith(("~$", ".")) or fname.lower() in ("desktop.ini", "thumbs.db"):
+                continue
+            folder = str(sf.get("folder") or "General").strip()[:120]
+            dl_url = sanitize_url(str(sf.get("downloadUrl") or ""))
+            view_url = sanitize_url(str(sf.get("viewUrl") or ""))
+            best_url = dl_url or view_url or channel_url
+            sf_course = str(sf.get("courseGuess") or active_course or (raw_courses[0] if raw_courses else "")).strip()
+            matched_c = find_or_create_course(sf_course, dl_url or view_url or channel_url)
+            cid = matched_c["id"] if matched_c else ""
+            c_label = matched_c["name"] if matched_c else (sf_course if sf_course.lower() not in GENERIC_COURSE_NAMES else "عام")
+            mod_by = str(sf.get("modifiedBy") or "").strip()[:120]
+            mod_at = str(sf.get("modifiedAt") or "").strip()[:60]
+            preview_b64 = str(sf.get("previewBase64") or "").strip()
+            preview_mime = str(sf.get("previewMime") or "").strip()
+
+            # 1. If an existing task in this course already lists this exact file, upgrade its link/preview instead of duplicating!
+            existing_file_owner = None
+            existing_att = None
+            for t in DB["tasks"]:
+                if t.get("semesterId") != sem_id:
+                    continue
+                if cid and t.get("courseId") and t.get("courseId") != cid:
+                    continue
+                norm_sf_name = re.sub(r"[\s_\-]+", "", fname.lower())
+                for a in (t.get("attachments") or []):
+                    if re.sub(r"[\s_\-]+", "", str(a.get("name") or "").strip().lower()) == norm_sf_name:
+                        existing_file_owner = t
+                        existing_att = a
+                        break
+                if existing_file_owner:
+                    break
+
+            if existing_file_owner and existing_att is not None:
+                att_changed = False
+                old_u = str(existing_att.get("originalUrl") or "")
+                is_old_generic = (not old_u) or bool(re.search(r"teams\.(microsoft|cloud\.microsoft|live)\.com", old_u, re.I))
+                is_new_direct = bool(best_url) and ("sharepoint.com" in best_url.lower() or "download.aspx" in best_url.lower())
+                if is_old_generic and is_new_direct and best_url != old_u:
+                    existing_att["originalUrl"] = best_url
+                    att_changed = True
+                if view_url and not existing_att.get("previewUrl"):
+                    existing_att["previewUrl"] = view_url
+                    att_changed = True
+                if preview_b64 and not existing_att.get("localFileId"):
+                    new_fid = _store_inline_preview_file(fname, preview_b64, preview_mime)
+                    if new_fid:
+                        existing_att["localFileId"] = new_fid
+                        att_changed = True
+                if att_changed:
+                    existing_file_owner["updatedAt"] = now
+                    updated_count += 1
+                else:
+                    duplicate_count += 1
+                    if len(duplicate_titles) < 10:
+                        duplicate_titles.append(fname)
+                continue
+
+            # 2. Classify new Shared file cleanly into Grades ('grade') or Lectures/Materials ('material')
+            stem = re.sub(r"\.[A-Za-z0-9]{1,6}$", "", fname)
+            clean_title = re.sub(r"[_\-]+", " ", stem).strip() or fname
+            clean_title = re.sub(r"\s+", " ", clean_title)[:180]
+            folder_context = f"المادة: {c_label}\nمجلد Teams (Shared): {folder}" + (f"\nآخر تعديل: {mod_at}" if mod_at else "")
+            sf_type = "grade" if sync_engine.is_shared_grade_file(clean_title, folder, fname) else "material"
+            sf_hash = sync_engine.compute_post_fingerprint(c_label, "shared_file", folder, fname)
+
+            local_fid = _store_inline_preview_file(fname, preview_b64, preview_mime) if preview_b64 else ""
+            att_entry = {
+                "id": safe_id("att"),
+                "name": fname,
+                "originalUrl": best_url,
+                "previewUrl": view_url or best_url,
+            }
+            if local_fid:
+                att_entry["localFileId"] = local_fid
+
+            task_obj, outcome, _ = sync_engine.merge_or_create_task(
+                DB,
+                sem_id,
+                cid,
+                {
+                    "title": clean_title,
+                    "author": mod_by,
+                    "type": sf_type,
+                    "folder": folder,
+                    "dueAt": "",
+                    "contentHash": sf_hash,
+                    "exactMatchOnly": True,
+                    "sourceType": "teams",
+                    "sourceName": f"{c_label} · Shared/{folder}",
+                    "completedHint": False,
+                    "originalMessage": f"{c_label}/{folder}/{fname}",
+                    "notes": folder_context,
+                    "requirements": [],
+                    "attachments": [att_entry],
+                    "estimatedMinutes": 30,
+                },
+                generate_task_study_blocks,
+                now,
+            )
+            if outcome == "created":
+                added_count += 1
+                badge, verb = classify_academic_badge(clean_title, sf_type, folder_context)
+                newly_added_items.append({
+                    "id": task_obj.get("id", ""),
+                    "course": c_label,
+                    "badge": badge,
+                    "verb": verb,
+                    "title": clean_title,
+                    "files": [fname],
+                })
+            elif outcome == "updated":
+                updated_count += 1
+            else:
+                duplicate_count += 1
+                if len(duplicate_titles) < 10:
+                    duplicate_titles.append(fname)
+
+        if courses_added > 0 or added_count > 0 or updated_count > 0:
+            DB["settings"]["lastSyncAt"] = now
+            SYNC_VERSION += 1
+            save_db(DB)
+        elif duplicate_count > 0:
+            # Persist newly backfilled contentHash if any
+            save_db(DB)
+
+    if len(newly_added_items) == 1:
+        it0 = newly_added_items[0]
+        ntf_title = f"مسار • {it0['verb']} ({it0['course']})"
+        file_line = f"\nالملفات: {'، '.join(it0['files'][:2])}" if it0["files"] else ""
+        dup_note = f"\n(وتخطي {duplicate_count} مكرر)" if duplicate_count else ""
+        ntf_body = f"{it0['title']}{file_line}{dup_note}"
+        enqueue_desktop_notification(ntf_title, ntf_body, it0["id"], True)
+        if tg_notify_cfg[0]:
+            threading.Thread(
+                target=lambda: send_telegram_direct(tg_notify_cfg[1], tg_notify_cfg[2], f"{ntf_title}\n{ntf_body}"),
+                daemon=True,
+            ).start()
+    elif len(newly_added_items) > 1:
+        ntf_title = f"مسار • نزل {added_count} جديد ({source_name})"
+        bullet_lines = []
+        for x in newly_added_items[:3]:
+            f_hint = f" [{x['files'][0]}]" if x["files"] else ""
+            bullet_lines.append(f"• {x['badge']}: {x['title']}{f_hint}")
+        if len(newly_added_items) > 3:
+            bullet_lines.append(f"و {len(newly_added_items) - 3} عناصر أخرى...")
+        if duplicate_count:
+            bullet_lines.append(f"(تم تخطي {duplicate_count} مكرر)")
+        ntf_body = "\n".join(bullet_lines)
+        enqueue_desktop_notification(ntf_title, ntf_body, "", True)
+        if tg_notify_cfg[0] and len(newly_added_items) <= 5:
+            threading.Thread(
+                target=lambda: send_telegram_direct(tg_notify_cfg[1], tg_notify_cfg[2], f"{ntf_title}\n{ntf_body}"),
+                daemon=True,
+            ).start()
+    elif courses_added > 0 or updated_count > 0:
+        parts = []
+        if courses_added:
+            parts.append(f"{courses_added} مادة جديدة")
+        if updated_count:
+            parts.append(f"تحديث {updated_count} مهمة")
+        dup_note = f" (وتخطي {duplicate_count} مكرر)" if duplicate_count else ""
+        enqueue_desktop_notification(
+            "مسار — تمت المزامنة التلقائية",
+            f"تم سحب {' و '.join(parts)} من {source_name}{dup_note} ✓",
+            "",
+            False,
+        )
+    elif duplicate_count > 0:
+        # Notify UI gently when manual re-scan found only already-synced duplicates
+        enqueue_desktop_notification(
+            "مسار — لا توجد مهام جديدة",
+            f"تم فحص {source_name}: {duplicate_count} مهام مكررة (موجودة مسبقًا وتم تخطيها).",
+            "",
+            False,
+        )
+
+    return {
+        "accepted": added_count + updated_count,
+        "addedCount": added_count,
+        "updatedCount": updated_count,
+        "duplicateCount": duplicate_count,
+        "duplicateTitles": duplicate_titles,
+        "coursesAccepted": courses_added,
+        "syncVersion": SYNC_VERSION,
+    }
+
+
+def telegram_polling_loop():
+    """Polls Telegram Bot getUpdates locally (works on localhost without any public webhook!)."""
+    offset = 0
+    while True:
+        try:
+            with DB_LOCK:
+                token = str(DB["settings"].get("telegramBotToken") or "").strip()
+                saved_chat = str(DB["settings"].get("telegramChatId") or "").strip()
+            if not token or len(token) < 15:
+                time.sleep(6)
+                continue
+
+            url = f"https://api.telegram.org/bot{token}/getUpdates?timeout=15&offset={offset}"
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, timeout=22) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if not data.get("ok"):
+                time.sleep(5)
+                continue
+
+            for upd in data.get("result") or []:
+                offset = max(offset, int(upd.get("update_id", 0)) + 1)
+                msg = upd.get("message") or {}
+                chat_id = str((msg.get("chat") or {}).get("id") or "")
+                text = str(msg.get("text") or msg.get("caption") or "").strip()
+                if not chat_id or not text:
+                    continue
+
+                if text == "/start":
+                    if not saved_chat:
+                        with DB_LOCK:
+                            DB["settings"]["telegramChatId"] = chat_id
+                            DB["settings"]["telegramEnabled"] = True
+                            save_db(DB)
+                            saved_chat = chat_id
+                    send_telegram_direct(
+                        token,
+                        chat_id,
+                        f"مسار ✅ تم ربط حسابك تلقائيًا!\nChat ID: {chat_id}\nحوّل أي إعلان من واتساب هنا وسأضيفه لبرنامج مسار على جهازك تلقائيًا.",
+                    )
+                    continue
+
+                if saved_chat and chat_id != saved_chat:
+                    continue
+
+                res = ingest_synced_payload({
+                    "sourceType": "telegram",
+                    "sourceName": "تحويل تليجرام",
+                    "items": [{"rawText": text, "sourceName": "Telegram Forward", "courseGuess": ""}],
+                    "confirmedCoursesOnly": False,
+                })
+                if res["accepted"] > 0:
+                    send_telegram_direct(token, chat_id, f"مسار ✓ تم سحب وإضافة {res['accepted']} موعد/مهمة إلى جدولك وتفعيل التذكيرات!")
+                else:
+                    send_telegram_direct(token, chat_id, "مسار: لم تبدُ هذه الرسالة كواجب أو امتحان أو موعد دراسي.")
+        except Exception:
+            time.sleep(5)
+
+
+def reminder_worker_loop():
+    while True:
+        try:
+            run_reminder_tick()
+        except Exception:
+            pass
+        time.sleep(20)
+
+
+# =========================================================
+# 4. SMART PASTE EXTRACTOR (GEMINI 2.5 FLASH + OFFLINE AR/EN)
+# =========================================================
+def offline_extract_message(raw_text: str, courses: list) -> dict:
+    parsed = sync_engine.parse_single_clean_post(raw_text, courses, "")
+    if not parsed.get("isAcademicRelevant"):
+        return {
+            "isAcademicRelevant": False,
+            "title": raw_text.strip().splitlines()[0][:120] if raw_text.strip() else "",
+            "type": "announcement",
+            "courseGuess": "",
+            "dueAt": "",
+            "requirements": [],
+            "attachmentUrls": [],
+            "estimatedMinutes": 30,
+            "engine": "offline-v2",
+        }
+    return parsed
+
+
+def gemini_extract_message(api_key: str, raw_text: str, courses: list) -> dict:
+    now_local = datetime.datetime.now().astimezone()
+    course_names = ", ".join([f"{c.get('code', '')} {c.get('name', '')}".strip() for c in courses]) or "(none)"
+    sys_prompt = (
+        "You are a strict academic task & deadline extractor for Masar. "
+        "NEVER explain concepts or give advice. ONLY extract JSON with keys: "
+        "isAcademicRelevant (bool), title (string), type ('assignment'|'exam'|'announcement'), "
+        "courseGuess (string), dueAt (ISO 8601 with timezone offset or empty string if none), "
+        "requirements (array of short bullet strings), attachmentUrls (array of http/https URLs), "
+        "estimatedMinutes (integer 15..600). Parse ambiguous dates as DD/MM."
+    )
+    user_prompt = (
+        f"Current local datetime: {now_local.isoformat()}\n"
+        f"Known courses: {course_names}\n"
+        f"--- MESSAGE ---\n{raw_text[:6000]}"
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key.strip()}"
+    body = json.dumps({
+        "system_instruction": {"parts": [{"text": sys_prompt}]},
+        "contents": [{"parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.1,
+        },
+    }).encode("utf-8")
+
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    raw_json = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    parsed = json.loads(raw_json)
+    due_parsed = parse_iso(str(parsed.get("dueAt") or ""))
+    return {
+        "isAcademicRelevant": bool(parsed.get("isAcademicRelevant", True)),
+        "title": str(parsed.get("title") or "")[:200],
+        "type": parsed.get("type") if parsed.get("type") in VALID_TASK_TYPES else "assignment",
+        "courseGuess": str(parsed.get("courseGuess") or "")[:120],
+        "dueAt": due_parsed.isoformat().replace("+00:00", "Z") if due_parsed else "",
+        "requirements": [str(r)[:220] for r in (parsed.get("requirements") or []) if str(r).strip()][:10],
+        "attachmentUrls": [sanitize_url(str(u)) for u in (parsed.get("attachmentUrls") or []) if sanitize_url(str(u))][:10],
+        "estimatedMinutes": max(15, min(600, int(parsed.get("estimatedMinutes") or 120))),
+        "engine": "gemini-2.5-flash",
+    }
+
+
+# =========================================================
+# 5. ICS CALENDAR EXPORT
+# =========================================================
+def build_ics(tasks: list, courses: list) -> str:
+    cmap = {c["id"]: c for c in courses}
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Masar Desktop//Academic Tracker//EN",
+        "CALSCALE:GREGORIAN",
+        "METHOD:PUBLISH",
+    ]
+    stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
+
+    def esc(s: str) -> str:
+        return str(s or "").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+
+    for t in tasks:
+        if t.get("status") == "done":
+            continue
+        due_dt = parse_iso(t.get("dueAt", ""))
+        if not due_dt:
+            continue
+        c = cmap.get(t.get("courseId"))
+        c_label = f"{c.get('code', '')} {c.get('name', '')}".strip() if c else ""
+        start_dt = due_dt - datetime.timedelta(minutes=30)
+        lines.extend([
+            "BEGIN:VEVENT",
+            f"UID:{t['id']}@masar.desktop",
+            f"DTSTAMP:{stamp}",
+            f"DTSTART:{start_dt.strftime('%Y%m%dT%H%M%SZ')}",
+            f"DTEND:{due_dt.strftime('%Y%m%dT%H%M%SZ')}",
+            f"SUMMARY:{esc(('[' + c_label + '] ' if c_label else '') + t.get('title', ''))}",
+            f"DESCRIPTION:{esc(t.get('notes') or t.get('originalMessage') or '')}",
+            "BEGIN:VALARM",
+            "TRIGGER:-PT1H",
+            "ACTION:DISPLAY",
+            f"DESCRIPTION:{esc(t.get('title', ''))}",
+            "END:VALARM",
+            "END:VEVENT",
+        ])
+
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
+
+
+# =========================================================
+# 6. WINDOWS STARTUP & DESKTOP SHORTCUT HELPERS
+# =========================================================
+def get_exe_path() -> Path:
+    return ROOT_DIR / "Masar.exe"
+
+
+def is_startup_enabled() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, "MasarDesktop")
+            return bool(val)
+    except Exception:
+        return False
+
+
+def set_startup_enabled(enable: bool) -> bool:
+    if os.name != "nt":
+        return False
+    import winreg
+    exe = get_exe_path()
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE) as key:
+        if enable:
+            winreg.SetValueEx(key, "MasarDesktop", 0, winreg.REG_SZ, f'"{exe}" --minimized')
+        else:
+            try:
+                winreg.DeleteValue(key, "MasarDesktop")
+            except FileNotFoundError:
+                pass
+    return is_startup_enabled()
+
+
+def create_desktop_shortcut() -> str:
+    if os.name != "nt":
+        raise RuntimeError("Windows only")
+    exe = str(get_exe_path())
+    icon = str(ASSETS_DIR / "masar.ico")
+    workdir = str(ROOT_DIR)
+    ps = (
+        '$ws = New-Object -ComObject WScript.Shell; '
+        '$desk = [Environment]::GetFolderPath("Desktop"); '
+        '$sc = $ws.CreateShortcut((Join-Path $desk "Masar - مسار.lnk")); '
+        f'$sc.TargetPath = "{exe}"; '
+        f'$sc.WorkingDirectory = "{workdir}"; '
+        f'$sc.IconLocation = "{icon}"; '
+        '$sc.Description = "Masar Academic Deadline & Study Planner"; '
+        '$sc.Save(); '
+        'Write-Output $sc.FullName'
+    )
+    res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, check=True)
+    return res.stdout.strip()
+
+
+# =========================================================
+# 7. HTTP REQUEST HANDLER
+# =========================================================
+class MasarHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        # Quiet local server logs
+        pass
+
+    def _set_cors(self):
+        origin = str(self.headers.get("Origin") or "")
+        if (
+            origin.startswith("chrome-extension://")
+            or origin.startswith("edge-extension://")
+            or origin.startswith("moz-extension://")
+            or origin.startswith("extension://")
+            or origin in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}")
+        ):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._set_cors()
+        self.end_headers()
+
+    def _send_json(self, payload, status=200):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self._set_cors()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, data: bytes, content_type: str, status=200, extra_headers=None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        if length > 35 * 1024 * 1024:
+            raise ValueError("Payload too large")
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        p = parsed.path
+
+        if p == "/api/health":
+            self._send_json({"ok": True, "port": PORT, "version": "2.1-desktop-autosync"})
+            return
+
+        if p == "/api/sync/version":
+            with DB_LOCK:
+                self._send_json({"syncVersion": SYNC_VERSION, "lastSyncAt": DB["settings"].get("lastSyncAt", "")})
+            return
+
+        if p == "/api/sync/config":
+            auth = str(self.headers.get("Authorization") or "")
+            bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            with DB_LOCK:
+                expected = str(DB["settings"].get("syncToken") or "")
+                groups = DB["settings"].get("monitoredWhatsAppGroups") or []
+                sem_id = DB["settings"]["activeSemesterId"]
+                desktop_courses = [
+                    str(c.get("name") or "").strip()
+                    for c in DB["courses"]
+                    if c.get("semesterId") == sem_id and str(c.get("name") or "").strip()
+                ]
+            if not bearer or bearer != expected:
+                self._send_json({"error": "رمز المزامنة غير صحيح — أعد تحميل الإضافة من برنامج مسار."}, 401)
+                return
+            self._send_json({"ok": True, "monitoredWhatsAppGroups": groups, "desktopCourses": desktop_courses})
+            return
+
+        if p == "/api/extension/download":
+            ensure_sync_token_and_extension()
+            with DB_LOCK:
+                tok = str(DB["settings"].get("syncToken") or "")
+                groups = DB["settings"].get("monitoredWhatsAppGroups") or []
+            zbytes = extension_builder.build_extension_zip_bytes(f"http://{HOST}:{PORT}", tok, groups)
+            self._send_bytes(
+                zbytes,
+                "application/zip",
+                extra_headers={"Content-Disposition": 'attachment; filename="masar-auto-sync-extension.zip"'},
+            )
+            return
+
+        if p == "/cloud-login":
+            qs = parse_qs(parsed.query)
+            mode = (qs.get("mode") or ["login"])[0]
+            is_deploy_mode = mode == "deploy"
+            with DB_LOCK:
+                cfg = DB["settings"].get("firebaseConfig") or {}
+            cfg_json = json.dumps(cfg, ensure_ascii=False)
+            ver_str = firebase_hosting_deploy.LOCAL_VERSION_INFO["version"]
+            page_title = "مسار — نشر تحديث الموبايل على الويب" if is_deploy_mode else "مسار — ربط حساب جوجل والموبايل"
+            heading = f"نشر تحديث مسار (v{ver_str}) على الويب" if is_deploy_mode else "ربط مسار بحساب جوجل (Firebase)"
+            desc = (
+                "اختر حساب جوجل الخاص بمشروع Firebase لرفع ملفات الموبايل المحدّثة مباشرة على موقعك في ثانيتين (بدون Cloud Shell)."
+                if is_deploy_mode
+                else "سجّل الدخول بحساب جوجل نفسه الذي ستستخدمه على الموبايل لبدء المزامنة الفورية والنشر التلقائي لتحديثات الويب."
+            )
+            btn_label = "تأكيد بحساب Google ونشر التحديث الآن" if is_deploy_mode else "تسجيل الدخول بحساب Google"
+            mode_js = "true" if is_deploy_mode else "false"
+            html_doc = f"""<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{page_title}</title>
+<style>
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e1017;color:#f3f5fd;font-family:'Segoe UI',Tahoma,sans-serif;padding:20px}}
+.card{{width:min(450px,100%);background:#151822;border:1px solid #272b39;border-radius:18px;padding:28px;text-align:center}}
+h1{{margin:0 0 8px;font-size:1.25rem}}p{{color:#9aa3b9;font-size:.9rem;line-height:1.65}}
+button{{margin-top:16px;width:100%;min-height:46px;border:0;border-radius:11px;background:#5965dd;color:#fff;font-size:1rem;font-weight:600;cursor:pointer}}
+button:hover{{background:#6774ec}}button:disabled{{opacity:.6;cursor:wait}}
+.status{{margin-top:14px;padding:12px;border-radius:10px;background:#1b1f2b;font-size:.88rem;line-height:1.55;white-space:pre-line}}
+.ok{{background:#132922;color:#65dfb0}}.err{{background:#281922;color:#ff858e}}
+</style></head><body><div class="card">
+<h1>{heading}</h1>
+<p>{desc}</p>
+<button id="loginBtn">{btn_label}</button>
+<div id="st" class="status">جاهز...</div>
+</div>
+<script type="module">
+import {{ initializeApp }} from 'https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js';
+import {{ getAuth, GoogleAuthProvider, signInWithPopup }} from 'https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js';
+const cfg = {cfg_json};
+const isDeployMode = {mode_js};
+const st = document.getElementById('st');
+const btn = document.getElementById('loginBtn');
+if (!cfg.apiKey || !cfg.projectId) {{
+  st.className = 'status err';
+  st.textContent = 'يرجى حفظ إعدادات Firebase Config من برنامج مسار أولاً.';
+  btn.disabled = true;
+}} else {{
+  const app = initializeApp(cfg);
+  const auth = getAuth(app);
+  const provider = new GoogleAuthProvider();
+  provider.addScope('https://www.googleapis.com/auth/firebase.hosting');
+  btn.addEventListener('click', async () => {{
+    btn.disabled = true;
+    st.className = 'status';
+    st.textContent = 'جاري فتح نافذة اختيار حساب Google...';
+    try {{
+      const cred = await signInWithPopup(auth, provider);
+      const user = cred.user;
+      const rtok = user.refreshToken || (user.stsTokenManager && user.stsTokenManager.refreshToken) || '';
+      const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
+      const hostingToken = (oauthCred && oauthCred.accessToken) ? oauthCred.accessToken : '';
+      if (isDeployMode) {{
+        if (!hostingToken) throw new Error('لم يتم منح صلاحية النشر (Firebase Hosting) من جوجل.');
+        st.textContent = 'تم التأكيد ✓ جاري رفع ملفات الإصدار الجديد على Firebase Hosting...';
+        await fetch('/api/cloud/auth', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ uid: user.uid, email: user.email || '', refreshToken: rtok, hostingAccessToken: hostingToken, skipAutoDeploy: true }})
+        }}).catch(() => {{}});
+        const dResp = await fetch('/api/cloud/deploy-web', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ hostingAccessToken: hostingToken }})
+        }});
+        const dData = await dResp.json();
+        if (!dResp.ok || !dData.ok) throw new Error(dData.error || 'فشل رفع التحديث');
+        st.className = 'status ok';
+        st.textContent = 'تم نشر الإصدار v' + dData.version + ' بنجاح على الويب ✓\\n' + dData.liveUrl + '\\n(تم رفع ' + dData.uploadedFiles + ' من ' + dData.totalFiles + ' ملف)\\nيمكنك إغلاق النافذة الآن.';
+        setTimeout(() => {{ try {{ window.close(); }} catch {{}} }}, 2600);
+      }} else {{
+        const resp = await fetch('/api/cloud/auth', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ uid: user.uid, email: user.email || '', refreshToken: rtok, hostingAccessToken: hostingToken }})
+        }});
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'فشل الحفظ');
+        st.className = 'status ok';
+        st.textContent = 'تم الربط والمزامنة بنجاح بحساب: ' + (user.email || user.uid) + ' ✓' + (data.autoDeployStarted ? '\\nوجاري رفع تحديث الويب تلقائياً في الخلفية...' : '') + '\\nيمكنك إغلاق هذه النافذة والعودة لمسار.';
+        setTimeout(() => {{ try {{ window.close(); }} catch {{}} }}, 2400);
+      }}
+    }} catch (err) {{
+      st.className = 'status err';
+      st.textContent = 'تعذر إتمام العملية: ' + (err.message || err);
+      btn.disabled = false;
+    }}
+  }});
+}}
+</script></body></html>"""
+            self._send_bytes(html_doc.encode("utf-8"), "text/html; charset=utf-8")
+            return
+
+        if p == "/api/cloud/version-check":
+            res = refresh_web_version_check()
+            self._send_json(res)
+            return
+
+        if p == "/api/state":
+            with DB_LOCK:
+                safe_settings = dict(DB["settings"])
+                # Never expose raw refreshToken to frontend JS state
+                safe_settings["cloudConnected"] = bool(
+                    safe_settings.get("firebaseUid")
+                    and safe_settings.get("firebaseRefreshToken")
+                    and (safe_settings.get("firebaseConfig") or {}).get("projectId")
+                )
+                safe_settings["firebaseRefreshToken"] = ""
+                last_pdf = None
+                lp_id = str(safe_settings.get("lastSchedulePdfId") or "").strip()
+                if lp_id and lp_id in DB["filesMeta"]:
+                    lm = DB["filesMeta"][lp_id]
+                    last_pdf = {"fileId": lp_id, "fileName": str(lm.get("originalName") or "جدول الفاينال.pdf")}
+                else:
+                    # Fallback: most recently uploaded PDF whose filename looks like an exam timetable
+                    cands = []
+                    for fid_k, fm in DB["filesMeta"].items():
+                        onm = str(fm.get("originalName") or "")
+                        if onm.lower().endswith(".pdf") and re.search(r"final|exam|timetable|schedule|جدول|فاينال|امتحان", onm, re.I):
+                            cands.append((str(fm.get("uploadedAt") or ""), fid_k, onm))
+                    if cands:
+                        cands.sort(reverse=True)
+                        last_pdf = {"fileId": cands[0][1], "fileName": cands[0][2]}
+                self._send_json({
+                    "settings": safe_settings,
+                    "semesters": DB["semesters"],
+                    "courses": DB["courses"],
+                    "tasks": DB["tasks"],
+                    "system": {
+                        "startupEnabled": is_startup_enabled(),
+                        "dataDir": str(DATA_DIR),
+                        "extensionDir": str(EXTENSION_DIR),
+                        "mobileDir": str(MOBILE_DIR),
+                        "exeExists": get_exe_path().exists(),
+                        "syncVersion": SYNC_VERSION,
+                        "localVersion": firebase_hosting_deploy.LOCAL_VERSION_INFO,
+                        "webVersionCheck": LAST_WEB_VERSION_CHECK or None,
+                        "hasWarmDeployToken": has_warm_hosting_token(),
+                        "lastSchedulePdf": last_pdf,
+                    },
+                })
+            return
+
+        if p == "/api/desktop/notifications":
+            qs = parse_qs(parsed.query)
+            consumer = (qs.get("consumer") or ["tray"])[0]
+            with NOTIF_LOCK:
+                if consumer == "ui":
+                    items = list(PENDING_UI_NOTIFICATIONS)
+                    PENDING_UI_NOTIFICATIONS.clear()
+                else:
+                    items = list(PENDING_TRAY_NOTIFICATIONS)
+                    PENDING_TRAY_NOTIFICATIONS.clear()
+            self._send_json({"notifications": items})
+            return
+
+        if p == "/api/export/ics":
+            qs = parse_qs(parsed.query)
+            task_id = (qs.get("taskId") or [""])[0]
+            with DB_LOCK:
+                sem_id = DB["settings"]["activeSemesterId"]
+                if task_id:
+                    items = [t for t in DB["tasks"] if t["id"] == task_id]
+                else:
+                    items = [t for t in DB["tasks"] if t.get("semesterId") == sem_id]
+                ics = build_ics(items, DB["courses"])
+            self._send_bytes(
+                ics.encode("utf-8"),
+                "text/calendar; charset=utf-8",
+                extra_headers={"Content-Disposition": 'attachment; filename="masar-schedule.ics"'},
+            )
+            return
+
+        if p == "/api/backup/export":
+            with DB_LOCK:
+                raw = json.dumps(DB, ensure_ascii=False, indent=2).encode("utf-8")
+            self._send_bytes(
+                raw,
+                "application/json; charset=utf-8",
+                extra_headers={"Content-Disposition": f'attachment; filename="masar-backup-{datetime.date.today().isoformat()}.json"'},
+            )
+            return
+
+        if p.startswith("/api/files/"):
+            file_id = p.split("/api/files/", 1)[1].strip("/")
+            if not re.match(r"^f_[a-f0-9]{12,24}$", file_id):
+                self._send_json({"error": "Invalid file ID"}, 400)
+                return
+            with DB_LOCK:
+                meta = DB["filesMeta"].get(file_id)
+            if not meta:
+                self._send_json({"error": "File not found"}, 404)
+                return
+            fpath = (FILES_DIR / meta["storedFileName"]).resolve()
+            if not str(fpath).startswith(str(FILES_DIR.resolve())) or not fpath.exists():
+                self._send_json({"error": "File missing on disk"}, 404)
+                return
+            qs = parse_qs(parsed.query)
+            force_dl = (qs.get("download") or ["0"])[0] == "1"
+            disp = "attachment" if force_dl else "inline"
+            safe_name = re.sub(r"[^a-zA-Z0-9._\- ]", "_", meta.get("originalName", "file"))
+            self._send_bytes(
+                fpath.read_bytes(),
+                meta.get("mimeType") or "application/octet-stream",
+                extra_headers={
+                    "Content-Disposition": f'{disp}; filename="{safe_name}"',
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+            return
+
+        # Static assets inside app/ui/ (reference fonts, CSS, JS, SVG, licenses)
+        ui_static_mimes = {
+            ".css": "text/css; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".woff2": "font/woff2",
+            ".txt": "text/plain; charset=utf-8",
+            ".png": "image/png",
+            ".ico": "image/x-icon",
+        }
+        rel_name = p.lstrip("/")
+        if rel_name and "/" not in rel_name:
+            cand = (UI_DIR / rel_name).resolve()
+            if str(cand).startswith(str(UI_DIR.resolve())) and cand.is_file() and cand.suffix.lower() in ui_static_mimes:
+                cache_hdr = {"Cache-Control": "public, max-age=86400"} if cand.suffix.lower() == ".woff2" else {"Cache-Control": "no-store"}
+                self._send_bytes(cand.read_bytes(), ui_static_mimes[cand.suffix.lower()], extra_headers=cache_hdr)
+                return
+
+        if p == "/assets/masar.png":
+            img = ASSETS_DIR / "masar.png"
+            if img.exists():
+                self._send_bytes(img.read_bytes(), "image/png")
+                return
+
+        if p == "/assets/masar.ico" or p == "/favicon.ico":
+            ico = ASSETS_DIR / "masar.ico"
+            if ico.exists():
+                self._send_bytes(ico.read_bytes(), "image/x-icon")
+                return
+
+        # Serve SPA UI
+        index_file = UI_DIR / "index.html"
+        if index_file.exists():
+            self._send_bytes(index_file.read_bytes(), "text/html; charset=utf-8")
+        else:
+            self._send_json({"error": "UI missing"}, 404)
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        p = parsed.path
+        try:
+            body = self._read_json()
+        except Exception as e:
+            self._send_json({"error": f"Invalid JSON: {e}"}, 400)
+            return
+
+        # --- Settings update ---
+        if p == "/api/settings":
+            with DB_LOCK:
+                allowed = {
+                    "language", "theme", "compact", "sort", "seenAlertsDate", "focusSession",
+                    "displayName", "activeSemesterId", "soundEnabled",
+                    "desktopNotificationsEnabled", "geminiApiKey",
+                    "telegramBotToken", "telegramChatId", "telegramEnabled",
+                    "monitoredWhatsAppGroups", "freeSlots", "reminderRules", "autoDeployWeb",
+                }
+                free_slots_changed = "freeSlots" in body
+                wa_changed = "monitoredWhatsAppGroups" in body
+                rules_changed = "reminderRules" in body
+                for k, v in body.items():
+                    if k in allowed:
+                        DB["settings"][k] = normalize_reminder_rules(v) if k == "reminderRules" else v
+                DB["settings"]["updatedAt"] = iso_now()
+                if rules_changed:
+                    # Reset sent keys on unfinished future tasks so new custom cadence takes effect cleanly
+                    for t in DB["tasks"]:
+                        if t.get("status") != "done" and t.get("dueAt"):
+                            t["sentReminderKeys"] = []
+                if free_slots_changed:
+                    rebuild_semester_schedules(DB, DB["settings"]["activeSemesterId"])
+                save_db(DB)
+                if wa_changed:
+                    ensure_sync_token_and_extension()
+                self._send_json({"ok": True, "settings": DB["settings"], "tasks": DB["tasks"]})
+            return
+
+        # --- Auto-Sync Extension Ingest, Token Rotation & Folder Open ---
+        if p == "/api/sync/ingest":
+            auth = str(self.headers.get("Authorization") or "")
+            bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            with DB_LOCK:
+                expected = str(DB["settings"].get("syncToken") or "")
+            if not bearer or bearer != expected:
+                self._send_json({"error": "رمز المزامنة غير صحيح أو قديم — أعد تحميل الإضافة من مسار."}, 401)
+                return
+            try:
+                res = ingest_synced_payload(body)
+                self._send_json(res)
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if p == "/api/sync/token":
+            with DB_LOCK:
+                tok = f"msr_{secrets.token_hex(20)}"
+                DB["settings"]["syncToken"] = tok
+                save_db(DB)
+            ensure_sync_token_and_extension()
+            self._send_json({"ok": True, "token": tok})
+            return
+
+        if p == "/api/extension/open-folder":
+            ensure_sync_token_and_extension()
+            if os.name == "nt" and EXTENSION_DIR.exists():
+                os.startfile(str(EXTENSION_DIR))
+            self._send_json({"ok": True, "path": str(EXTENSION_DIR)})
+            return
+
+        # --- Semesters ---
+        if p == "/api/semesters":
+            name = str(body.get("name") or "").strip()[:120]
+            if not name:
+                self._send_json({"error": "Semester name required"}, 400)
+                return
+            now = iso_now()
+            sem = {
+                "id": safe_id("sem"),
+                "name": name,
+                "status": "active",
+                "startDate": now[:10],
+                "createdAt": now,
+                "updatedAt": now,
+            }
+            with DB_LOCK:
+                DB["semesters"].append(sem)
+                DB["settings"]["activeSemesterId"] = sem["id"]
+                save_db(DB)
+            self._send_json({"ok": True, "semester": sem})
+            return
+
+        if p.startswith("/api/semesters/") and p.endswith("/toggle-archive"):
+            sem_id = p.split("/")[3]
+            with DB_LOCK:
+                sem = next((s for s in DB["semesters"] if s["id"] == sem_id), None)
+                if not sem:
+                    self._send_json({"error": "Not found"}, 404)
+                    return
+                sem["status"] = "active" if sem.get("status") == "archived" else "archived"
+                sem["updatedAt"] = iso_now()
+                save_db(DB)
+                self._send_json({"ok": True, "semester": sem})
+            return
+
+        # --- Courses CRUD ---
+        if p == "/api/courses":
+            name = str(body.get("name") or "").strip()[:120]
+            if not name:
+                self._send_json({"error": "Course name required"}, 400)
+                return
+            now = iso_now()
+            with DB_LOCK:
+                sem_id = body.get("semesterId") or DB["settings"]["activeSemesterId"]
+                course = {
+                    "id": safe_id("crs"),
+                    "semesterId": sem_id,
+                    "name": name,
+                    "code": str(body.get("code") or "").strip().upper()[:24],
+                    "color": str(body.get("color") or COURSE_COLORS[len(DB["courses"]) % len(COURSE_COLORS)]),
+                    "icon": str(body.get("icon") or COURSE_ICONS[len(DB["courses"]) % len(COURSE_ICONS)]),
+                    "teamsChannel": str(body.get("teamsChannel") or "").strip()[:120],
+                    "whatsappGroup": str(body.get("whatsappGroup") or "").strip()[:120],
+                    "createdAt": now,
+                    "updatedAt": now,
+                }
+                DB["courses"].append(course)
+                save_db(DB)
+            self._send_json({"ok": True, "course": course})
+            return
+
+        if p.startswith("/api/courses/") and p.endswith("/update"):
+            cid = p.split("/")[3]
+            with DB_LOCK:
+                c = next((x for x in DB["courses"] if x["id"] == cid), None)
+                if not c:
+                    self._send_json({"error": "Course not found"}, 404)
+                    return
+                for f in ("name", "code", "color", "icon", "teamsChannel", "whatsappGroup"):
+                    if f in body:
+                        val = str(body[f] or "").strip()
+                        c[f] = val.upper()[:24] if f == "code" else val[:120]
+                c["updatedAt"] = iso_now()
+                save_db(DB)
+                self._send_json({"ok": True, "course": c})
+            return
+
+        if p.startswith("/api/courses/") and p.endswith("/delete"):
+            cid = p.split("/")[3]
+            mode = body.get("mode", "unassign")  # 'unassign' | 'delete_tasks'
+            now = iso_now()
+            with DB_LOCK:
+                DB["courses"] = [c for c in DB["courses"] if c["id"] != cid]
+                DB.setdefault("deletedIds", {})[cid] = now
+                if mode == "delete_tasks":
+                    for t in DB["tasks"]:
+                        if t.get("courseId") == cid:
+                            DB["deletedIds"][t["id"]] = now
+                    DB["tasks"] = [t for t in DB["tasks"] if t.get("courseId") != cid]
+                else:
+                    for t in DB["tasks"]:
+                        if t.get("courseId") == cid:
+                            t["courseId"] = ""
+                            t["updatedAt"] = now
+                save_db(DB)
+            self._send_json({"ok": True})
+            return
+
+        # --- Tasks CRUD ---
+        if p == "/api/tasks":
+            title = str(body.get("title") or "").strip()[:200]
+            if not title:
+                self._send_json({"error": "Task title required"}, 400)
+                return
+            now = iso_now()
+            t_type = body.get("type") if body.get("type") in VALID_TASK_TYPES else "assignment"
+            priority = body.get("priority") if body.get("priority") in ("low", "medium", "high") else ("high" if t_type == "exam" else "medium")
+
+            raw_reqs = body.get("requirements") or []
+            norm_reqs = []
+            for r in raw_reqs:
+                if isinstance(r, str) and r.strip():
+                    norm_reqs.append({"id": safe_id("req"), "text": r.strip()[:240], "done": False})
+                elif isinstance(r, dict) and str(r.get("text", "")).strip():
+                    norm_reqs.append({"id": str(r.get("id") or safe_id("req")), "text": str(r["text"]).strip()[:240], "done": bool(r.get("done", False))})
+
+            with DB_LOCK:
+                sem_id = body.get("semesterId") or DB["settings"]["activeSemesterId"]
+                task = {
+                    "id": safe_id("task"),
+                    "semesterId": sem_id,
+                    "courseId": str(body.get("courseId") or ""),
+                    "author": str(body.get("author") or "").strip()[:120],
+                    "title": title,
+                    "type": t_type,
+                    "priority": priority,
+                    "status": "todo",
+                    "dueAt": "" if t_type in ("material", "grade") else str(body.get("dueAt") or ""),
+                    "deadlineHistory": [],
+                    "originalMessage": str(body.get("originalMessage") or "")[:8000],
+                    "notes": str(body.get("notes") or "")[:4000],
+                    "sourceType": str(body.get("sourceType") or "manual"),
+                    "sourceName": str(body.get("sourceName") or "إدخال مباشر")[:160],
+                    "sources": [{"sourceType": str(body.get("sourceType") or "manual"), "sourceName": str(body.get("sourceName") or "إدخال مباشر")[:160], "capturedAt": now}],
+                    "requirements": norm_reqs,
+                    "attachments": body.get("attachments") if isinstance(body.get("attachments"), list) else [],
+                    "studyBlocks": [],
+                    "estimatedMinutes": max(15, min(2400, int(body.get("estimatedMinutes") or (240 if t_type == "exam" else 120)))),
+                    "snoozedUntil": "",
+                    "sentReminderKeys": [],
+                    "completedAt": "",
+                    "createdAt": now,
+                    "updatedAt": now,
+                }
+                task["studyBlocks"] = generate_task_study_blocks(task, DB["settings"].get("freeSlots") or [])
+                DB["tasks"].append(task)
+                save_db(DB)
+            self._send_json({"ok": True, "task": task})
+            return
+
+        if p.startswith("/api/tasks/") and p.endswith("/update"):
+            tid = p.split("/")[3]
+            with DB_LOCK:
+                task = next((t for t in DB["tasks"] if t["id"] == tid), None)
+                if not task:
+                    self._send_json({"error": "Task not found"}, 404)
+                    return
+                now = iso_now()
+
+                # Track deadline history & ALWAYS reset sentReminderKeys when deadline changes!
+                if "dueAt" in body and str(body["dueAt"] or "") != str(task.get("dueAt") or ""):
+                    prev_due = str(task.get("dueAt") or "")
+                    new_due = str(body["dueAt"] or "")
+                    if prev_due and new_due:
+                        task.setdefault("deadlineHistory", []).append({
+                            "previousDueAt": prev_due,
+                            "newDueAt": new_due,
+                            "changedAt": now,
+                            "sourceName": "تعديل يدوي",
+                        })
+                    task["dueAt"] = new_due
+                    task["sentReminderKeys"] = []  # BUG FIX: never keep stale reminder keys!
+                    task["snoozedUntil"] = ""
+                    if task.get("status") != "done":
+                        task["studyBlocks"] = generate_task_study_blocks(task, DB["settings"].get("freeSlots") or [])
+
+                if "status" in body and body["status"] in ("todo", "in_progress", "done"):
+                    task["status"] = body["status"]
+                    if body["status"] == "done":
+                        task["completedAt"] = now
+                        task["snoozedUntil"] = ""
+                    else:
+                        task["completedAt"] = ""
+
+                for field in ("title", "author", "courseId", "type", "priority", "notes", "originalMessage", "sourceType", "sourceName", "snoozedUntil"):
+                    if field in body:
+                        task[field] = body[field]
+                if task.get("type") in ("material", "grade"):
+                    task["dueAt"] = ""
+                    task["sentReminderKeys"] = []
+                    task["snoozedUntil"] = ""
+                    task["studyBlocks"] = []
+
+                if "estimatedMinutes" in body:
+                    task["estimatedMinutes"] = max(15, min(2400, int(body["estimatedMinutes"] or 60)))
+
+                if "requirements" in body and isinstance(body["requirements"], list):
+                    task["requirements"] = body["requirements"]
+
+                if "attachments" in body and isinstance(body["attachments"], list):
+                    task["attachments"] = body["attachments"]
+
+                if "studyBlocks" in body and isinstance(body["studyBlocks"], list):
+                    task["studyBlocks"] = body["studyBlocks"]
+
+                if body.get("regenerateBlocks"):
+                    task["studyBlocks"] = generate_task_study_blocks(task, DB["settings"].get("freeSlots") or [])
+
+                task["updatedAt"] = now
+                save_db(DB)
+                self._send_json({"ok": True, "task": task})
+            return
+
+        if p.startswith("/api/tasks/") and p.endswith("/delete"):
+            tid = p.split("/")[3]
+            with DB_LOCK:
+                DB["tasks"] = [t for t in DB["tasks"] if t["id"] != tid]
+                DB.setdefault("deletedIds", {})[tid] = iso_now()
+                save_db(DB)
+            self._send_json({"ok": True})
+            return
+
+        if p == "/api/schedule/rebuild":
+            with DB_LOCK:
+                sem_id = body.get("semesterId") or DB["settings"]["activeSemesterId"]
+                rebuild_semester_schedules(DB, sem_id)
+                save_db(DB)
+                self._send_json({"ok": True, "tasks": DB["tasks"]})
+            return
+
+        # --- Finals / Exam Schedule PDF Auto-Parser & Importer ---
+        if p == "/api/schedule/parse-pdf":
+            file_name = str(body.get("fileName") or "finals-schedule.pdf").strip()[:160]
+            b64 = str(body.get("base64Data") or "").strip()
+            try:
+                raw_bytes = base64.b64decode(b64)
+            except Exception:
+                self._send_json({"error": "بيانات ملف الـ PDF غير صالحة"}, 400)
+                return
+            if not raw_bytes or len(raw_bytes) > 20 * 1024 * 1024:
+                self._send_json({"error": "حجم الملف يجب أن يكون أقل من 20 ميجابايت"}, 400)
+                return
+            if not raw_bytes.startswith(b"%PDF"):
+                self._send_json({"error": "الملف المرفوع ليس ملف PDF صالحاً"}, 400)
+                return
+            fid = f"f_{secrets.token_hex(10)}"
+            stored = f"{fid}.pdf"
+            (FILES_DIR / stored).write_bytes(raw_bytes)
+            now = iso_now()
+            meta = {
+                "id": fid,
+                "originalName": file_name,
+                "mimeType": "application/pdf",
+                "sizeBytes": len(raw_bytes),
+                "storedFileName": stored,
+                "uploadedAt": now,
+            }
+            with DB_LOCK:
+                DB["filesMeta"][fid] = meta
+                DB["settings"]["lastSchedulePdfId"] = fid
+                DB["settings"]["lastSchedulePdfName"] = file_name
+                sem_id = DB["settings"]["activeSemesterId"]
+                sem_courses = [c for c in DB["courses"] if c.get("semesterId") == sem_id]
+                api_key = str(DB["settings"].get("geminiApiKey") or "").strip()
+                save_db(DB, trigger_cloud=False)
+            parsed = pdf_schedule_parser.extract_schedule_from_pdf_bytes(raw_bytes, sem_courses, api_key)
+            if not parsed.get("ok"):
+                self._send_json({"error": parsed.get("error") or "تعذّر قراءة جدول الامتحانات من الملف"}, 422)
+                return
+            self._send_json({"ok": True, "fileId": fid, "fileName": file_name, **parsed})
+            return
+
+        if p == "/api/schedule/reparse-pdf":
+            req_fid = str(body.get("fileId") or "").strip()
+            with DB_LOCK:
+                fid = req_fid if (req_fid and req_fid in DB["filesMeta"]) else str(DB["settings"].get("lastSchedulePdfId") or "").strip()
+                if not fid or fid not in DB["filesMeta"]:
+                    cands = []
+                    for fid_k, fm in DB["filesMeta"].items():
+                        onm = str(fm.get("originalName") or "")
+                        if onm.lower().endswith(".pdf") and re.search(r"final|exam|timetable|schedule|جدول|فاينال|امتحان", onm, re.I):
+                            cands.append((str(fm.get("uploadedAt") or ""), fid_k))
+                    if cands:
+                        cands.sort(reverse=True)
+                        fid = cands[0][1]
+                meta = DB["filesMeta"].get(fid) if fid else None
+                sem_id = DB["settings"]["activeSemesterId"]
+                sem_courses = [c for c in DB["courses"] if c.get("semesterId") == sem_id]
+                api_key = str(DB["settings"].get("geminiApiKey") or "").strip()
+            if not meta:
+                self._send_json({"error": "لا يوجد ملف جدول PDF محفوظ لإعادة قراءته."}, 404)
+                return
+            fpath = FILES_DIR / str(meta.get("storedFileName") or "")
+            if not fpath.exists():
+                self._send_json({"error": "ملف الـ PDF المحفوظ غير موجود على الجهاز."}, 404)
+                return
+            raw_bytes = fpath.read_bytes()
+            parsed = pdf_schedule_parser.extract_schedule_from_pdf_bytes(raw_bytes, sem_courses, api_key)
+            if not parsed.get("ok"):
+                self._send_json({"error": parsed.get("error") or "تعذّر قراءة جدول الامتحانات من الملف"}, 422)
+                return
+            self._send_json({"ok": True, "fileId": fid, "fileName": str(meta.get("originalName") or "جدول الفاينال.pdf"), **parsed})
+            return
+
+        if p == "/api/schedule/import-exams":
+            global SYNC_VERSION
+            fid = str(body.get("fileId") or "").strip()
+            file_name = str(body.get("fileName") or "جدول الفاينال.pdf").strip()[:160]
+            raw_exams = body.get("exams") or []
+            if not isinstance(raw_exams, list) or not raw_exams:
+                self._send_json({"error": "لا توجد امتحانات محددة للإضافة"}, 400)
+                return
+            now = iso_now()
+            added_count = 0
+            updated_count = 0
+            with DB_LOCK:
+                sem_id = DB["settings"]["activeSemesterId"]
+                valid_fid = fid if (fid and fid in DB["filesMeta"]) else ""
+                free_slots = DB["settings"].get("freeSlots") or []
+                for ex in raw_exams[:60]:
+                    if not isinstance(ex, dict):
+                        continue
+                    title = str(ex.get("title") or "").strip()[:180]
+                    date_s = str(ex.get("date") or "").strip()
+                    start_t = str(ex.get("startTime") or "09:00").strip() or "09:00"
+                    end_t = str(ex.get("endTime") or "").strip()
+                    building = str(ex.get("building") or "").strip()[:100]
+                    room = str(ex.get("room") or "").strip()[:120]
+                    cid = str(ex.get("courseId") or "").strip()
+                    extra_note = str(ex.get("notes") or "").strip()[:400]
+                    if not title or not re.match(r"^\d{4}-\d{2}-\d{2}$", date_s):
+                        continue
+                    if not re.match(r"^\d{2}:\d{2}$", start_t):
+                        start_t = "09:00"
+                    due_dt = parse_iso(f"{date_s}T{start_t}:00")
+                    due_iso = due_dt.isoformat().replace("+00:00", "Z") if due_dt else ""
+                    note_lines = []
+                    if building or room:
+                        note_lines.append("المبنى / القاعة: " + " — ".join(x for x in (building, room) if x))
+                    if start_t:
+                        time_ln = f"الوقت: من {start_t}" + (f" إلى {end_t}" if end_t else "")
+                        note_lines.append(time_ln)
+                    if extra_note:
+                        note_lines.append(extra_note)
+                    notes_str = "\n".join(note_lines)
+                    atts = [{"id": safe_id("att"), "name": file_name, "originalUrl": "", "localFileId": valid_fid}] if valid_fid else []
+
+                    # Avoid duplicate exam for same course & date
+                    existing = None
+                    for t in DB["tasks"]:
+                        if t.get("semesterId") != sem_id or t.get("type") != "exam":
+                            continue
+                        if cid and t.get("courseId") == cid and due_iso and str(t.get("dueAt") or "")[:10] == due_iso[:10]:
+                            existing = t
+                            break
+                        if str(t.get("title") or "").strip().lower() == title.lower() and str(t.get("dueAt") or "")[:10] == due_iso[:10]:
+                            existing = t
+                            break
+
+                    if existing is not None:
+                        existing["title"] = title
+                        if cid:
+                            existing["courseId"] = cid
+                        existing["dueAt"] = due_iso
+                        existing["notes"] = notes_str
+                        existing["sentReminderKeys"] = []
+                        if valid_fid and not any(a.get("localFileId") == valid_fid for a in (existing.get("attachments") or [])):
+                            existing.setdefault("attachments", []).append(atts[0])
+                        existing["studyBlocks"] = generate_task_study_blocks(existing, free_slots)
+                        existing["updatedAt"] = now
+                        updated_count += 1
+                    else:
+                        new_task = {
+                            "id": safe_id("task"),
+                            "semesterId": sem_id,
+                            "courseId": cid,
+                            "author": "جدول الامتحانات PDF",
+                            "title": title,
+                            "type": "exam",
+                            "priority": "high",
+                            "status": "todo",
+                            "dueAt": due_iso,
+                            "deadlineHistory": [],
+                            "originalMessage": notes_str,
+                            "notes": notes_str,
+                            "sourceType": "pdf_schedule",
+                            "sourceName": file_name,
+                            "sources": [{"sourceType": "pdf_schedule", "sourceName": file_name, "capturedAt": now}],
+                            "requirements": [],
+                            "attachments": atts,
+                            "studyBlocks": [],
+                            "estimatedMinutes": 240,
+                            "snoozedUntil": "",
+                            "sentReminderKeys": [],
+                            "completedAt": "",
+                            "createdAt": now,
+                            "updatedAt": now,
+                        }
+                        new_task["studyBlocks"] = generate_task_study_blocks(new_task, free_slots)
+                        DB["tasks"].append(new_task)
+                        added_count += 1
+                SYNC_VERSION += 1
+                save_db(DB)
+            self._send_json({"ok": True, "addedCount": added_count, "updatedCount": updated_count})
+            return
+
+        # --- Smart Extraction (Gemini 2.5 Flash + Offline fallback) ---
+        if p == "/api/extract":
+            raw_text = str(body.get("text") or "").strip()
+            if len(raw_text) < 4:
+                self._send_json({"error": "النص قصير جداً"}, 400)
+                return
+            with DB_LOCK:
+                api_key = str(DB["settings"].get("geminiApiKey") or "").strip()
+                sem_id = DB["settings"]["activeSemesterId"]
+                courses = [c for c in DB["courses"] if c.get("semesterId") == sem_id]
+            if api_key:
+                try:
+                    extracted = gemini_extract_message(api_key, raw_text, courses)
+                    self._send_json(extracted)
+                    return
+                except Exception as e:
+                    fallback = offline_extract_message(raw_text, courses)
+                    fallback["geminiWarning"] = str(e)
+                    self._send_json(fallback)
+                    return
+            self._send_json(offline_extract_message(raw_text, courses))
+            return
+
+        # --- Local File Upload & Open ---
+        if p == "/api/files/upload":
+            file_name = str(body.get("fileName") or "file.pdf").strip()[:160]
+            mime_type = str(body.get("mimeType") or mimetypes.guess_type(file_name)[0] or "application/octet-stream")[:100]
+            b64 = str(body.get("base64Data") or "")
+            try:
+                raw_bytes = base64.b64decode(b64)
+            except Exception:
+                self._send_json({"error": "Invalid file data"}, 400)
+                return
+            if not raw_bytes or len(raw_bytes) > 25 * 1024 * 1024:
+                self._send_json({"error": "File must be between 1 byte and 25 MB"}, 400)
+                return
+            ext = Path(file_name).suffix[:12] or ".bin"
+            if not re.match(r"^\.[a-zA-Z0-9]+$", ext):
+                ext = ".bin"
+            fid = f"f_{secrets.token_hex(10)}"
+            stored = f"{fid}{ext}"
+            (FILES_DIR / stored).write_bytes(raw_bytes)
+            meta = {
+                "id": fid,
+                "originalName": file_name,
+                "mimeType": mime_type,
+                "sizeBytes": len(raw_bytes),
+                "storedFileName": stored,
+                "uploadedAt": iso_now(),
+            }
+            with DB_LOCK:
+                DB["filesMeta"][fid] = meta
+                save_db(DB)
+            self._send_json({"ok": True, "fileId": fid, "url": f"/api/files/{fid}", "meta": meta})
+            return
+
+        if p.startswith("/api/files/open/"):
+            fid = p.split("/api/files/open/", 1)[1].strip("/")
+            with DB_LOCK:
+                meta = DB["filesMeta"].get(fid)
+            if not meta:
+                self._send_json({"error": "File not found"}, 404)
+                return
+            fpath = (FILES_DIR / meta["storedFileName"]).resolve()
+            if not fpath.exists():
+                self._send_json({"error": "File missing"}, 404)
+                return
+            if os.name == "nt":
+                os.startfile(str(fpath))
+            self._send_json({"ok": True})
+            return
+
+        # --- Notifications & Telegram Test ---
+        if p == "/api/reminders/test-desktop":
+            lang = DB["settings"].get("language", "ar")
+            title = "مسار — اختبار التنبيهات" if lang == "ar" else "Masar — Test Notification"
+            body_txt = (
+                "ممتاز! التنبيهات شغالة على جهازك وهتوصلك حتى لو قفلت النافذة."
+                if lang == "ar"
+                else "Desktop notifications are active and will alert you even when minimized to tray."
+            )
+            ntf = enqueue_desktop_notification(title, body_txt, "", False)
+            self._send_json({"ok": True, "notification": ntf})
+            return
+
+        if p == "/api/reminders/test-telegram":
+            token = str(body.get("telegramBotToken") or DB["settings"].get("telegramBotToken") or "").strip()
+            chat_id = str(body.get("telegramChatId") or DB["settings"].get("telegramChatId") or "").strip()
+            if not token or not chat_id:
+                self._send_json({"error": "أدخل Bot Token و Chat ID أولاً"}, 400)
+                return
+            try:
+                send_telegram_direct(token, chat_id, "مسار ✅ تم ربط بوت تليجرام بنجاح! ستصلك تذكيرات مواعيدك هنا.")
+                self._send_json({"ok": True})
+            except Exception as e:
+                self._send_json({"error": str(e)}, 502)
+            return
+
+        # --- Backup Restore ---
+        if p == "/api/backup/import":
+            incoming = body.get("data")
+            if not isinstance(incoming, dict):
+                self._send_json({"error": "ملف النسخة الاحتياطية غير صالح"}, 400)
+                return
+            with DB_LOCK:
+                restored = normalize_db(incoming)
+                DB.clear()
+                DB.update(restored)
+                save_db(DB)
+            self._send_json({"ok": True})
+            return
+
+        # --- Cloud Sync (Firebase PC <-> Android PWA) ---
+        if p == "/api/cloud/config":
+            cfg = body.get("firebaseConfig")
+            hosting_url = str(body.get("firebaseHostingUrl") or "").strip()[:300]
+            with DB_LOCK:
+                if isinstance(cfg, dict):
+                    clean_cfg = {
+                        k: str(cfg.get(k) or "").strip()
+                        for k in ("apiKey", "authDomain", "projectId", "storageBucket", "messagingSenderId", "appId")
+                        if str(cfg.get(k) or "").strip()
+                    }
+                    DB["settings"]["firebaseConfig"] = clean_cfg
+                    write_mobile_firebase_config(clean_cfg)
+                if "firebaseHostingUrl" in body:
+                    DB["settings"]["firebaseHostingUrl"] = hosting_url
+                save_db(DB, trigger_cloud=False)
+            self._send_json({"ok": True})
+            return
+
+        if p == "/api/cloud/auth":
+            uid = str(body.get("uid") or "").strip()[:160]
+            email = str(body.get("email") or "").strip()[:180]
+            rtok = str(body.get("refreshToken") or "").strip()[:2048]
+            hosting_tok = str(body.get("hostingAccessToken") or "").strip()[:4096]
+            skip_auto_deploy = bool(body.get("skipAutoDeploy", False))
+            if not uid or not rtok:
+                self._send_json({"error": "بيانات تسجيل الدخول ناقصة"}, 400)
+                return
+            with DB_LOCK:
+                DB["settings"]["firebaseUid"] = uid
+                DB["settings"]["firebaseEmail"] = email
+                DB["settings"]["firebaseRefreshToken"] = rtok
+                DB["settings"]["lastCloudSyncError"] = ""
+                auto_deploy_on = bool(DB["settings"].get("autoDeployWeb", True))
+                save_db(DB, trigger_cloud=False)
+            if hosting_tok:
+                cache_hosting_token(hosting_tok)
+            sync_res = run_cloud_sync_once()
+            auto_deploy_started = False
+            if hosting_tok and auto_deploy_on and not skip_auto_deploy:
+                def _maybe_auto_deploy():
+                    chk = refresh_web_version_check()
+                    if chk.get("status") == "outdated":
+                        run_web_deploy(hosting_tok, auto=True)
+                threading.Thread(target=_maybe_auto_deploy, daemon=True).start()
+                auto_deploy_started = True
+            self._send_json({"ok": True, "sync": sync_res, "autoDeployStarted": auto_deploy_started})
+            return
+
+        if p == "/api/cloud/deploy-web":
+            tok = str(body.get("hostingAccessToken") or "").strip()[:4096]
+            res = run_web_deploy(tok, auto=False)
+            self._send_json(res, 200 if (res.get("ok") or res.get("needsAuth")) else 502)
+            return
+
+        if p == "/api/cloud/sync-now":
+            res = run_cloud_sync_once()
+            self._send_json(res, 200 if res.get("ok") else 502)
+            return
+
+        if p == "/api/cloud/disconnect":
+            with DB_LOCK:
+                DB["settings"]["firebaseUid"] = ""
+                DB["settings"]["firebaseEmail"] = ""
+                DB["settings"]["firebaseRefreshToken"] = ""
+                DB["settings"]["lastCloudSyncError"] = ""
+                save_db(DB, trigger_cloud=False)
+            self._send_json({"ok": True})
+            return
+
+        if p == "/api/cloud/open-mobile-folder":
+            MOBILE_DIR.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(str(MOBILE_DIR))
+            self._send_json({"ok": True, "path": str(MOBILE_DIR)})
+            return
+
+        # --- Windows Startup & Desktop Shortcut ---
+        if p == "/api/system/startup":
+            enable = bool(body.get("enabled", False))
+            try:
+                status = set_startup_enabled(enable)
+                self._send_json({"ok": True, "startupEnabled": status})
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if p == "/api/system/shortcut":
+            try:
+                sc_path = create_desktop_shortcut()
+                self._send_json({"ok": True, "path": sc_path})
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        if p == "/api/system/shutdown":
+            self._send_json({"ok": True})
+            threading.Thread(target=lambda: (time.sleep(0.2), os._exit(0)), daemon=True).start()
+            return
+
+        self._send_json({"error": "Not found"}, 404)
+
+
+def main():
+    global SERVER_INSTANCE
+    ensure_sync_token_and_extension()
+    t = threading.Thread(target=reminder_worker_loop, daemon=True)
+    t.start()
+    tg_t = threading.Thread(target=telegram_polling_loop, daemon=True)
+    tg_t.start()
+    cloud_t = threading.Thread(target=cloud_sync_worker_loop, daemon=True)
+    cloud_t.start()
+    ver_t = threading.Thread(target=web_version_watcher_loop, daemon=True)
+    ver_t.start()
+    SERVER_INSTANCE = ThreadingHTTPServer((HOST, PORT), MasarHandler)
+    print(f"Masar Desktop Backend listening on http://{HOST}:{PORT}", flush=True)
+    try:
+        SERVER_INSTANCE.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        SERVER_INSTANCE.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,150 @@
+// Automatic Safe Anti-Ban Reader for WhatsApp Web (reads ONLY selected college groups + captures schedule photos & PDFs!)
+async function waBlobToB64(blobUrl) {
+  try {
+    const r = await fetch(blobUrl);
+    if (!r.ok) return null;
+    const blob = await r.blob();
+    if (!blob || blob.size < 400 || blob.size > 10500000) return null;
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const isPdfMagic = bytes.length >= 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return { b64: btoa(bin), mime: isPdfMagic ? 'application/pdf' : (blob.type || 'image/jpeg'), isPdfMagic };
+  } catch { return null; }
+}
+
+const capturedWaBlobs = new Set();
+window.addEventListener('message', (e) => {
+  if (e.source !== window || !e.data || !e.data.__masarWaBlob || !e.data.blobUrl) return;
+  const blobUrl = String(e.data.blobUrl);
+  if (capturedWaBlobs.has(blobUrl)) return;
+  capturedWaBlobs.add(blobUrl);
+  chrome.runtime.sendMessage({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {
+    if (!cfg || !cfg.autoSync) return;
+    const headerEl = document.querySelector('header [dir="auto"], header span[title]');
+    const activeGroup = (headerEl ? (headerEl.getAttribute('title') || headerEl.textContent) : '').trim();
+    const localGroups = (cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
+    const allowed = Array.from(new Set([...localGroups, ...(cfg.remoteWaGroups || [])])).map((g) => g.toLowerCase()).filter(Boolean);
+    if (!activeGroup || allowed.length === 0 || !allowed.some((g) => activeGroup.toLowerCase().includes(g))) return;
+
+    const pv = await waBlobToB64(blobUrl);
+    if (!pv) return;
+    if (e.data.mime === 'application/octet-stream' && !pv.isPdfMagic) return;
+    let fname = String(e.data.name || '').trim();
+    if (!fname) {
+      const pdfRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.pdf)/gi;
+      const nodes = Array.from(document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out')).slice(-12);
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const m = String(nodes[i].innerText || '').match(pdfRe);
+        if (m && m.length) { fname = m[m.length - 1].trim(); break; }
+      }
+      if (!fname) fname = pv.isPdfMagic ? ('ملف_واتساب_' + Date.now() + '.pdf') : ('صورة_واتساب_' + Date.now() + '.jpg');
+    }
+    chrome.runtime.sendMessage({
+      type: 'MASAR_PUSH_SYNC',
+      sourceType: 'whatsapp',
+      sourceName: activeGroup,
+      activeCourse: activeGroup,
+      confirmedCoursesOnly: true,
+      courses: [],
+      items: [{
+        sourceName: activeGroup,
+        courseGuess: activeGroup,
+        rawText: 'ملف من واتساب: ' + fname,
+        attachmentUrls: [],
+        mediaFiles: [{ name: fname, base64Data: pv.b64, mimeType: pv.mime }],
+      }],
+      force: true,
+    });
+  });
+});
+
+async function scanWaAuto(allowedGroups) {
+  const headerEl = document.querySelector('header [dir="auto"], header span[title]');
+  const activeGroup = (headerEl ? (headerEl.getAttribute('title') || headerEl.textContent) : '').trim();
+  const allowed = (allowedGroups || []).map((g) => String(g).toLowerCase()).filter(Boolean);
+  if (!activeGroup || allowed.length === 0) return { activeGroup: '', items: [] };
+  if (!allowed.some((g) => activeGroup.toLowerCase().includes(g))) return { activeGroup: '', items: [] };
+  const fileNameRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.(?:pdf|docx?|pptx?|xlsx?|csv|zip|rar|png|jpe?g|mp4))/i;
+  const messages = [];
+  const nodes = Array.from(document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out')).slice(-20);
+  let mediaLeft = 6;
+  for (const node of nodes) {
+    const textEl = node.querySelector('.selectable-text, [data-testid="msg-text"], [data-testid="media-caption"]');
+    const rawBody = (textEl ? textEl.innerText : node.innerText || '').trim();
+    const docEl = node.querySelector('[data-testid="document-thumb"], [title*=".pdf" i], [title*=".doc" i], [title*=".xls" i], [title*=".ppt" i]');
+    const imgEl = node.querySelector('img[src^="blob:"]');
+    if ((!rawBody || rawBody.length < 10) && !docEl && !imgEl) continue;
+
+    const preMetaEl = node.querySelector('[data-pre-plain-text]');
+    const preMeta = preMetaEl ? String(preMetaEl.getAttribute('data-pre-plain-text') || '').trim() : '';
+    const links = Array.from(node.querySelectorAll('a[href]')).map((a) => a.href).filter((h) => h.startsWith('https://'));
+    const mediaFiles = [];
+    let docName = '';
+    if (docEl) {
+      const dm = [docEl.getAttribute('title'), docEl.getAttribute('aria-label'), node.innerText].filter(Boolean).join(' ').match(fileNameRe);
+      if (dm) {
+        docName = dm[1].trim();
+        let docB64 = '';
+        let docMime = 'application/pdf';
+        const blobAnchor = node.querySelector('a[href^="blob:"]');
+        if (blobAnchor && blobAnchor.href && mediaLeft > 0) {
+          mediaLeft--;
+          const pvDoc = await waBlobToB64(blobAnchor.href);
+          if (pvDoc) { docB64 = pvDoc.b64; docMime = pvDoc.mime; }
+        }
+        mediaFiles.push({ name: docName, base64Data: docB64, mimeType: docMime });
+      }
+    }
+    if (imgEl && imgEl.src && mediaLeft > 0) {
+      mediaLeft--;
+      const pv = await waBlobToB64(imgEl.src);
+      if (pv) {
+        const ext = pv.mime.includes('png') ? '.png' : '.jpg';
+        const shortTitle = (rawBody.split('\n')[0] || 'صورة واتساب').replace(/[\\/:*?"<>|]+/g, '').trim().slice(0, 48) || 'صورة واتساب';
+        mediaFiles.push({ name: shortTitle + ext, base64Data: pv.b64, mimeType: pv.mime });
+      }
+    }
+    const combinedBody = rawBody || (docName ? ('ملف من واتساب: ' + docName) : 'صورة مهمة من جروب واتساب');
+    messages.push({
+      sourceName: activeGroup,
+      courseGuess: activeGroup,
+      rawText: (preMeta ? '[Posted: ' + preMeta + '] ' + combinedBody : combinedBody).slice(0, 2500),
+      attachmentUrls: links.slice(0, 6),
+      mediaFiles,
+    });
+  }
+  return { activeGroup, items: messages };
+}
+
+let waTimer = null;
+function safeWaSend(payload, cb) {
+  try {
+    if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) return;
+    chrome.runtime.sendMessage(payload, (resp) => {
+      if (chrome.runtime.lastError) return;
+      if (typeof cb === 'function') cb(resp);
+    });
+  } catch {}
+}
+
+function scheduleWaAutoSync() {
+  if (waTimer) clearTimeout(waTimer);
+  waTimer = setTimeout(() => {
+    safeWaSend({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {
+      if (!cfg || !cfg.autoSync) return;
+      const localGroups = (cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
+      const mergedGroups = Array.from(new Set([...localGroups, ...(cfg.remoteWaGroups || [])]));
+      const result = await scanWaAuto(mergedGroups);
+      if (result.items.length > 0) {
+        safeWaSend({
+          type: 'MASAR_PUSH_SYNC', sourceType: 'whatsapp', sourceName: result.activeGroup,
+          activeCourse: result.activeGroup, confirmedCoursesOnly: true, courses: [], items: result.items, force: false,
+        });
+      }
+    });
+  }, 5500);
+}
+const waObserver = new MutationObserver(() => scheduleWaAutoSync());
+if (document.body) waObserver.observe(document.body, { childList: true, subtree: true });

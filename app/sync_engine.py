@@ -1,0 +1,1064 @@
+#!/usr/bin/env python3
+"""
+Masar Auto-Sync Engine v2.2:
+- Cleans Microsoft Teams & WhatsApp post headers (author name, post timestamp, replies, reactions)
+- Filters out Teams UI chrome, bot welcome banners, and casual student questions
+- Accurate Arabic + English date/time parser (Arabic months, English months, DD/MM, Arabic word hours,
+  relative dates strictly anchored to [Posted: ...] timestamp — NEVER invents fake 2027 dates!)
+- Smart task deduplication & merging across Teams, WhatsApp, and Telegram
+- Cryptic attachment naming cleanup & SSRF-safe public link title resolver
+"""
+
+import datetime
+import hashlib
+import html
+import json
+import re
+import secrets
+import urllib.parse
+import urllib.request
+
+ALLOWED_TITLE_HOSTS = {
+    "drive.google.com",
+    "docs.google.com",
+    "forms.gle",
+    "youtu.be",
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+}
+
+GENERIC_URL_NAMES = {
+    "view", "edit", "open", "preview", "download", "share", "sharing",
+    "viewform", "index", "default", "attachment", "attachment.pdf", "file",
+    "link", "watch", "embed", "folders", "folder", "document", "forms",
+    "d", "u", "s", "r", "p", "g", "b", "t",
+}
+
+KNOWN_EXT_RE = re.compile(
+    r"\.(pdf|docx?|pptx?|xlsx?|csv|txt|zip|rar|7z|mp4|mkv|mov|png|jpe?g|webp|py|ipynb|cpp|java|js|ts|html|sql|json)$",
+    re.IGNORECASE,
+)
+
+ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670]")
+ACADEMIC_SIGNAL_RE = re.compile(
+    r"(due|deadline|assign|hw|homework|project|report|lab|sheet|task|presentation|exam|quiz|midterm|final|schedule|timetable|important|urgent|notice|submit|submission|upload|turned in|handed in|marks|grades|scores|results|video|section|lecture|slides|recording|material|notes|pdf|docx|pptx|"
+    r"موعد|مواعيد|تسليم|واجب|تكليف|اسايمنت|أساينمنت|ريبورت|تقرير|بروجكت|مشروع|لاب|برزنتيشن|امتحان|امتحانات|كويز|ميدتيرم|ميدترم|فاينال|فاينل|جدول|جداول|مهم|هام|عاجل|تنبيه|إعلان|اعلان|تأجيل|إلغاء|الغاء|قاعة|لجنة|لجان|شيت|تم التسليم|مطلوب|محاضرة|محاضرات|شابتر|سكشن|سلايدز|درجات|درجة|نتائج|نتيجة|فيديو|ريكورد|ماتيريال|ملخص|ملف)",
+    re.IGNORECASE,
+)
+CASUAL_CHATTER_RE = re.compile(
+    r"^(شكرا|شكراً|تمام|حاضر|ماشي|اوك|أوك|ok|okay|thanks|thank you|thx|yes|no|👍|❤️|🙏|جزاك الله|ربنا يبارك|يعطيك العافية)[\s!.،]*$",
+    re.IGNORECASE,
+)
+
+# Teams UI Chrome / Bot Welcome / Student Question Filters
+TEAMS_CHROME_RE = re.compile(
+    r"(stay in the know\.?\s*turn on desktop notifications|join or create team|has context menu|welcome to presentations\.ai|an ai-driven platform that lets users|this message has been deleted|تم حذف هذه الرسالة)",
+    re.IGNORECASE,
+)
+STUDENT_QUESTION_RE = re.compile(
+    r"(هيكون\s+عل[ىي]\s+ايه|على\s+ايه\s+بالظبط|علي\s+ايه\s+بالظبط|معلش\s+دي\s+شيتات|حد\s+يعرف|هو\s+الامتحان\s+امتى|الدرجه\s+بتاعتي\s+مش\s+موجوده|انا\s+اسمي\s+مش\s+موجود)",
+    re.IGNORECASE,
+)
+
+# Teams inline post/reply timestamp line (e.g. "12/10 9:28 PM", "Saturday 8:35 PM", "9:28 PM", "Yesterday 5:12 PM")
+TEAMS_TS_LINE_RE = re.compile(
+    r"^(?:(?:\d{1,2}/\d{1,2}(?:/\d{2,4})?)|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|Yesterday|Today|السبت|الأحد|الاثنين|الثلاثاء|الأربعاء|الخميس|الجمعة|أمس|اليوم))\s+\d{1,2}:\d{2}\s*(?:AM|PM|ص|م)$"
+    r"|^\d{1,2}:\d{2}\s*(?:AM|PM|ص|م)$",
+    re.IGNORECASE,
+)
+TEAMS_FOOTER_LINE_RE = re.compile(
+    r"^(\d+\s+.*\breaction\.?s?.*|reply|رد|see more|open|edited|تم التعديل|get started|drive\.google\.com|docs\.google\.com|onedrive\.live\.com)$",
+    re.IGNORECASE,
+)
+
+ARABIC_MONTHS = {
+    "يناير": 1, "جانفي": 1,
+    "فبراير": 2, "فيفري": 2,
+    "مارس": 3,
+    "أبريل": 4, "ابريل": 4, "أفريل": 4,
+    "مايو": 5, "ماي": 5,
+    "يونيو": 6, "يونيه": 6, "جوان": 6,
+    "يوليو": 7, "يوليه": 7, "جويلية": 7,
+    "أغسطس": 8, "اغسطس": 8, "أوت": 8,
+    "سبتمبر": 9,
+    "أكتوبر": 10, "اكتوبر": 10,
+    "نوفمبر": 11,
+    "ديسمبر": 12,
+}
+
+ENGLISH_MONTHS = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+ARABIC_WORD_HOURS = [
+    (r"(?:الساعة|الساعه)\s+الواحدة|الواحدة\s+(?:ظهرا|ظهراً|مساء|مساءً)", 1),
+    (r"(?:الساعة|الساعه)\s+الثانية\s+عشر|الثانية\s+عشر", 12),
+    (r"(?:الساعة|الساعه)\s+الحادية\s+عشر|الحادية\s+عشر", 11),
+    (r"(?:الساعة|الساعه)\s+العاشرة", 10),
+    (r"(?:الساعة|الساعه)\s+التاسعة", 9),
+    (r"(?:الساعة|الساعه)\s+الثامنة", 8),
+    (r"(?:الساعة|الساعه)\s+السابعة", 7),
+    (r"(?:الساعة|الساعه)\s+السادسة", 6),
+    (r"(?:الساعة|الساعه)\s+الخامسة", 5),
+    (r"(?:الساعة|الساعه)\s+الرابعة", 4),
+    (r"(?:الساعة|الساعه)\s+الثالثة", 3),
+    (r"(?:الساعة|الساعه)\s+الثانية", 2),
+]
+
+
+def safe_id(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(6)}"
+
+
+def clean_unicode_spaces(s: str) -> str:
+    return re.sub(r"[\u00a0\u200b-\u200f\u202a-\u202e\ufeff]", " ", str(s or ""))
+
+
+def parse_posted_header(raw_text: str):
+    """Extracts the [Posted: ...] datetime anchor from Teams/WhatsApp scraped posts."""
+    m = re.match(r"^\s*\[Posted:\s*([^\]]+)\]\s*", raw_text)
+    if not m:
+        return None, raw_text
+    stamp_str = clean_unicode_spaces(m.group(1)).strip()
+    rest = raw_text[m.end():]
+
+    # Try common Teams formats: "Thursday, December 10, 2026 9:28 PM", ISO, WhatsApp "[9:28 PM, 12/10/2026]"
+    for fmt in (
+        "%A, %B %d, %Y %I:%M %p",
+        "%B %d, %Y %I:%M %p",
+        "%A, %B %d, %Y %H:%M",
+        "%b %d, %Y %I:%M %p",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ):
+        try:
+            dt = datetime.datetime.strptime(stamp_str, fmt)
+            return dt.replace(tzinfo=datetime.datetime.now().astimezone().tzinfo), rest
+        except ValueError:
+            pass
+
+    # Fallback: look for Month DD, YYYY inside stamp_str
+    m2 = re.search(r"([A-Za-z]+)\s+(\d{1,2}),?\s+(20\d{2})", stamp_str)
+    if m2 and m2.group(1).lower() in ENGLISH_MONTHS:
+        try:
+            d = datetime.datetime(int(m2.group(3)), ENGLISH_MONTHS[m2.group(1).lower()], int(m2.group(2)), 12, 0, tzinfo=datetime.datetime.now().astimezone().tzinfo)
+            return d, rest
+        except ValueError:
+            pass
+    return None, rest
+
+
+STANDALONE_FILE_LINE_RE = re.compile(
+    r"^[A-Za-z0-9\u0600-\u06FF _()\-]{2,95}\.(?:pdf|docx?|pptx?|xlsx?|mp4|mkv|mov|zip|rar|7z|ipynb|py|cpp|java|txt)$",
+    re.IGNORECASE,
+)
+INLINE_FILE_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9_/])([A-Za-z0-9\u0600-\u06FF][A-Za-z0-9\u0600-\u06FF_\-()]{1,80}\.(?:pdf|docx?|pptx?|xlsx?|mp4|mkv|mov|zip|rar|7z|ipynb|py|cpp|java|txt))(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _norm_person_name(name: str) -> str:
+    s = clean_unicode_spaces(name).lower()
+    s = ARABIC_DIACRITICS_RE.sub("", s)
+    s = re.sub(r"[أإآ]", "ا", s).replace("ة", "ه").replace("ى", "ي")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def clean_teams_or_wa_post(raw_text: str, course_name: str = "") -> dict:
+    """
+    Parses a Microsoft Teams / WhatsApp thread cleanly:
+    - Extracts the original post author + [Posted: ...] timestamp
+    - Keeps the original post body AND any follow-up replies sent by the SAME author
+    - Strictly discards replies sent by students / other people!
+    - Extracts any explicit file names (PDF/Word/Slides/Video/Zip) mentioned in the author's post/replies
+    """
+    text = clean_unicode_spaces(raw_text).replace("\r\n", "\n").strip()
+    posted_dt, body = parse_posted_header(text)
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in body.split("\n")]
+    lines = [ln for ln in lines if ln]
+
+    if not lines:
+        return {"postedDt": posted_dt, "author": "", "title": "", "body": "", "mentionedFiles": [], "isNoise": True}
+
+    if TEAMS_CHROME_RE.search(body):
+        return {"postedDt": posted_dt, "author": "", "title": "", "body": "", "mentionedFiles": [], "isNoise": True}
+
+    author = ""
+    start_idx = 0
+    if len(lines) >= 2 and TEAMS_TS_LINE_RE.match(lines[1]):
+        author = lines[0]
+        start_idx = 2
+    elif TEAMS_TS_LINE_RE.match(lines[0]):
+        start_idx = 1
+
+    while start_idx < len(lines) and lines[start_idx].lower() in ("edited", "تم التعديل"):
+        start_idx += 1
+
+    author_norm = _norm_person_name(author)
+    course_low = course_name.strip().lower()
+
+    # Segment the thread into (speaker, lines[]) blocks so ONLY original author's post & replies are kept!
+    main_lines = []
+    author_reply_blocks = []
+    cur_speaker_norm = author_norm
+    cur_bucket = main_lines
+    is_original_post = True
+
+    i = start_idx
+    while i < len(lines):
+        ln = lines[i]
+        # Detect start of a reply block: lines[i] is reply speaker, lines[i+1] is a Teams timestamp
+        if i + 1 < len(lines) and TEAMS_TS_LINE_RE.match(lines[i + 1]):
+            reply_speaker_norm = _norm_person_name(ln)
+            i += 2
+            while i < len(lines) and lines[i].lower() in ("edited", "تم التعديل"):
+                i += 1
+            is_original_post = False
+            if author_norm and reply_speaker_norm == author_norm:
+                cur_speaker_norm = reply_speaker_norm
+                cur_bucket = []
+                author_reply_blocks.append(cur_bucket)
+            else:
+                # Student / other person reply -> discard completely!
+                cur_speaker_norm = "__student__"
+                cur_bucket = None
+            continue
+
+        if TEAMS_TS_LINE_RE.match(ln):
+            i += 1
+            continue
+
+        if TEAMS_FOOTER_LINE_RE.match(ln):
+            i += 1
+            continue
+
+        if cur_bucket is not None:
+            if course_low and ln.lower() == course_low and len(cur_bucket) > 0:
+                i += 1
+                continue
+            cur_bucket.append(ln)
+        i += 1
+
+    # Combine original post + author's own replies
+    all_author_lines = list(main_lines)
+    author_replies_clean = ["\n".join(blk).strip() for blk in author_reply_blocks if blk]
+    for rep in author_replies_clean:
+        all_author_lines.append("— رد الناشر: " + rep)
+
+    # Extract explicit file mentions (PDFs, reports, assignments, videos, slides) from author's content
+    mentioned_files = []
+    seen_files = set()
+    for ln in all_author_lines:
+        clean_ln = re.sub(r"^—\s*رد الناشر:\s*", "", ln).strip()
+        if "http://" in clean_ln.lower() or "https://" in clean_ln.lower():
+            continue
+        if STANDALONE_FILE_LINE_RE.match(clean_ln) and ". " not in clean_ln:
+            cands = [clean_ln]
+        else:
+            cands = INLINE_FILE_MENTION_RE.findall(clean_ln)
+        for fm in cands:
+            fname = re.sub(r"\s+", " ", fm).strip(" -•*:،,()[]")
+            if fname and not is_cryptic_name(fname) and fname.lower() not in seen_files:
+                seen_files.add(fname.lower())
+                mentioned_files.append(fname[:140])
+
+    content_lines = [ln for ln in main_lines if not re.match(r"^https?://\S+$", ln)]
+    clean_body = "\n".join(all_author_lines).strip()
+
+    if not clean_body or CASUAL_CHATTER_RE.match(clean_body):
+        return {"postedDt": posted_dt, "author": author, "title": "", "body": "", "mentionedFiles": [], "isNoise": True}
+
+    stripped_no_urls = re.sub(r"https?://\S+", "", "\n".join(main_lines)).strip()
+    if STUDENT_QUESTION_RE.search(stripped_no_urls) or (
+        len(stripped_no_urls) < 90
+        and stripped_no_urls.endswith(("?", "؟"))
+        and not re.search(r"(\d{1,2}[/-]\d{1,2}|ديسمبر|يناير|فبراير|مارس|أبريل|مايو|تسليم|آخر موعد)", stripped_no_urls)
+    ):
+        return {"postedDt": posted_dt, "author": author, "title": "", "body": "", "mentionedFiles": [], "isNoise": True}
+
+    title = ""
+    for ln in content_lines:
+        cand = re.sub(r"https?://\S+", "", ln).strip(" -•*:،,")
+        if len(cand) < 3:
+            continue
+        if re.match(r"^(السلام عليكم|صباح الخير|مساء الخير|اهلا|أهلا|يا شباب|شباب|hello|hi|dear students)[،,!.\s]*$", cand, re.I):
+            continue
+        if KNOWN_EXT_RE.search(cand) and len(content_lines) > 1:
+            continue
+        title = cand[:140]
+        break
+    if not title and content_lines:
+        title = content_lines[0][:140]
+
+    return {
+        "postedDt": posted_dt,
+        "author": author,
+        "title": title,
+        "body": clean_body,
+        "authorReplies": author_replies_clean,
+        "mentionedFiles": mentioned_files[:8],
+        "isNoise": False,
+    }
+
+
+def extract_explicit_date_and_time(clean_body: str, task_type: str, anchor_dt=None) -> str:
+    """
+    Extracts an explicit deadline or exam date/time strictly from the CLEANED post body.
+    Anchored to anchor_dt ([Posted: ...] timestamp) so relative words NEVER drift into future years!
+    Returns ISO UTC string or '' if NO date is mentioned (NEVER invents fake dates!).
+    """
+    now_local = datetime.datetime.now().astimezone()
+    ref_dt = anchor_dt or now_local
+    ref_date = ref_dt.date()
+
+    text = clean_unicode_spaces(clean_body)
+    # Remove URLs before scanning dates so URL IDs/numbers never match dates!
+    text_no_urls = re.sub(r"https?://\S+", " ", text)
+    lower = text_no_urls.lower()
+
+    target_date = None
+
+    # 1. Explicit YYYY-MM-DD or YYYY/MM/DD
+    m_iso = re.search(r"\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b", text_no_urls)
+    if m_iso:
+        try:
+            target_date = datetime.date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        except ValueError:
+            pass
+
+    # 2. Explicit Arabic month name: e.g. "25 ديسمبر 2026" or "يوم 25 ديسمبر"
+    if not target_date:
+        ar_months_pat = "|".join(sorted(ARABIC_MONTHS.keys(), key=len, reverse=True))
+        m_ar = re.search(rf"\b(\d{{1,2}})\s+({ar_months_pat})(?:\s+(20\d{{2}}))?", text_no_urls)
+        if m_ar:
+            d_val = int(m_ar.group(1))
+            mo_val = ARABIC_MONTHS[m_ar.group(2)]
+            y_val = int(m_ar.group(3)) if m_ar.group(3) else ref_date.year
+            if not m_ar.group(3) and mo_val < ref_date.month - 2:
+                y_val += 1
+            try:
+                target_date = datetime.date(y_val, mo_val, d_val)
+            except ValueError:
+                pass
+
+    # 3. Explicit English month name: "December 25, 2026" or "25 Dec 2026" or "Dec 25"
+    if not target_date:
+        en_months_pat = "|".join(sorted(ENGLISH_MONTHS.keys(), key=len, reverse=True))
+        m_en1 = re.search(rf"\b({en_months_pat})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(20\d{{2}}))?\b", lower)
+        m_en2 = re.search(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({en_months_pat})\.?(?:,?\s+(20\d{{2}}))?\b", lower)
+        if m_en1:
+            mo_val = ENGLISH_MONTHS[m_en1.group(1)]
+            d_val = int(m_en1.group(2))
+            y_val = int(m_en1.group(3)) if m_en1.group(3) else ref_date.year
+            if not m_en1.group(3) and mo_val < ref_date.month - 2:
+                y_val += 1
+            try:
+                target_date = datetime.date(y_val, mo_val, d_val)
+            except ValueError:
+                pass
+        elif m_en2:
+            d_val = int(m_en2.group(1))
+            mo_val = ENGLISH_MONTHS[m_en2.group(2)]
+            y_val = int(m_en2.group(3)) if m_en2.group(3) else ref_date.year
+            if not m_en2.group(3) and mo_val < ref_date.month - 2:
+                y_val += 1
+            try:
+                target_date = datetime.date(y_val, mo_val, d_val)
+            except ValueError:
+                pass
+
+    # 4. Explicit numeric DD/MM/YYYY or DD/MM (strictly day-first, ignoring group codes like grp1/2/10!)
+    if not target_date:
+        m_dmy = re.search(r"(?<![A-Za-z0-9/])(\d{1,2})[/-](\d{1,2})(?:[/-](20\d{2}))?(?![A-Za-z0-9/])", text_no_urls)
+        if m_dmy:
+            d_val, mo_val = int(m_dmy.group(1)), int(m_dmy.group(2))
+            y_raw = m_dmy.group(3)
+            y_val = int(y_raw) if y_raw else ref_date.year
+            if 1 <= mo_val <= 12 and 1 <= d_val <= 31:
+                if not y_raw and mo_val < ref_date.month - 2:
+                    y_val += 1
+                try:
+                    target_date = datetime.date(y_val, mo_val, d_val)
+                except ValueError:
+                    pass
+
+    # 5. Relative dates anchored strictly to ref_date (posted date if available!)
+    if not target_date:
+        if any(k in lower for k in ["بعد بكرة", "بعد بكره", "بعد غد", "day after tomorrow"]):
+            target_date = ref_date + datetime.timedelta(days=2)
+        elif any(k in lower for k in ["بكرة", "بكره", "غدا", "غداً", "tomorrow"]):
+            target_date = ref_date + datetime.timedelta(days=1)
+        elif any(k in lower for k in ["النهاردة", "النهارده", "اليوم", "today"]) and re.search(r"(تسليم|موعد|امتحان|كويز|deadline|due|exam|quiz)", lower):
+            target_date = ref_date
+        elif any(k in lower for k in ["الأسبوع القادم", "الاسبوع القادم", "الاسبوع الجاي", "الأسبوع الجاي", "next week"]):
+            target_date = ref_date + datetime.timedelta(days=7)
+        else:
+            wd_map = [
+                (["الإثنين", "الاثنين", "monday"], 0),
+                (["الثلاثاء", "التلات", "tuesday"], 1),
+                (["الأربعاء", "الاربعاء", "الاربع", "wednesday"], 2),
+                (["الخميس", "thursday"], 3),
+                (["الجمعة", "الجمعه", "friday"], 4),
+                (["السبت", "saturday"], 5),
+                (["الأحد", "الاحد", "الحد", "sunday"], 6),
+            ]
+            for words, wd in wd_map:
+                if any(w in lower for w in words):
+                    delta = (wd - ref_date.weekday()) % 7
+                    if delta == 0:
+                        delta = 7
+                    target_date = ref_date + datetime.timedelta(days=delta)
+                    break
+
+    if not target_date:
+        return ""
+
+    # 6. Extract Time (Arabic word hours OR numeric clock time)
+    hour, minute = (9, 0) if task_type in ("exam", "quiz") else (23, 59)
+    time_found = False
+
+    # Check Arabic word hours first ("الساعة الواحدة ظهرا" -> 13:00)
+    for pat, h_val in ARABIC_WORD_HOURS:
+        m_wh = re.search(pat, text_no_urls)
+        if m_wh:
+            after_ctx = text_no_urls[m_wh.start():m_wh.end() + 20]
+            h = h_val
+            if re.search(r"(ظهرا|ظهراً|عصرا|عصراً|مساء|مساءً|بالليل)", after_ctx) and 1 <= h <= 11:
+                h += 12
+            hour, minute = h, 0
+            time_found = True
+            break
+
+    if not time_found:
+        time_pattern = re.compile(
+            r"(?:(الساعة|الساعه|ساعة|at|@)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm|صباحاً|صباحا|ظهراً|ظهرا|عصراً|عصرا|مساءً|مساء|الضهر|بالليل|ص|م)?)"
+            r"|(?:(\d{1,2}):(\d{2})\s*(am|pm|صباحاً|صباحا|ظهراً|ظهرا|عصراً|عصرا|مساءً|مساء|الضهر|بالليل|ص|م)?)"
+            r"|(?:(\d{1,2})\s*(am|pm|صباحاً|صباحا|ظهراً|ظهرا|مساءً|مساء))",
+            re.IGNORECASE,
+        )
+        m_time = time_pattern.search(lower)
+        if m_time:
+            if m_time.group(2) is not None:
+                h, mi, ampm = int(m_time.group(2)), int(m_time.group(3) or 0), (m_time.group(4) or "").strip()
+            elif m_time.group(5) is not None:
+                h, mi, ampm = int(m_time.group(5)), int(m_time.group(6) or 0), (m_time.group(7) or "").strip()
+            else:
+                h, mi, ampm = int(m_time.group(8)), 0, (m_time.group(9) or "").strip()
+            if 0 <= h <= 23 and 0 <= mi <= 59:
+                if ampm in ("pm", "م", "مساء", "مساءً", "ظهرا", "ظهراً", "عصرا", "عصراً", "الضهر", "بالليل") and 1 <= h <= 11:
+                    h += 12
+                elif ampm in ("am", "ص", "صباحا", "صباحاً") and h == 12:
+                    h = 0
+                hour, minute = h, mi
+
+    local_dt = datetime.datetime(
+        target_date.year, target_date.month, target_date.day, hour, minute,
+        tzinfo=now_local.tzinfo,
+    )
+    return local_dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+EXAM_OR_QUIZ_RE = re.compile(
+    r"\b(?:exam|exams|midterm|final|quiz|quizzes|practical\s*exam|test)\b|امتحان|امتحانات|اختبار|ميدتيرم|ميدترم|فاينال|كويز|كويزات",
+    re.IGNORECASE,
+)
+GRADED_DELIVERABLE_RE = re.compile(
+    r"\b(?:assignment|assignments|homework|hw|report|reports|project|projects|bonus|submission|submit|deadline|due\s+(?:date|by|on|before)|fill\s+out\s+(?:this\s+)?form|forms\.office\.com|forms\.gle)\b"
+    r"|تكليف|واجب|اسايمنت|أساينمنت|تقرير|ريبورت|مشروع|بروجكت|تسليم|آخر\s*موعد|اخر\s*موعد|مناقشة|مناقشات",
+    re.IGNORECASE,
+)
+MARKS_ONLY_RE = re.compile(
+    r"\b(?:marks|grades|scores|results)\b|درجات|نتائج|نتيجة",
+    re.IGNORECASE,
+)
+GRADE_POST_STRONG_RE = re.compile(
+    r"(?:quiz(?:zes)?|midterm|final|exam|practical|lab|sheet|assignment|project|coursework|year\s*work|total|section|classwork)\s*(?:\d+\s*)?(?:marks|grades|scores|results)\b"
+    r"|\b(?:grades|marks|results|scores)\s+(?:are\s+)?(?:out|posted|uploaded|available|published|sheet|file)\b"
+    r"|^\s*(?:marks|grades|results|scores)\b"
+    r"|(?:درجات|نتائج|نتيجة|كشف\s*درجات)\s+(?:ال)?(?:كويز|كويزات|ميدتيرم|ميدترم|امتحان|امتحانات|عملي|لاب|شيت|سكشن|تكليف|واجب|مشروع|اعمال|أعمال|الفصل|المادة)"
+    r"|(?:الدرجات|النتائج)\s+(?:نزلت|اترفعت|موجودة|متاحة|مرفوعة)"
+    r"|^\s*(?:ال)?(?:درجات|نتائج)\b",
+    re.IGNORECASE,
+)
+GRADE_WEIGHT_ONLY_RE = re.compile(
+    r"(?:\(\s*(?:bonus\s*)?\d+\s*(?:marks?|points?|pts)\s*\)|\b(?:worth|for|bonus)\s+\d+\s*(?:marks?|points?|pts)\b|(?:عليه|عليها|بـ|ب|وزنه|قيمة)\s*\d+\s*درج)",
+    re.IGNORECASE,
+)
+GRADE_DISQUALIFY_RE = re.compile(
+    r"\b(?:submit|submission|deadline|due\s+(?:date|by|on|before)|fill\s+out\s+(?:this\s+)?form|forms\.office\.com|forms\.gle|will\s+be\s+held)\b"
+    r"|آخر\s*موعد|اخر\s*موعد|موعد\s*التسليم|سيتم\s*عقد\s*امتحان|حيكون\s*امتحان|الامتحان\s*يوم|تسليم\s*(?:ال|قبل|حتى|يوم)",
+    re.IGNORECASE,
+)
+MATERIAL_CUE_RE = re.compile(
+    r"\b(?:lecture|lectures|lec\s*\d*|lab|labs|section|sections|sec\s*\d*|sheet|sheets|slides?|recording|video|tutorial|chapter|ch\s*\d*|notes|summary|material|materials)\b"
+    r"|محاضرة|محاضرات|لاب|لابات|معمل|سكشن|سكاشن|شيت|شيتات|سلايدز|شرح|فيديو|ريكورد|تسجيل|ملخص|شابتر|ماتيريال",
+    re.IGNORECASE,
+)
+
+
+def is_posted_grades_post(title: str, body: str) -> bool:
+    """
+    True ONLY when the post announces/uploads student grades/marks (e.g. 'Quiz 2 marks', 'Quizzes marks',
+    'Midterm grades', 'درجات الميدتيرم'). Strictly returns False for assignments/projects/exams that merely
+    state how many marks they are worth (e.g. 'Assignment(10 marks)', 'Term Project (Bonus 10 marks)').
+    """
+    t = str(title or "").strip()
+    head = f"{t}\n{str(body or '')[:500]}"
+    if GRADE_DISQUALIFY_RE.search(head):
+        return False
+    stripped_title = GRADE_WEIGHT_ONLY_RE.sub("", t).strip()
+    stripped_head = GRADE_WEIGHT_ONLY_RE.sub("", head).strip()
+    if GRADE_POST_STRONG_RE.search(stripped_title) or GRADE_POST_STRONG_RE.search(stripped_head):
+        if re.match(r"^(?:bonus\s+)?(?:assignment|term\s+project|project|homework|hw|report)\b", stripped_title, re.I) and not GRADE_POST_STRONG_RE.search(stripped_title):
+            return False
+        return True
+    if len(stripped_title) <= 40 and MARKS_ONLY_RE.search(stripped_title) and not re.search(r"\b(?:assignment|project|bonus|homework|report)\b|تكليف|مشروع|واجب|ريبورت", stripped_title, re.I):
+        return True
+    return False
+
+
+SHARED_GRADE_CUE_RE = re.compile(
+    r"\b(?:midterm|mid-term|quiz(?:zes)?|marks|grades|scores|results|coursework|year\s*work)\b"
+    r"|درجات|درجة|نتائج|نتيجة|ميدتيرم|ميدترم|كويز|أعمال\s*السنة|اعمال\s*السنة",
+    re.IGNORECASE,
+)
+SHARED_NON_GRADE_RE = re.compile(
+    r"\b(?:solution|solutions|sol|model\s*answer|answers?|sample|practice|mock|revision|review|questions?|sheet|lab|lecture|lec\s*\d*|section|sec\s*\d*|slides?|guidelines?|instructions?|syllabus|schedule|timetable|project|assignment|homework|hw|report)\b"
+    r"|جدول|نموذج\s*إجابة|نموذج|حل|اسئلة|أسئلة|مراجعة|محاضرة|لاب|سكشن|شيت|تقرير|مشروع|واجب|تكليف",
+    re.IGNORECASE,
+)
+
+
+def is_shared_grade_file(title: str, folder: str = "", filename: str = "") -> bool:
+    """
+    Classifies Teams Shared files (e.g. 'Programming 1_midterm.pdf', 'Programming _ Quiz 1.pdf')
+    as 'grade' while excluding solutions, sample exams, practice sheets, labs & schedules.
+    """
+    if is_posted_grades_post(title, f"{folder} {filename}"):
+        return True
+    hay = f"{title} {filename}"
+    if not SHARED_GRADE_CUE_RE.search(hay):
+        return False
+    if SHARED_NON_GRADE_RE.search(f"{title} {folder} {filename}"):
+        return False
+    return True
+
+
+def is_study_material_post(title: str, body: str) -> bool:
+    """True for Lectures, Labs, Sections, Sheets, Videos & Slides (NOT exams/quizzes/deliverables/grades)."""
+    head = f"{title}\n{body[:500]}"
+    if is_posted_grades_post(title, body):
+        return False
+    if MARKS_ONLY_RE.search(title) and not re.search(r"\b(?:assignment|project|bonus)\b|تكليف|مشروع|واجب", title, re.I):
+        return False
+    if EXAM_OR_QUIZ_RE.search(head):
+        return False
+    if GRADED_DELIVERABLE_RE.search(head):
+        return False
+    return bool(MATERIAL_CUE_RE.search(head))
+
+
+def parse_single_clean_post(raw_text: str, courses: list, active_course: str = "") -> dict:
+    """Cleans a Teams/WhatsApp/pasted message and extracts accurate title, type, date, requirements & links."""
+    cleaned = clean_teams_or_wa_post(raw_text, active_course)
+    if cleaned["isNoise"]:
+        return {"isAcademicRelevant": False}
+
+    body = cleaned["body"]
+    title = cleaned["title"]
+    posted_dt = cleaned["postedDt"]
+    lower = body.lower()
+
+    # Strictly separate Posted Grades ('grade') & Study Materials ('material') from Exams & Graded Deliverables
+    is_grade = is_posted_grades_post(title, body)
+    is_material = (not is_grade) and is_study_material_post(title, body)
+    is_undated_info = is_grade or is_material or (
+        bool(re.search(
+            r"(lab\s*\d*\s*video|section\s*\d*\.mp4|ده\s+سكشن\s+هذا\s+الاسبوع|فيديو\s+الشيت)",
+            lower,
+        )) and not re.search(r"(آخر\s+موعد|اخر\s+موعد|deadline|due\s+date|موعد\s+التسليم|سيتم\s+عقد\s+امتحان)", lower)
+    )
+
+    if is_grade:
+        t_type = "grade"
+    elif is_material:
+        t_type = "material"
+    elif is_undated_info:
+        t_type = "announcement"
+    elif any(k in lower for k in ["كويز", "quiz", "اختبار قصير"]):
+        t_type = "quiz"
+    elif any(k in lower for k in ["امتحان", "اختبار", "ميدتيرم", "ميدترم", "فاينال", "exam", "midterm", "final"]):
+        t_type = "exam"
+    elif any(k in lower for k in ["مشروع", "بروجكت", "تقرير", "ريبورت", "project", "research report"]):
+        t_type = "project"
+    elif any(k in lower for k in ["واجب", "تكليف", "تسليم", "assignment", "homework", "submit", "deadline", "due"]):
+        t_type = "assignment"
+    else:
+        t_type = "announcement"
+
+    due_at = ""
+    if not is_undated_info and t_type not in ("material", "grade"):
+        # Prefer latest follow-up reply from the original author if it updates/extends the deadline
+        for rep_txt in reversed(cleaned.get("authorReplies") or []):
+            rep_due = extract_explicit_date_and_time(rep_txt, t_type, posted_dt)
+            if rep_due:
+                due_at = rep_due
+                break
+        if not due_at:
+            due_at = extract_explicit_date_and_time(body, t_type, posted_dt)
+
+    # Extract URLs from cleaned body
+    urls = list(dict.fromkeys(re.findall(r"https?://[^\s<>\"'\)\]]+", body)))[:10]
+
+    # Extract bullet requirements
+    reqs = []
+    for ln in body.splitlines()[1:]:
+        if re.match(r"^([-•*✅🔹📌]|\d+[.)\-])\s+", ln):
+            c_req = re.sub(r"^([-•*✅🔹📌]|\d+[.)\-])\s+", "", ln).strip()
+            if c_req and not c_req.startswith("http"):
+                reqs.append(c_req[:220])
+    reqs = reqs[:8]
+
+    # Match course
+    course_guess = active_course
+    if not course_guess:
+        for c in courses:
+            c_name = str(c.get("name", "")).strip()
+            c_code = str(c.get("code", "")).strip()
+            if c_code and c_code.lower() in lower:
+                course_guess = c_name
+                break
+            if c_name and len(c_name) >= 3 and c_name.lower() in lower:
+                course_guess = c_name
+                break
+
+    # Auto-detect past exams (e.g., Dec 14 makeup midterm when today is Dec 22) or turned-in work
+    completed_hint = bool(re.search(r"turned in|handed in|تم التسليم", body, re.I))
+    if due_at and t_type in ("exam", "quiz"):
+        try:
+            due_ms = datetime.datetime.fromisoformat(due_at.replace("Z", "+00:00")).timestamp()
+            if due_ms < datetime.datetime.now(datetime.timezone.utc).timestamp() - 4 * 3600:
+                completed_hint = True
+        except Exception:
+            pass
+
+    return {
+        "isAcademicRelevant": True,
+        "author": cleaned.get("author", "")[:120],
+        "title": title,
+        "type": t_type,
+        "courseGuess": course_guess,
+        "dueAt": due_at,
+        "requirements": reqs,
+        "attachmentUrls": urls,
+        "mentionedFiles": cleaned.get("mentionedFiles") or [],
+        "notes": body[:2000],
+        "estimatedMinutes": 240 if t_type == "exam" else (120 if t_type in ("assignment", "project") else 30),
+        "completedHint": completed_hint,
+        "engine": "offline-v2",
+    }
+
+
+def normalize_academic_title(raw: str) -> str:
+    s = str(raw or "").lower()
+    s = ARABIC_DIACRITICS_RE.sub("", s)
+    s = re.sub(r"[أإآ]", "ا", s)
+    s = s.replace("ة", "ه").replace("ى", "ي")
+    s = re.sub(r"[^\w\s\u0600-\u06FF]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def token_similarity(a: str, b: str) -> float:
+    nums_a = re.findall(r"\d+", a)
+    nums_b = re.findall(r"\d+", b)
+    if (nums_a or nums_b) and nums_a != nums_b:
+        return 0.0
+    ta = {w for w in a.split() if len(w) > 1 or w.isdigit()}
+    tb = {w for w in b.split() if len(w) > 1 or w.isdigit()}
+    if not ta or not tb:
+        return 0.0
+    inter = len(ta & tb)
+    union = len(ta | tb)
+    return inter / union if union else 0.0
+
+
+def is_cryptic_name(name: str) -> bool:
+    s = str(name or "").strip()
+    if not s or len(s) <= 2 or s.lower().startswith(("http://", "https://")):
+        return True
+    if s.lower() in GENERIC_URL_NAMES:
+        return True
+    if KNOWN_EXT_RE.search(s):
+        stem = KNOWN_EXT_RE.sub("", s).lower()
+        return stem in GENERIC_URL_NAMES or bool(re.match(r"^[0-9a-f]{20,}$", stem))
+    if re.search(r"[\u0600-\u06FF]|\s", s):
+        return False
+    if re.match(r"^[A-Za-z0-9_-]{8,}$", s) and re.search(r"[A-Z]", s) and re.search(r"[a-z]", s) and re.search(r"\d", s):
+        return True
+    return len(s) >= 22 and not re.search(r"\s", s)
+
+
+def extract_filename_from_url(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        for k in ("id", "file", "filename", "name", "FileName"):
+            vals = qs.get(k)
+            if vals:
+                dec = urllib.parse.unquote(vals[0])
+                tail = [seg for seg in dec.split("/") if seg][-1] if "/" in dec else dec
+                if tail and KNOWN_EXT_RE.search(tail) and not is_cryptic_name(tail):
+                    return tail.strip()
+        for seg in reversed([x for x in parsed.path.split("/") if x]):
+            dec = urllib.parse.unquote(seg).strip()
+            if KNOWN_EXT_RE.search(dec) and not is_cryptic_name(dec):
+                return dec
+    except Exception:
+        pass
+    return ""
+
+
+def derive_smart_attachment_name(raw_name: str, raw_url: str, context_title: str = "") -> str:
+    cleaned = urllib.parse.unquote(str(raw_name or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if cleaned and not is_cryptic_name(cleaned):
+        return cleaned[:140]
+    from_url = extract_filename_from_url(raw_url)
+    if from_url:
+        return from_url[:140]
+    low = str(raw_url or "").lower()
+    if "forms.gle" in low or "forms.office.com" in low or "/forms" in low:
+        label = "نموذج (Form)"
+    elif "youtu.be" in low or "youtube.com" in low:
+        label = "فيديو YouTube"
+    elif "drive.google.com" in low:
+        label = "ملف Google Drive"
+    elif "sharepoint" in low or "onedrive" in low:
+        label = "ملف OneDrive"
+    elif ".pdf" in low:
+        label = "ملف PDF"
+    else:
+        label = "مرفق"
+    ctx = str(context_title or "").strip()[:60]
+    return f"{label} — {ctx}" if ctx else label
+
+
+def resolve_public_link_title(raw_url: str) -> str:
+    direct = extract_filename_from_url(raw_url)
+    if direct:
+        return direct
+    try:
+        parsed = urllib.parse.urlparse(raw_url)
+        if parsed.scheme != "https" or parsed.hostname.lower() not in ALLOWED_TITLE_HOSTS:
+            return ""
+        req = urllib.request.Request(
+            raw_url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; MasarDesktop/2.0)", "Accept": "text/html"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            ct = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" not in ct:
+                return ""
+            snippet = resp.read(32000).decode("utf-8", errors="ignore")
+        m = (
+            re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', snippet, re.I)
+            or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']', snippet, re.I)
+            or re.search(r"<title[^>]*>(.*?)</title>", snippet, re.I | re.S)
+        )
+        if not m:
+            return ""
+        title = html.unescape(re.sub(r"\s+", " ", m.group(1)).strip())
+        title = re.sub(r"\s*[-–—|]\s*(Google Drive|Google Docs|Google Forms|YouTube)\s*$", "", title, flags=re.I).strip()
+        if len(title) >= 2 and title.lower() not in {"google drive", "sign in", "youtube", "google forms", "access denied"} and not is_cryptic_name(title):
+            return title[:140]
+    except Exception:
+        pass
+    return ""
+
+
+def compute_post_fingerprint(course_name: str, author: str, clean_body: str, title: str) -> str:
+    base = "|".join([
+        normalize_academic_title(course_name),
+        normalize_academic_title(author),
+        normalize_academic_title(title),
+        normalize_academic_title(clean_body)[:300],
+    ])
+    return hashlib.sha256(base.encode("utf-8")).hexdigest()[:20]
+
+
+def find_duplicate_task(existing_tasks: list, semester_id: str, course_id: str, task_type: str, title: str, content_hash: str = "", exact_match_only: bool = False):
+    # 1. Exact fingerprint match (even if the user manually renamed the task title in Masar!)
+    if content_hash:
+        for t in existing_tasks:
+            if t.get("semesterId") != semester_id:
+                continue
+            if t.get("contentHash") and t.get("contentHash") == content_hash:
+                return t
+            if content_hash in (t.get("seenHashes") or []):
+                return t
+
+    # 2. Normalized title / fuzzy similarity match
+    in_norm = normalize_academic_title(title)
+    if not in_norm:
+        return None
+    for t in existing_tasks:
+        if t.get("semesterId") != semester_id:
+            continue
+        if course_id and t.get("courseId") and t.get("courseId") != course_id:
+            continue
+        ex_norm = normalize_academic_title(t.get("title", ""))
+        if not ex_norm:
+            continue
+        if ex_norm == in_norm:
+            return t
+        if not exact_match_only and token_similarity(ex_norm, in_norm) >= 0.72:
+            return t
+    return None
+
+
+def merge_or_create_task(
+    db: dict,
+    semester_id: str,
+    course_id: str,
+    incoming: dict,
+    generate_blocks_fn,
+    now_iso: str,
+) -> tuple:
+    """
+    Deduplicates and merges incoming synced task into db['tasks'] or creates a new one.
+    Returns (task, outcome, deadline_changed) where outcome is 'created' | 'updated' | 'duplicate'.
+    """
+    title = str(incoming.get("title") or "").strip()[:200]
+    t_type = incoming.get("type") if incoming.get("type") in ("assignment", "exam", "quiz", "announcement", "project", "material", "grade", "wa_notice") else "assignment"
+    due_at = "" if t_type in ("material", "grade") else str(incoming.get("dueAt") or "")
+    source_type = str(incoming.get("sourceType") or "teams")
+    source_name = str(incoming.get("sourceName") or "Auto-Sync")[:160]
+    completed_hint = bool(incoming.get("completedHint", False))
+    orig_msg = str(incoming.get("originalMessage") or "")[:6000]
+    notes = str(incoming.get("notes") or "")[:4000]
+    author = str(incoming.get("author") or "").strip()[:120]
+    content_hash = str(incoming.get("contentHash") or compute_post_fingerprint(source_name, author, notes or orig_msg, title))
+
+    raw_reqs = incoming.get("requirements") or []
+    clean_reqs = [str(r).strip()[:240] for r in raw_reqs if str(r).strip()][:12]
+    in_atts = incoming.get("attachments") or []
+
+    exact_only = bool(incoming.get("exactMatchOnly", False))
+    match = find_duplicate_task(db["tasks"], semester_id, course_id, t_type, title, content_hash, exact_match_only=exact_only)
+    if match:
+        changed = False
+        prev_due = str(match.get("dueAt") or "")
+        deadline_changed = bool(prev_due and due_at and prev_due != due_at)
+        deadline_assigned = bool((not prev_due) and due_at)
+
+        # Ensure fingerprint is recorded on legacy tasks so future scans match instantly
+        if content_hash:
+            if not match.get("contentHash"):
+                match["contentHash"] = content_hash
+            seen_h = match.setdefault("seenHashes", [])
+            if content_hash not in seen_h:
+                seen_h.append(content_hash)
+
+        if deadline_changed:
+            match.setdefault("deadlineHistory", []).append({
+                "previousDueAt": prev_due,
+                "newDueAt": due_at,
+                "changedAt": now_iso,
+                "sourceName": source_name,
+            })
+            changed = True
+        if deadline_changed or deadline_assigned:
+            match["dueAt"] = due_at
+            match["sentReminderKeys"] = []
+            match["snoozedUntil"] = ""
+            changed = True
+
+        if not match.get("courseId") and course_id:
+            match["courseId"] = course_id
+            changed = True
+        if completed_hint and match.get("status") != "done":
+            match["status"] = "done"
+            match["completedAt"] = now_iso
+            changed = True
+
+        sources = match.setdefault("sources", [])
+        if not any(s.get("sourceType") == source_type and s.get("sourceName") == source_name for s in sources):
+            sources.append({"sourceType": source_type, "sourceName": source_name, "capturedAt": now_iso})
+
+        ex_reqs = match.setdefault("requirements", [])
+        ex_texts = {str(r.get("text", "") if isinstance(r, dict) else r).lower() for r in ex_reqs}
+        for r_txt in clean_reqs:
+            if r_txt.lower() not in ex_texts:
+                ex_reqs.append({"id": safe_id("req"), "text": r_txt, "done": False})
+                ex_texts.add(r_txt.lower())
+                changed = True
+
+        ex_atts = match.setdefault("attachments", [])
+        ex_by_name = {str(a.get("name") or "").strip().lower(): a for a in ex_atts}
+        ex_keys = {
+            (str(a.get("originalUrl") or "").rstrip("/").lower() or str(a.get("name") or "").strip().lower())
+            for a in ex_atts
+        }
+        for att in in_atts:
+            nm_low = str(att.get("name") or "").strip().lower()
+            k = (str(att.get("originalUrl") or "").rstrip("/").lower() or nm_low)
+            if nm_low and nm_low in ex_by_name:
+                # Upgrade existing attachment with newly downloaded localFileId or direct URL!
+                ex_a = ex_by_name[nm_low]
+                if att.get("localFileId") and not ex_a.get("localFileId"):
+                    ex_a["localFileId"] = att["localFileId"]
+                    changed = True
+                if att.get("originalUrl") and not ex_a.get("originalUrl"):
+                    ex_a["originalUrl"] = att["originalUrl"]
+                    changed = True
+            elif k and k not in ex_keys:
+                ex_atts.append(att)
+                ex_keys.add(k)
+                if nm_low:
+                    ex_by_name[nm_low] = att
+                changed = True
+
+        if notes and (not match.get("notes") or ("— رد الناشر:" in notes and "— رد الناشر:" not in str(match.get("notes") or ""))):
+            match["notes"] = notes
+            changed = True
+        if author and not match.get("author"):
+            match["author"] = author
+        if changed:
+            if match.get("status") != "done" and (deadline_changed or deadline_assigned):
+                match["studyBlocks"] = generate_blocks_fn(match, db["settings"].get("freeSlots") or [])
+            match["updatedAt"] = now_iso
+            return match, "updated", deadline_changed
+
+        # Exact duplicate — zero changes needed!
+        return match, "duplicate", False
+
+    req_objs = [{"id": safe_id("req"), "text": r, "done": False} for r in clean_reqs]
+    task = {
+        "id": safe_id("task"),
+        "semesterId": semester_id,
+        "courseId": course_id,
+        "author": author,
+        "contentHash": content_hash,
+        "seenHashes": [content_hash] if content_hash else [],
+        "title": title,
+        "type": t_type,
+        "folder": str(incoming.get("folder") or "").strip()[:120],
+        "whatsappGroup": str(incoming.get("whatsappGroup") or "").strip()[:120],
+        "priority": "high" if t_type in ("exam", "quiz") else "medium",
+        "status": "done" if completed_hint else "todo",
+        "dueAt": due_at,
+        "deadlineHistory": [],
+        "originalMessage": orig_msg,
+        "notes": notes or ("\n".join(["• " + r for r in clean_reqs]) if clean_reqs else orig_msg[:500]),
+        "sourceType": source_type,
+        "sourceName": source_name,
+        "sources": [{"sourceType": source_type, "sourceName": source_name, "capturedAt": now_iso}],
+        "requirements": req_objs,
+        "attachments": in_atts[:15],
+        "studyBlocks": [],
+        "estimatedMinutes": int(incoming.get("estimatedMinutes") or (240 if t_type == "exam" else 120)),
+        "snoozedUntil": "",
+        "sentReminderKeys": [],
+        "completedAt": now_iso if completed_hint else "",
+        "createdAt": now_iso,
+        "updatedAt": now_iso,
+    }
+    if task["status"] != "done":
+        task["studyBlocks"] = generate_blocks_fn(task, db["settings"].get("freeSlots") or [])
+    db["tasks"].append(task)
+    return task, "created", False
+
+
+def gemini_extract_batch(api_key: str, combined_text: str, courses: list, active_course: str, all_links: list) -> dict:
+    now_local = datetime.datetime.now().astimezone()
+    course_names = ", ".join([str(c) for c in courses]) or "(none)"
+    sys_prompt = (
+        "You are a strict academic deadline & assignment extractor for Masar. "
+        "NEVER explain concepts. Extract ONLY genuine instructor/TA assignments, exams, quizzes, projects, or announcements. "
+        "STRICT RULES:\n"
+        "1. NEVER use the Teams post timestamp (e.g. '12/10 9:28 PM' or '[Posted: ...]') as the task dueAt! Use [Posted: ...] ONLY as reference for relative words like 'tomorrow' or 'next week'.\n"
+        "2. For Lectures, Labs, Sections, Sheets, Slides, or Videos (study materials), ALWAYS set type='material' and dueAt=''. For posted student marks/grades/results (e.g. 'Quiz 2 marks', 'Midterm grades', NOT assignments worth 10 marks), ALWAYS set type='grade' and dueAt=''.\n"
+        "3. IGNORE Teams UI chrome, bot welcome messages, and student replies. Keep ONLY the original post author and any follow-up replies written by that SAME original author.\n"
+        "4. Include Labs, Lectures, Sections, Sheets, Slides, Recordings, Grades/Marks, and Reports.\n"
+        "5. Return JSON: { courses: string[], items: [{ isAcademicRelevant: bool, title: string, type: 'assignment'|'exam'|'quiz'|'announcement'|'project'|'material'|'grade', "
+        "courseGuess: string, dueAt: string (ISO 8601 with timezone offset, or ''), requirements: string[], attachmentUrls: string[], mentionedFiles: string[], estimatedMinutes: number, completedHint: bool }] }."
+    )
+    user_prompt = (
+        f"Current local datetime: {now_local.isoformat()}\n"
+        f"Active course channel: {active_course or '(none)'}\n"
+        f"Known courses: {course_names}\n"
+        f"Links found:\n" + "\n".join(all_links[:30]) + "\n"
+        f"--- CONTENT ---\n{combined_text[:14000]}"
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key.strip()}"
+    body = json.dumps({
+        "system_instruction": {"parts": [{"text": sys_prompt}]},
+        "contents": [{"parts": [{"text": user_prompt}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    raw_json = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    return json.loads(raw_json)
+
+
+def offline_extract_batch(raw_items: list, page_text: str, courses: list, active_course: str, _unused_fn=None) -> dict:
+    """Clean, accurate offline batch parser for Microsoft Teams & WhatsApp posts."""
+    out_items = []
+    seen_titles = set()
+
+    chunks = []
+    for it in raw_items:
+        txt = str(it.get("rawText") or "").strip()
+        if len(txt) < 12:
+            continue
+        chunks.append({
+            "text": txt,
+            "courseGuess": str(it.get("courseGuess") or active_course or "").strip(),
+            "urls": list(it.get("attachmentUrls") or []),
+            "attachmentMeta": list(it.get("attachmentMeta") or []),
+            "mediaFiles": list(it.get("mediaFiles") or []),
+            "completedHint": bool(it.get("completedHint", False)),
+        })
+
+    # NEVER fall back to raw Teams sidebar pageText when it looks like the All-Teams chrome!
+    if not chunks and page_text and len(page_text) >= 25 and not TEAMS_CHROME_RE.search(page_text):
+        for block in re.split(r"\n===+\n|\n---+\n", page_text):
+            b = block.strip()
+            if len(b) >= 25 and ACADEMIC_SIGNAL_RE.search(b) and not TEAMS_CHROME_RE.search(b):
+                chunks.append({"text": b, "courseGuess": active_course, "urls": [], "completedHint": False})
+
+    for ch in chunks[:30]:
+        parsed = parse_single_clean_post(ch["text"], courses, ch["courseGuess"])
+        if not parsed.get("isAcademicRelevant"):
+            continue
+        norm_t = normalize_academic_title(parsed["title"])
+        if not norm_t or norm_t in seen_titles:
+            continue
+        seen_titles.add(norm_t)
+        merged_urls = list(dict.fromkeys([*ch["urls"], *(parsed.get("attachmentUrls") or [])]))
+        out_items.append({
+            **parsed,
+            "courseGuess": ch["courseGuess"] or parsed.get("courseGuess") or active_course,
+            "attachmentUrls": merged_urls,
+            "attachmentMeta": ch.get("attachmentMeta") or [],
+            "mediaFiles": ch.get("mediaFiles") or [],
+            "completedHint": bool(ch["completedHint"] or parsed.get("completedHint")),
+            "originalMessage": ch["text"][:3000],
+        })
+
+    return {"courses": [], "items": out_items}

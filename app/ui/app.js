@@ -1,0 +1,3067 @@
+'use strict';
+
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => [...document.querySelectorAll(s)];
+
+// Exact SVG iconography from Masar-UI reference
+const art = {
+  agenda: '<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M12 9h5m-5 6h5M7 9h.2M7 15h.2" stroke-width="2.2"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18m-14 5h.1m5 0h.1m5 0h.1"/>',
+  materials: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5Zm0 0v15m0-2a2.5 2.5 0 0 1 2.5-2.5H20"/><path d="M9 8h6m-6 4h4"/>',
+  grades: '<circle cx="12" cy="9" r="6"/><path d="M8.5 14.2 7 21l5-2.5L17 21l-1.5-6.8"/>',
+  whatsapp: '<path d="M21 11.5a8.5 8.5 0 0 1-12.5 7.5L3 20.5l1.6-5.2A8.5 8.5 0 1 1 21 11.5Z"/><path d="M9 11h.01M12 11h.01M15 11h.01" stroke-width="2.4"/>',
+  courses: '<path d="M4 5v15m4-15v15m-4-3h4m4-9 4-2 5 12-4 2zM13 11l4-2"/>',
+  timer: '<circle cx="12" cy="14" r="8"/><path d="M10 2h4m-2 4V2m6 6 2-2m-8 8 3-4"/>',
+  setting: '<path d="m10 2-.7 2.4L7 5.7 4.6 5 2 9l2 2v2l-2 2 2.6 4 2.4-.7 2.3 1.3L10 22h4l.7-2.4 2.3-1.3 2.4.7 2.6-4-2-2v-2l2-2-2.6-4-2.4.7-2.3-1.3L14 2Z"/><circle cx="12" cy="12" r="3.4"/>',
+  plus: '<path d="M12 5v14m-7-7h14" stroke-width="2.2"/>',
+  bell: '<path d="M18.5 10a6.5 6.5 0 1 0-13 0c0 5-2.5 5-2.5 7h18c0-2-2.5-2-2.5-7ZM10 21h4"/>',
+  search: '<circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/>',
+  sort: '<path d="M5 5v14m-3-3 3 3 3-3m3-10h10m-10 6h7m-7 6h4"/>',
+  filter: '<path d="M3 7h3m4 0h11m-18 10h11m4 0h3"/><circle cx="8" cy="7" r="2.2"/><circle cx="16" cy="17" r="2.2"/>',
+  close: '<path d="m6 6 12 12M6 18 18 6"/>',
+  right: '<path d="m9 6 6 6-6 6"/>',
+  left: '<path d="m15 6-6 6 6 6"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
+  alert: '<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5m0 4h.01" stroke-width="2.3"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
+  clip: '<path d="m20 12-8.6 8.1a5.5 5.5 0 0 1-7.8-7.8l9.8-9.2a3.7 3.7 0 0 1 5.3 5.3l-9.4 9a1.9 1.9 0 0 1-2.6-2.8L15 6.5"/>',
+  computer: '<rect x="2.5" y="3" width="19" height="14" rx="2.8"/><path d="M12 17v4m-4 0h8M7 8l2.5 2L7 12m5 0h4"/>',
+  code: '<path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/>',
+  matrix: '<path d="M6 3H3v18h3m12 0h3V3h-3"/><path d="M8.6 8.3h.2m6.4 0h.2m-6.8 7.4h.2m6.4 0h.2" stroke-width="3.1"/>',
+  chart: '<path d="M3 4v16h18M8 15v-4m5 4V5m5 10V8" stroke-width="2"/>',
+  network: '<path d="m11 7-5.2 9.2m7.2-9.2 5.2 9.2M7.7 18h8.6"/><circle cx="12" cy="5" r="2.7"/><circle cx="5" cy="18" r="2.7"/><circle cx="19" cy="18" r="2.7"/>',
+  file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10Zm0 0v7h7M8 13h8m-8 4h5"/>',
+  play: '<path d="M6 5a1.5 1.5 0 0 1 2.4-1.2l11 7a1.4 1.4 0 0 1 0 2.4l-11 7A1.5 1.5 0 0 1 6 19z" fill="currentColor" stroke="none"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  bolt: '<path d="M14 2 4 14h7l-1 8 10-12h-8Z" fill="currentColor" fill-opacity=".18"/>',
+  edit: '<path d="M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6M5 18l4-1 12-12-3-3L6 14Z"/>',
+  download: '<path d="M12 3v12m-4-4 4 4 4-4m-13 5v4h18v-4"/>',
+  trash: '<path d="M3 6h18M6 6l1 15h10l1-15M9 6V3h6v3m-5 4v7m4-7v7"/>',
+  reset: '<path d="M3 4v6h6m-6-1a9 9 0 1 1 .6 8"/>',
+  pause: '<path d="M8 5v14m8-14v14" stroke-width="3"/>',
+  external: '<path d="M14 4h6v6M10 14 20 4M18 14v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/>',
+  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>'
+};
+
+const icon = (k, cls = '') => '<svg aria-hidden="true" class="ic ' + cls + '" viewBox="0 0 24 24">' + (art[k] || art.file) + '</svg>';
+$$('[data-icon]').forEach((e) => e.insertAdjacentHTML('afterbegin', icon(e.dataset.icon)));
+
+const esc = (x) => String(x ?? '')
+  .replaceAll('&', '&amp;')
+  .replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;')
+  .replaceAll('"', '&quot;')
+  .replaceAll("'", '&#39;');
+
+const pad = (x) => ('0' + x).slice(-2);
+const dateKey = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+const asDate = (s) => new Date(s + 'T12:00');
+const dayAt = (n, d = new Date()) => dateKey(new Date(d.getFullYear(), d.getMonth(), d.getDate() + n));
+const today = () => dayAt(0);
+const days = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+const months = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+
+const TYPE_META = [
+  { key: 'assignment', label: 'تكليف' },
+  { key: 'exam', label: 'امتحان' },
+  { key: 'quiz', label: 'كويز' },
+  { key: 'announcement', label: 'إعلان' },
+  { key: 'project', label: 'مشروع' },
+  { key: 'material', label: 'محاضرة / شرح' },
+  { key: 'grade', label: 'درجات' },
+  { key: 'wa_notice', label: 'تنبيه واتساب' }
+];
+const typeLabel = (key) => (TYPE_META.find((t) => t.key === key) || TYPE_META[0]).label;
+
+const isMaterial = (t) => t?.type === 'material';
+const isGrade = (t) => t?.type === 'grade';
+const isWaItem = (t) => t?.sourceType === 'whatsapp' || t?.type === 'wa_notice';
+const isWaNoticeOnly = (t) => t?.type === 'wa_notice' && !t?.dueAt;
+const isNonDeadline = (t) => isMaterial(t) || isGrade(t) || isWaItem(t);
+const waGroupName = (t) => String(t?.whatsappGroup || (t?.sourceType === 'whatsapp' ? t?.sourceName : '') || 'واتساب عام').trim();
+function waCategory(t) {
+  const hay = [t?.title || '', (t?.notes || '').slice(0, 300), ...(t?.attachments || []).map((a) => a.name || '')].join(' ');
+  if (/جدول|جداول|فاينال|فاينل|مواعيد|لجنة|لجان|قاعة|schedule|timetable|final/i.test(hay)) return 'schedule';
+  if ((t?.attachments || []).length > 0) return 'files';
+  return 'alerts';
+}
+const WA_CATS = [
+  { key: 'all', label: 'الكل' },
+  { key: 'schedule', label: 'جداول ومواعيد', singular: 'جدول / موعد' },
+  { key: 'files', label: 'ملفات وصور', singular: 'ملف / صورة' },
+  { key: 'alerts', label: 'تنبيهات مهمة', singular: 'تنبيه مهم' }
+];
+const waCatLabel = (t) => (WA_CATS.find((c) => c.key === waCategory(t))?.singular) || 'تنبيه واتساب';
+
+function defaultReminderRules() {
+  return {
+    enabled: true,
+    stages: [
+      { id: 'st_week', label: 'خلال أسبوع من الموعد', withinDays: 7, everyHours: 24, enabled: true },
+      { id: 'st_2days', label: 'قبل الموعد بيومين', withinDays: 2, everyHours: 12, enabled: true },
+      { id: 'st_sameday', label: 'في نفس اليوم (آخر 24 ساعة)', withinDays: 1, everyHours: 2, enabled: true }
+    ],
+    finalMinutes: [60, 15, 0]
+  };
+}
+function getReminderRules() {
+  const r = dbState.settings?.reminderRules;
+  if (r && Array.isArray(r.stages)) return r;
+  return defaultReminderRules();
+}
+function describeEveryHours(h) {
+  const n = Number(h) || 24;
+  if (n === 48) return 'كل يومين';
+  if (n === 24) return 'مرة كل يوم';
+  if (n === 12) return 'مرتين يومياً (كل 12 س)';
+  if (n === 8) return '3 مرات يومياً (كل 8 س)';
+  if (n === 6) return 'كل 6 ساعات';
+  if (n === 4) return 'كل 4 ساعات';
+  if (n === 3) return 'كل 3 ساعات';
+  if (n === 2) return 'كل ساعتين';
+  if (n === 1) return 'كل ساعة';
+  return 'كل ' + n + ' ساعة';
+}
+function summarizeReminderRules(r) {
+  if (!r || !r.enabled) return 'التنبيهات التلقائية المجدولة متوقفة حالياً.';
+  const parts = (r.stages || []).filter((s) => s.enabled).sort((a, b) => Number(b.withinDays) - Number(a.withinDays)).map((s) => {
+    const w = Number(s.withinDays) === 1 ? 'في نفس اليوم' : ('قبل ' + s.withinDays + ' يوم');
+    return w + ': ' + describeEveryHours(s.everyHours);
+  });
+  const fins = (r.finalMinutes || []).map((m) => (Number(m) === 0 ? 'عند الموعد' : Number(m) === 60 ? 'قبل ساعة' : Number(m) === 180 ? 'قبل 3 ساعات' : ('قبل ' + m + ' د')));
+  if (fins.length) parts.push('عاجل: ' + fins.join('، '));
+  return parts.length ? parts.join(' ← ') : 'لم يتم تفعيل أي مرحلة بعد.';
+}
+function extractFolderName(t) {
+  if (t?.folder) return String(t.folder).trim();
+  const m = String(t?.notes || '').match(/مجلد Teams \(Shared\):\s*([^\n]+)/);
+  return m ? m[1].trim() : '';
+}
+function materialKind(t) {
+  const fld = extractFolderName(t);
+  const hay = [fld, t?.title || '', (t?.notes || '').slice(0, 260), ...(t?.attachments || []).map((a) => a.name || '')].join(' ');
+  if (/\b(?:lab|labs|sheet|sheets|tutorial)\b|لاب|لابات|معمل|شيت|شيتات/i.test(hay)) return 'lab';
+  if (/\b(?:section|sections|sec\s*\d*)\b|سكشن|سكاشن/i.test(hay)) return 'section';
+  return 'lecture';
+}
+const MATERIAL_KINDS = [
+  { key: 'all', label: 'الكل' },
+  { key: 'lecture', label: 'محاضرات', singular: 'محاضرة' },
+  { key: 'lab', label: 'لابات وشيتات', singular: 'لاب / شيت' },
+  { key: 'section', label: 'سكاشن', singular: 'سكشن' }
+];
+const materialKindLabel = (t) => (MATERIAL_KINDS.find((k) => k.key === materialKind(t))?.singular) || 'شرح';
+
+function buildAttachmentPreview(a) {
+  if (!a) return null;
+  const name = String(a.name || '');
+  const isImg = /\.(png|jpe?g|webp|gif|bmp)$/i.test(name);
+  if (a.localFileId) {
+    const base = '/api/files/' + encodeURIComponent(a.localFileId);
+    return { mode: isImg ? 'img' : 'iframe', url: isImg ? base : (base + '#view=FitH'), local: true, name };
+  }
+  const raw = String(a.previewUrl || a.originalUrl || '').trim();
+  if (!raw) return null;
+  const gdrive = raw.match(/drive\.google\.com\/file\/d\/([^/?#]+)/i);
+  if (gdrive) {
+    return { mode: 'iframe', url: 'https://drive.google.com/file/d/' + gdrive[1] + '/preview', local: false, name };
+  }
+  if (/sharepoint\.com/i.test(raw)) {
+    let view = raw;
+    const dlMatch = raw.match(/^(https:\/\/[^/]+).*?SourceUrl=([^&]+)/i);
+    if (dlMatch) {
+      try { view = dlMatch[1] + decodeURIComponent(dlMatch[2]); } catch {}
+    }
+    const sep = view.includes('?') ? '&' : '?';
+    return { mode: 'iframe', url: view.includes('web=1') ? view : (view + sep + 'web=1'), local: false, name, externalUrl: raw };
+  }
+  if (isImg) return { mode: 'img', url: raw, local: false, name };
+  if (/\.pdf(\?|$)/i.test(raw)) return { mode: 'iframe', url: raw, local: false, name };
+  return null;
+}
+
+function previewBoxHTML(t, att, fullscreen = false) {
+  const spec = buildAttachmentPreview(att);
+  if (!spec) {
+    return '<div class="panel" style="font-size:.85rem;line-height:1.6"><strong>المعاينة الفورية غير متوفرة لهذا الملف بعد</strong><p class="quiet" style="margin-top:4px">المعاينة المباشرة غير محملة محلياً لهذا الملف بعد — اسحبه من الإضافة أو أرفق ملف PDF من جهازك لعرضه هنا فوراً.</p></div>';
+  }
+  const media = spec.mode === 'img'
+    ? '<img class="preview-img" src="' + esc(spec.url) + '" alt="' + esc(spec.name) + '">'
+    : '<iframe class="preview-frame" src="' + esc(spec.url) + '" title="' + esc(spec.name) + '" loading="lazy"></iframe>';
+  const extHref = att.originalUrl || spec.url;
+  return '<div class="preview-box">' +
+    '<div class="preview-bar"><strong style="overflow-wrap:anywhere">' + icon('eye') + ' &nbsp;معاينة: <bdi>' + esc(spec.name) + '</bdi></strong>' +
+    '<div style="display:flex;gap:6px;flex-shrink:0">' +
+    (!fullscreen ? btn('previewModal', 'تكبير', 'external', 'control', t.id + '|' + att.id) : '') +
+    (extHref ? '<a class="control" style="min-height:30px;padding:0 9px;font-size:.78rem;text-decoration:none;display:inline-flex;align-items:center;gap:4px" href="' + esc(extHref) + '" target="_blank" rel="noopener noreferrer">' + icon('download') + 'فتح / تحميل</a>' : '') +
+    '</div></div>' + media + '</div>';
+}
+
+function gradeKind(t) {
+  const hay = [t?.title || '', (t?.notes || '').slice(0, 260)].join(' ');
+  if (/\bquiz(?:zes)?\b|كويز/i.test(hay)) return 'quiz';
+  if (/\b(?:midterm|final|exam|practical)\b|ميدتيرم|ميدترم|امتحان|فاينال|عملي/i.test(hay)) return 'exam';
+  return 'other';
+}
+const GRADE_KINDS = [
+  { key: 'all', label: 'الكل' },
+  { key: 'quiz', label: 'كويزات', singular: 'درجات كويز' },
+  { key: 'exam', label: 'ميدتيرم وامتحانات', singular: 'درجات امتحان' },
+  { key: 'other', label: 'أعمال سنة / أخرى', singular: 'درجات' }
+];
+const gradeKindLabel = (t) => (GRADE_KINDS.find((k) => k.key === gradeKind(t))?.singular) || 'درجات';
+
+const REF_PALETTE = ['#c099ff', '#86adff', '#59daba', '#ffb575', '#eb91ce', '#66cced'];
+const REF_ICONS = ['computer', 'matrix', 'code', 'chart', 'network', 'file'];
+
+// Deterministic course identity (stable across sort orders & reloads)
+const KNOWN_COURSE_IDENTITIES = [
+  { match: /computer\s*system|نظم\s*الحاسب/i, color: '#c099ff', icon: 'computer', alias: 'Systems' },
+  { match: /linear\s*algebra|جبر\s*خطي/i, color: '#86adff', icon: 'matrix', alias: 'Algebra' },
+  { match: /programming|برمج/i, color: '#59daba', icon: 'code', alias: 'Coding' },
+  { match: /data\s*science|علوم\s*البيانات/i, color: '#ffb575', icon: 'chart', alias: 'Data Sci.' },
+  { match: /discrete|متقطع/i, color: '#eb91ce', icon: 'network', alias: 'Discrete' },
+  { match: /technical\s*writing|كتابة\s*تقنية/i, color: '#66cced', icon: 'file', alias: 'Writing' }
+];
+
+function hashStr(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h);
+}
+
+function getCourseIdentity(courseObj) {
+  if (!courseObj) {
+    return { name: 'عام', full: 'مهام عامة', color: '#959fb9', icon: 'file', alias: 'عام' };
+  }
+  const name = courseObj.name || 'مادة';
+  const full = courseObj.code ? `${courseObj.code} — ${name}` : name;
+  const known = KNOWN_COURSE_IDENTITIES.find((k) => k.match.test(name) || k.match.test(courseObj.code || ''));
+  const h = hashStr(String(courseObj.id || name));
+  const color = courseObj.color || known?.color || REF_PALETTE[h % REF_PALETTE.length];
+  const ic = (courseObj.icon && art[courseObj.icon]) ? courseObj.icon : (known?.icon || REF_ICONS[h % REF_ICONS.length]);
+  const alias = courseObj.code || known?.alias || name.split(/\s+/).slice(0, 2).join(' ').slice(0, 12);
+  return { name, full, color, icon: ic, alias };
+}
+
+const fullDate = (s, y = false) => {
+  const d = asDate(s);
+  return days[d.getDay()] + '، ' + d.getDate() + ' ' + months[d.getMonth()] + (y ? ' ' + d.getFullYear() : '');
+};
+
+const isPM = (t) => Number(t.split(':')[0]) >= 12;
+const hr = (t) => (Number(t.split(':')[0]) % 12 || 12) + ':' + t.split(':')[1];
+const clock = (t) => '<span class="clock"><bdi dir="ltr">' + hr(t) + '</bdi> <small>' + (isPM(t) ? 'م' : 'ص') + '</small></span>';
+const timeStr = (t) => hr(t) + (isPM(t) ? ' م' : ' ص');
+
+// =========================================================
+// BACKEND STATE & API
+// =========================================================
+let dbState = {
+  settings: {
+    theme: 'dark',
+    compact: false,
+    sort: 'time',
+    seenAlertsDate: '',
+    focusSession: null,
+    soundEnabled: true,
+    desktopNotificationsEnabled: true,
+    activeSemesterId: '',
+    freeSlots: [],
+    geminiApiKey: '',
+    telegramBotToken: '',
+    telegramChatId: '',
+    telegramEnabled: false
+  },
+  semesters: [],
+  courses: [],
+  tasks: [],
+  system: { startupEnabled: false, dataDir: '', exeExists: false }
+};
+
+let loadState = 'loading'; // 'loading' | 'ready' | 'error'
+let loadErrorMsg = '';
+let unreadDesktopAlerts = 0;
+
+async function api(path, method = 'GET', body = null) {
+  const opts = { method, headers: {} };
+  if (body !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  return data;
+}
+
+function playChime() {
+  if (!dbState.settings.soundEnabled) return;
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const now = ctx.currentTime;
+    [523.25, 659.25, 783.99].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + i * 0.11);
+      gain.gain.setValueAtTime(0.001, now + i * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.14, now + i * 0.11 + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.11 + 0.35);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.11);
+      osc.stop(now + i * 0.11 + 0.38);
+    });
+  } catch {}
+}
+
+// Local date/time extraction from ISO dueAt
+function taskLocalParts(task) {
+  if (!task?.dueAt) return { hasDate: false, day: '', time: '', ms: NaN };
+  const d = new Date(task.dueAt);
+  if (Number.isNaN(d.getTime())) return { hasDate: false, day: '', time: '', ms: NaN };
+  return {
+    hasDate: true,
+    day: dateKey(d),
+    time: pad(d.getHours()) + ':' + pad(d.getMinutes()),
+    ms: d.getTime()
+  };
+}
+
+function activeSemester() {
+  return dbState.semesters.find((s) => s.id === dbState.settings.activeSemesterId) || dbState.semesters[0] || null;
+}
+function semesterCourses() {
+  const sem = activeSemester();
+  return sem ? dbState.courses.filter((c) => c.semesterId === sem.id) : [];
+}
+function semesterTasks() {
+  const sem = activeSemester();
+  return sem ? dbState.tasks.filter((t) => t.semesterId === sem.id) : [];
+}
+function semesterDeliverables() {
+  return semesterTasks().filter((t) => !isNonDeadline(t));
+}
+function semesterMaterials() {
+  return semesterTasks().filter(isMaterial);
+}
+function semesterGrades() {
+  return semesterTasks().filter(isGrade);
+}
+function semesterWhatsApp() {
+  return semesterTasks().filter(isWaItem).sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+}
+function courseById(id) {
+  return dbState.courses.find((c) => c.id === id) || null;
+}
+function byId(id) {
+  return dbState.tasks.find((t) => String(t.id) === String(id)) || null;
+}
+
+const isDone = (t) => t.status === 'done';
+const stamp = (t) => taskLocalParts(t).ms;
+const late = (t) => {
+  if (isDone(t)) return false;
+  const p = taskLocalParts(t);
+  return p.hasDate && p.ms < Date.now();
+};
+const byTime = (a, b) => {
+  const am = stamp(a);
+  const bm = stamp(b);
+  const aNaN = Number.isNaN(am);
+  const bNaN = Number.isNaN(bm);
+  if (aNaN && bNaN) return String(a.id).localeCompare(String(b.id));
+  if (aNaN) return 1;
+  if (bNaN) return -1;
+  return am - bm || String(a.id).localeCompare(String(b.id));
+};
+
+const activeTasks = () => semesterDeliverables().filter((t) => !isDone(t)).sort(byTime);
+const upcomingTasks = () => activeTasks().filter((t) => {
+  const p = taskLocalParts(t);
+  return p.hasDate && p.ms >= Date.now();
+});
+
+function diffWords(t) {
+  if (isDone(t)) return 'مكتملة';
+  const p = taskLocalParts(t);
+  if (!p.hasDate) return 'بدون موعد';
+  const diff = p.ms - Date.now();
+  const min = Math.max(1, Math.floor(Math.abs(diff) / 60000));
+  const hours = Math.floor(min / 60);
+  const d = Math.floor(hours / 24);
+  const num = (k, a, b, c, e) => (k === 1 ? a : k === 2 ? b : k <= 10 ? k + ' ' + c : k + ' ' + e);
+  const interval = d > 1
+    ? num(d, 'يوم', 'يومين', 'أيام', 'يومًا')
+    : hours
+      ? num(hours, 'ساعة', 'ساعتين', 'ساعات', 'ساعة')
+      : min
+        ? num(min, 'دقيقة', 'دقيقتين', 'دقائق', 'دقيقة')
+        : 'لحظات';
+  return (diff < 0 ? 'منذ ' : 'بعد ') + interval;
+}
+
+function mon(s = today()) {
+  const d = asDate(s);
+  return new Date(d.getFullYear(), d.getMonth(), 1, 12);
+}
+
+// =========================================================
+// UI STATE
+// =========================================================
+let month = mon();
+let screen = 'agenda'; // 'agenda' | 'calendar' | 'materials' | 'grades' | 'whatsapp'
+let tabState = 'active'; // 'active' | 'done'
+let matKindFilter = 'all'; // 'all' | 'lecture' | 'lab' | 'section'
+let gradeKindFilter = 'all'; // 'all' | 'quiz' | 'exam' | 'other'
+let waGroupFilter = '';
+let waCatFilter = 'all';
+let chosen = ''; // YYYY-MM-DD
+let courseFilter = ''; // courseId or ''
+let typeFilter = ''; // task type key or ''
+let search = '';
+let weekOnly = false;
+let examsOnly = false;
+let sort = 'time'; // 'time' | 'subject' | 'reverse'
+let folded = new Set();
+let compact = false;
+let seen = '';
+let showAllLate = false;
+let focusSession = null; // { id, total, left, end }
+
+const hasFilter = () => Boolean(chosen || courseFilter || typeFilter || search || weekOnly || examsOnly);
+
+function matches(t) {
+  if (courseFilter && t.courseId !== courseFilter) return false;
+  if (typeFilter && t.type !== typeFilter) return false;
+  if (examsOnly && t.type !== 'exam' && t.type !== 'quiz') return false;
+  if (weekOnly) {
+    const p = taskLocalParts(t);
+    const nowMs = Date.now();
+    if (!p.hasDate || p.ms < nowMs || p.ms > nowMs + 7 * 86400000) return false;
+  }
+  if (search) {
+    const c = courseById(t.courseId);
+    const ci = getCourseIdentity(c);
+    const reqTxt = (t.requirements || []).map((r) => (typeof r === 'string' ? r : r.text)).join(' ');
+    const hay = [t.title, t.author || '', ci.full, t.notes, t.originalMessage, reqTxt, typeLabel(t.type)].join(' ').toLowerCase();
+    if (!hay.includes(search.toLowerCase())) return false;
+  }
+  return true;
+}
+
+function clearAll() {
+  chosen = '';
+  courseFilter = '';
+  typeFilter = '';
+  search = '';
+  weekOnly = false;
+  examsOnly = false;
+  folded.clear();
+}
+
+// =========================================================
+// RENDERING HELPERS (EXACT REFERENCE MARKUP)
+// =========================================================
+const navItems = [
+  ['agenda', 'الجدول'],
+  ['calendar', 'التقويم'],
+  ['materials', 'المحاضرات'],
+  ['grades', 'الدرجات'],
+  ['whatsapp', 'واتساب'],
+  ['courses', 'المواد'],
+  ['timer', 'التركيز'],
+  ['setting', 'الإعدادات']
+];
+
+const ib = (act, img, title, v = '') =>
+  '<button type="button" class="iconbtn" data-act="' + act + '" data-v="' + esc(v) + '" aria-label="' + esc(title) + '" title="' + esc(title) + '">' + icon(img) + '</button>';
+
+const btn = (a, txt, ic = '', cl = 'control', v = '') =>
+  '<button type="button" data-act="' + a + '" data-v="' + esc(v) + '" class="' + cl + '">' + (ic ? icon(ic) : '') + txt + '</button>';
+
+const circle = (pct, clr) =>
+  '<svg viewBox="0 0 80 80" aria-hidden="true"><circle cx="40" cy="40" r="35" fill="none" stroke="#2a3042" stroke-width="6"/><circle class="strokevalue" cx="40" cy="40" r="35" fill="none" stroke="' + clr + '" stroke-width="6" stroke-linecap="round" pathLength="100" stroke-dasharray="' + pct + ' 100"/></svg>';
+
+const waves = '<div class="waves" aria-hidden="true"><svg preserveAspectRatio="none" viewBox="0 0 330 134" fill="none">' +
+  Array.from({ length: 31 }, (_, i) =>
+    '<path d="M-15 ' + (18 + i * 3.65) + ' C78 ' + (31 + i * 6.1) + ' 147 ' + (229 - i * 2.8) + ' 224 ' + (90 - i * 1.9) + ' S297 ' + (25 - i * 2) + ' 346 ' + (104 - i * 1.65) + '" stroke="#8794ff" stroke-width=".85" opacity=".32"/>'
+  ).join('') + '</svg></div>';
+
+const tile = (courseObj) => {
+  const ci = getCourseIdentity(courseObj);
+  return '<span aria-hidden="true" class="tile" style="--tint:' + ci.color + '">' + icon(ci.icon) + '</span>';
+};
+
+function nav() {
+  const sem = activeSemester();
+  const semInitial = (sem?.name || 'م').trim().charAt(0) || 'م';
+  const semLabel = sem ? `الفصل الدراسي: ${sem.name}` : 'الفصول الدراسية';
+  $('#rail').innerHTML =
+    '<button class="brand" data-act="home" aria-label="مسار، الرئيسية"><img src="masar.svg" alt="">مسار</button>' +
+    navItems.map(([k, s], i) =>
+      (i === 7 ? '<div class="railspace"></div>' : '') +
+      '<button data-act="' + k + '" class="navitem ' + (screen === k ? 'active' : '') + '" ' + (screen === k ? 'aria-current="page"' : '') + '>' +
+      icon(k) +
+      '<span>' + (k === 'timer' && focusSession ? '<bdi id="ticknav" dir="ltr">' + fmt(remaining()) + '</bdi>' : s) + '</span></button>'
+    ).join('') +
+    '<button aria-label="' + esc(semLabel) + '" title="' + esc(semLabel) + '" class="avatar" data-act="semesters">' + esc(semInitial) + '</button>';
+
+  $('#heading').textContent = screen === 'calendar' ? 'التقويم الشهري' : screen === 'materials' ? 'المحاضرات والشرح' : screen === 'grades' ? 'الدرجات والنتائج' : screen === 'whatsapp' ? 'جروبات واتساب' : 'الجدول الزمني';
+  const addSpan = $('#add span');
+  if (addSpan) addSpan.textContent = screen === 'materials' ? 'إضافة شرح' : screen === 'grades' ? 'إضافة درجات' : screen === 'whatsapp' ? 'إضافة تنبيه' : 'إضافة مهمة';
+  $('#today').innerHTML = icon('calendar') + fullDate(today(), true);
+  const vp = $('#desktopVerPill');
+  if (vp) {
+    const locV = dbState.system?.localVersion?.version || '3.7.1';
+    const out = dbState.system?.webVersionCheck?.status === 'outdated';
+    vp.textContent = out ? ('v' + locV + ' • تحديث ويب') : ('v' + locV);
+    vp.classList.toggle('outdated', out);
+  }
+  const hasDueTodayOrLate = semesterTasks().filter((x) => !isDone(x) && !isMaterial(x) && !isGrade(x)).some((t) => {
+    const p = taskLocalParts(t);
+    return p.hasDate && p.day <= today();
+  });
+  $('#notifs').classList.toggle('unread', unreadDesktopAlerts > 0 || (seen !== today() && hasDueTodayOrLate));
+  document.body.classList.toggle('compact', compact);
+  document.documentElement.classList.toggle('light', dbState.settings.theme === 'light');
+}
+
+function cal(big = false) {
+  const y = month.getFullYear();
+  const m = month.getMonth();
+  const offset = (month.getDay() + 1) % 7; // Start week on Saturday
+  const numDays = new Date(y, m + 1, 0).getDate();
+  let a = '<div class="between calupper"><h2>' + months[m] + ' <bdi>' + y + '</bdi></h2><div class="monthBtns">' +
+    (y !== mon().getFullYear() || m !== mon().getMonth() || big ? btn('now', 'اليوم', '', 'link') : '') +
+    ib('prev', 'right', 'الشهر السابق') + ib('next', 'left', 'الشهر التالي') + '</div></div>';
+  a += '<div class="minigrid ' + (big ? 'big' : '') + '">' +
+    [6, 0, 1, 2, 3, 4, 5].map((d, i) => '<div class="weekday">' + (big ? days[d] : ['س', 'ح', 'ن', 'ث', 'ر', 'خ', 'ج'][i]) + '</div>').join('');
+
+  const all = semesterDeliverables().filter((t) => (tabState === 'done' ? isDone(t) : !isDone(t)) && matches(t)).sort(byTime);
+  for (let i = 0; i < Math.ceil((offset + numDays) / 7) * 7; i++) {
+    const day = dayAt(i - offset, month);
+    const d = asDate(day);
+    const ts = all.filter((t) => taskLocalParts(t).day === day);
+    const colors = [...new Set(ts.map((t) => getCourseIdentity(courseById(t.courseId)).color))];
+    a += '<button class="miniday ' + (day === today() ? 'current ' : '') + (day === chosen ? 'picked ' : '') + (d.getMonth() !== m ? 'other' : '') +
+      '" data-act="day" data-v="' + day + '" aria-label="' + fullDate(day, true) + '، عدد المهام ' + ts.length + '" aria-pressed="' + (day === chosen) + '">' +
+      '<span>' + d.getDate() + '</span>' +
+      (big
+        ? ts.slice(0, 2).map((t) => {
+            const ci = getCourseIdentity(courseById(t.courseId));
+            const p = taskLocalParts(t);
+            return '<span class="calitem" title="' + esc(t.title) + '"><bdi style="--tint:' + ci.color + '">' + esc(ci.alias) + '</bdi><span>' + (p.hasDate ? timeStr(p.time) : '') + '</span></span>';
+          }).join('') + (ts.length > 2 ? '<small>+' + (ts.length - 2) + '</small>' : '')
+        : '') +
+      '<span class="dots">' + colors.slice(0, 3).map((c) => '<i style="--tint:' + c + '"></i>').join('') + '</span></button>';
+  }
+  return a + '</div>';
+}
+
+function courseRows() {
+  const courses = semesterCourses();
+  const isSpecial = screen === 'materials' || screen === 'grades';
+  const pool = screen === 'materials' ? semesterMaterials() : screen === 'grades' ? semesterGrades() : semesterDeliverables();
+  if (!courses.length) {
+    return '<p class="quiet" style="font-size:.86rem;padding:6px 0">لا توجد مواد مضافة بعد. اضغط «إدارة» لإضافة مواد الفصل.</p>';
+  }
+  return courses.map((c) => {
+    const ci = getCourseIdentity(c);
+    const cnt = isSpecial
+      ? pool.filter((t) => t.courseId === c.id).length
+      : pool.filter((t) => t.courseId === c.id && isDone(t) === (tabState === 'done')).length;
+    return '<button class="course ' + (courseFilter === c.id ? 'active' : '') + '" data-act="course" data-v="' + esc(c.id) + '" aria-pressed="' + (courseFilter === c.id) + '">' +
+      '<i class="dot" style="--tint:' + ci.color + '"></i><bdi>' + esc(c.name) + '</bdi><span class="count">' + cnt + '</span></button>';
+  }).join('');
+}
+
+function aside() {
+  const tasks = semesterDeliverables();
+  const done = tasks.filter(isDone).length;
+  const pct = tasks.length ? Math.round((100 * done) / tasks.length) : 0;
+  const hideCalAndProgress = screen === 'materials' || screen === 'grades' || screen === 'whatsapp';
+  $('#mini').hidden = screen === 'calendar' || hideCalAndProgress;
+  if (!$('#mini').hidden) $('#mini').innerHTML = cal();
+  $('#progress').hidden = hideCalAndProgress;
+  if (!$('#progress').hidden) {
+    $('#progress').innerHTML =
+      '<div class="ring">' + circle(pct, 'var(--good)') + '<bdi dir="ltr">' + pct + '%</bdi></div>' +
+      '<div><h2>إنجاز الفصل الدراسي</h2><p>أنجزت ' + done + ' من ' + tasks.length + ' مهمة</p></div>';
+  }
+  if (screen === 'whatsapp') {
+    const waItems = semesterWhatsApp();
+    const groups = [...new Set([...(dbState.settings.monitoredWhatsAppGroups || []), ...waItems.map(waGroupName)])].filter(Boolean);
+    $('#courses').innerHTML =
+      '<div class="between"><h2>جروبات واتساب</h2><div style="display:flex;gap:10px">' +
+      (waGroupFilter ? btn('waGroup', 'الكل', '', 'link', '') : '') +
+      btn('autosync', 'إدارة الجروبات', '', 'link') +
+      '</div></div>' +
+      (groups.length
+        ? groups.map((g) => {
+            const cnt = waItems.filter((x) => waGroupName(x) === g).length;
+            return '<button class="course ' + (waGroupFilter === g ? 'active' : '') + '" data-act="waGroup" data-v="' + esc(g) + '"><i class="dot" style="--tint:#59daba"></i><bdi>' + esc(g) + '</bdi><span class="count">' + cnt + '</span></button>';
+          }).join('')
+        : '<p class="quiet" style="font-size:.85rem">لم تضف جروبات واتساب بعد. اضغط «إدارة الجروبات» لإضافة جروب الدفعة.</p>');
+    return;
+  }
+  $('#courses').innerHTML =
+    '<div class="between"><h2>المواد الدراسية</h2><div style="display:flex;gap:10px">' +
+    (courseFilter ? btn('course', 'الكل', '', 'link', '') : '') +
+    btn('courses', 'إدارة', '', 'link') +
+    '</div></div>' + courseRows();
+}
+
+function toolbar() {
+  const tasks = semesterDeliverables();
+  return '<div class="tabbar"><div class="tabs">' +
+    [['active', 'المهام النشطة'], ['done', 'المكتملة']].map(([key, title]) =>
+      '<button data-act="tab" data-v="' + key + '" class="tab ' + (tabState === key ? 'active' : '') + '" aria-pressed="' + (tabState === key) + '">' +
+      title + '<span class="count">' + tasks.filter((t) => (key === 'done') === isDone(t)).length + '</span></button>'
+    ).join('') +
+    '</div><div class="options">' +
+    '<button class="control" data-act="pdfSchedule" aria-label="استيراد جدول PDF">' + icon('file') + '<span>جدول PDF</span></button>' +
+    '<button class="control" data-act="sort" aria-label="ترتيب المهام">' + icon('sort') + '<span>' + ({ time: 'حسب الوقت', subject: 'حسب المادة', reverse: 'الأبعد أولًا' })[sort] + '</span>' + icon('down', 'tiny') + '</button>' +
+    '<button data-act="filter" aria-label="تصفية المهام" class="control ' + (hasFilter() ? 'on' : '') + '">' + icon('filter') + '<span>تصفية</span></button>' +
+    '</div></div>' + chips();
+}
+
+function chips() {
+  const chip = (v, txt) => btn('clear', '<bdi>' + esc(txt) + '</bdi>' + icon('close'), '', 'filter', v);
+  const cObj = courseById(courseFilter);
+  return hasFilter()
+    ? '<div class="filters">' +
+      (chosen ? chip('day', fullDate(chosen)) : '') +
+      (courseFilter ? chip('course', cObj ? cObj.name : 'مادة') : '') +
+      (typeFilter ? chip('type', typeLabel(typeFilter)) : '') +
+      (examsOnly ? chip('examsOnly', 'امتحانات وكويزات') : '') +
+      (weekOnly ? chip('weekOnly', 'خلال 7 أيام') : '') +
+      (search ? chip('search', search) : '') +
+      btn('clear', 'مسح الكل', '', 'link', 'all') + '</div>'
+    : '';
+}
+
+function taskHTML(t, highId) {
+  const cObj = courseById(t.courseId);
+  const ci = getCourseIdentity(cObj);
+  const high = highId === t.id;
+  const good = isDone(t);
+  const p = taskLocalParts(t);
+  const attCount = (t.attachments || []).length;
+  const sender = String(t.author || '').trim();
+  const showTaskFirst = Boolean(courseFilter) || sort === 'subject';
+
+  const headingText = showTaskFirst ? (t.title || ci.name) : ci.name;
+  const sub = '<div class="metadata">' +
+    (sender ? '<bdi class="subname">' + esc(sender) + '</bdi><i class="sep"></i>' : '') +
+    (!showTaskFirst ? '<bdi class="task-msg-preview">' + esc(t.title) + '</bdi><i class="sep"></i>' : '') +
+    '<span>' + typeLabel(t.type) + '</span>' +
+    (attCount ? '<i class="sep"></i><span class="files" aria-label="مرفقات ' + attCount + '">' + icon('clip') + attCount + '</span>' : '') +
+    '</div>';
+
+  const pvAtt = (t.attachments || []).find((a) => buildAttachmentPreview(a));
+  const pvIsImg = pvAtt && /\.(png|jpe?g|webp|gif|bmp)$/i.test(String(pvAtt.name || ''));
+  const pvBtn = pvAtt ? btn('previewModal', pvIsImg ? 'معاينة' : 'معاينة PDF', 'eye', 'preview-btn task-pv-btn', t.id + '|' + pvAtt.id) : '';
+  const start = high ? btn('focus', 'ابدأ الآن', 'play', 'primary start', t.id) : '';
+  const doneBtn = '<button class="donebox ' + (good ? 'yes' : '') + '" data-act="done" data-v="' + esc(t.id) +
+    '" aria-label="' + (good ? 'إعادة فتح ' : 'إكمال ') + esc(ci.name + ' — ' + t.title) +
+    '" title="' + (good ? 'إعادة فتح' : 'تحديد كمكتملة') + '"><span>' + icon('check') + '</span></button>';
+
+  const dt = p.hasDate && (sort === 'subject' || late(t))
+    ? '<span class="exact">' + asDate(p.day).getDate() + ' ' + months[asDate(p.day).getMonth()] + '</span>'
+    : '';
+
+  const timeCol = p.hasDate
+    ? '<time class="time" datetime="' + p.day + 'T' + p.time + '" title="' + fullDate(p.day, true) + '">' + dt + clock(p.time) + '<span class="relative" data-diff="' + esc(t.id) + '">' + diffWords(t) + '</span></time>'
+    : '<time class="time"><span class="exact">بدون موعد</span><span class="relative" data-diff="' + esc(t.id) + '">غير محدد</span></time>';
+
+  return '<article class="entry ' + (high ? 'isnext ' : '') + (late(t) ? 'late ' : '') + (good ? 'finished' : '') +
+    '" data-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' +
+    timeCol +
+    '<div class="axis"><span class="pin"></span></div>' +
+    '<div class="task">' + (high ? waves : '') + tile(cObj) +
+    '<div class="info">' + (high ? '<div class="tasktop">' + icon('bolt') + 'الموعد الأقرب</div>' : '') +
+    '<button class="open-task" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(headingText) + '</bdi></button>' +
+    sub + '</div><div class="cardaction">' + pvBtn + start + doneBtn + '</div></div></article>';
+}
+
+function agenda() {
+  if (loadState === 'loading') {
+    return toolbar() + '<div class="empty">' + icon('clock') + '<h2>جاري تحميل المهام...</h2></div>';
+  }
+  if (loadState === 'error') {
+    return toolbar() + '<div class="empty">' + icon('alert') + '<h2>تعذّر الاتصال بالخادم المحلي</h2><p class="quiet">' + esc(loadErrorMsg) + '</p>' + btn('retry', 'إعادة المحاولة', 'reset', 'primary') + '</div>';
+  }
+
+  let ts = semesterDeliverables().filter((t) => {
+    if (!matches(t) || isDone(t) !== (tabState === 'done')) return false;
+    if (chosen && taskLocalParts(t).day !== chosen) return false;
+    return true;
+  }).sort(byTime);
+
+  if (sort === 'reverse' || (tabState === 'done' && sort === 'time')) ts.reverse();
+
+  let html = toolbar();
+  if (!ts.length) {
+    return html + '<div class="empty">' + icon('agenda') + '<h2>' +
+      (hasFilter() ? 'لا توجد مهام مطابقة' : tabState === 'done' ? 'لا توجد مهام مكتملة بعد' : 'جاهز للسحب التلقائي من Teams وواتساب') +
+      '</h2>' +
+      (hasFilter()
+        ? btn('clear', 'عرض كل المهام', '', 'control', 'all')
+        : '<div class="actions" style="width:min(420px,100%)">' + btn('autosync', 'ربط السحب التلقائي (Teams / واتساب)', 'bolt', 'primary') + btn('new', 'إضافة يدوية', 'plus', 'control') + '</div>') +
+      '</div>';
+  }
+
+  // Highlight one matching unfinished future dated task (nearest deadline, tie-break by stable ID)
+  const tsIds = new Set(ts.map((x) => x.id));
+  const highId = upcomingTasks().find((t) => tsIds.has(t.id))?.id || null;
+
+  let groups = new Map();
+  for (const t of ts) {
+    const p = taskLocalParts(t);
+    let key;
+    if (sort === 'subject') {
+      key = 's:' + (t.courseId || '_general');
+    } else if (!p.hasDate) {
+      key = 'undated';
+    } else if (late(t)) {
+      key = 'late';
+    } else {
+      key = p.day;
+    }
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(t);
+  }
+
+  if (sort === 'subject') {
+    groups = new Map([...groups].sort(([a], [b]) => {
+      const na = getCourseIdentity(courseById(a.slice(2))).name;
+      const nb = getCourseIdentity(courseById(b.slice(2))).name;
+      return na.localeCompare(nb, 'ar');
+    }));
+  } else if (groups.has('undated')) {
+    const und = groups.get('undated');
+    groups.delete('undated');
+    groups.set('undated', und);
+  }
+
+  for (const [k, g] of groups) {
+    const isLate = k === 'late';
+    const isUndated = k === 'undated';
+    const bySub = k.startsWith('s:');
+    const isNow = k === today();
+    const tom = k === dayAt(1);
+    const open = !folded.has(k);
+    const title = isLate
+      ? icon('alert') + 'متأخرة'
+      : isUndated
+        ? 'بدون موعد'
+        : bySub
+          ? '<bdi>' + esc(getCourseIdentity(courseById(k.slice(2))).name) + '</bdi>'
+          : isNow
+            ? 'اليوم'
+            : tom
+              ? 'غدًا'
+              : fullDate(k, asDate(k).getFullYear() !== new Date().getFullYear());
+    const subtitle = isNow || tom ? fullDate(k) : '';
+    const collapseOld = isLate && g.length > 1 && !chosen && sort === 'time' && !showAllLate;
+    const display = collapseOld ? g.slice(-1) : g;
+
+    html += '<section class="group ' + (isLate ? 'late' : '') + '"><h2>' +
+      '<button class="secttitle" data-act="fold" data-v="' + esc(k) + '" aria-expanded="' + open + '">' +
+      '<span class="daytitle">' + title + '</span>' +
+      (subtitle ? '<span class="daylabel">' + subtitle + '</span>' : '') +
+      '<span class="count">' + g.length + '</span><span class="dayrule"></span>' + icon('down', 'fold') +
+      '</button></h2>' +
+      (open
+        ? '<div class="tasks">' + display.map((t) => taskHTML(t, highId)).join('') + '</div>' +
+          (isLate && g.length > 1 && !chosen && sort === 'time'
+            ? btn('expandLate', showAllLate ? 'إظهار آخر موعد فقط' : 'عرض كل المتأخرات (' + g.length + ')', '', 'link morelate')
+            : '')
+        : '') +
+      '</section>';
+  }
+  return html;
+}
+
+function materialCardHTML(t, badgeOverride = '') {
+  const cObj = courseById(t.courseId);
+  const ci = getCourseIdentity(cObj);
+  const sender = String(t.author || '').trim();
+  const folder = extractFolderName(t);
+  const badge = badgeOverride || materialKindLabel(t);
+  const atts = t.attachments || [];
+
+  const filePills = atts.length
+    ? '<div class="mat-files">' + atts.map((a) => {
+        const pv = buildAttachmentPreview(a);
+        const pvBtn = (isGrade(t) || pv)
+          ? '<button type="button" class="preview-btn" data-act="previewModal" data-v="' + esc(t.id + '|' + a.id) + '">' + icon('eye') + 'معاينة</button>'
+          : '';
+        if (a.localFileId) {
+          return pvBtn + '<button type="button" class="mat-file-pill" data-act="openFile" data-v="' + esc(a.localFileId) + '">' +
+            icon('download') + '<bdi>' + esc(a.name) + '</bdi></button>';
+        }
+        const href = a.originalUrl || (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
+        const isDirectDl = Boolean(a.originalUrl && /download\.aspx|sharepoint\.com/i.test(a.originalUrl));
+        const linkPill = href
+          ? '<a class="mat-file-pill" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer" title="' + (isDirectDl ? 'تحميل مباشر من Teams / SharePoint' : 'فتح في Teams') + '">' +
+            icon(isDirectDl ? 'download' : 'clip') + '<bdi>' + esc(a.name) + '</bdi></a>'
+          : '<span class="mat-file-pill">' + icon('clip') + '<bdi>' + esc(a.name) + '</bdi></span>';
+        return pvBtn + linkPill;
+      }).join('') + '</div>'
+    : '';
+
+  return '<article class="mat-card" data-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' +
+    tile(cObj) +
+    '<div class="mat-body">' +
+    '<div class="mat-head">' +
+    '<button class="open-task" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(t.title) + '</bdi></button>' +
+    '<span class="mat-badge">' + esc(badge) + '</span>' +
+    (folder && folder !== 'General' ? '<span class="folder-pill">مجلد: ' + esc(folder) + '</span>' : '') +
+    '</div>' +
+    '<div class="metadata">' +
+    (sender ? '<bdi class="subname">' + esc(sender) + '</bdi>' : '') +
+    (!courseFilter ? (sender ? '<i class="sep"></i>' : '') + '<span class="mat-course-tag"><bdi>' + esc(ci.name) + '</bdi></span>' : '') +
+    '</div>' +
+    filePills +
+    '</div></article>';
+}
+
+function materialsView() {
+  if (loadState === 'loading') {
+    return '<div class="empty">' + icon('clock') + '<h2>جاري تحميل المحاضرات...</h2></div>';
+  }
+  const allMats = semesterMaterials().filter((t) => (!courseFilter || t.courseId === courseFilter) && (!search || matches(t)));
+  const tabsBar = '<div class="tabbar"><div class="tabs">' +
+    MATERIAL_KINDS.map((mk) => {
+      const cnt = mk.key === 'all' ? allMats.length : allMats.filter((t) => materialKind(t) === mk.key).length;
+      return '<button data-act="matKind" data-v="' + mk.key + '" class="tab ' + (matKindFilter === mk.key ? 'active' : '') + '" aria-pressed="' + (matKindFilter === mk.key) + '">' +
+        mk.label + '<span class="count">' + cnt + '</span></button>';
+    }).join('') +
+    '</div></div>' +
+    (courseFilter || search
+      ? '<div class="filters">' +
+        (courseFilter ? btn('clear', '<bdi>' + esc(courseById(courseFilter)?.name || 'مادة') + '</bdi>' + icon('close'), '', 'filter', 'course') : '') +
+        (search ? btn('clear', '<bdi>' + esc(search) + '</bdi>' + icon('close'), '', 'filter', 'search') : '') +
+        btn('clear', 'مسح الكل', '', 'link', 'all') + '</div>'
+      : '');
+
+  const shown = matKindFilter === 'all' ? allMats : allMats.filter((t) => materialKind(t) === matKindFilter);
+  if (!shown.length) {
+    return tabsBar + '<div class="empty">' + icon('materials') + '<h2>' +
+      (courseFilter || matKindFilter !== 'all' || search ? 'لا توجد محاضرات أو شيتات مطابقة' : 'لا توجد محاضرات أو لابات مسحوبة بعد') +
+      '</h2><p class="quiet">أي محاضرة أو لاب أو سكشن أو شيت ينزل على Teams هيظهر هنا تلقائيًا بدون مواعيد تسليم.</p>' +
+      '<div class="actions" style="width:min(360px,100%)">' +
+      (courseFilter || matKindFilter !== 'all' || search ? btn('clear', 'عرض كل المحاضرات', '', 'control', 'all') : btn('new', 'إضافة محاضرة / شرح', 'plus', 'primary')) +
+      '</div></div>';
+  }
+
+  // Group by course cleanly (or flat list when already filtered to one course)
+  if (courseFilter) {
+    return tabsBar + '<div class="mat-list">' + shown.map(materialCardHTML).join('') + '</div>';
+  }
+
+  const groups = new Map();
+  for (const t of shown) {
+    const k = 'm:' + (t.courseId || '_general');
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(t);
+  }
+  const sortedGroups = new Map([...groups].sort(([a], [b]) => {
+    const na = getCourseIdentity(courseById(a.slice(2))).name;
+    const nb = getCourseIdentity(courseById(b.slice(2))).name;
+    return na.localeCompare(nb, 'ar');
+  }));
+
+  let html = tabsBar;
+  for (const [k, g] of sortedGroups) {
+    const open = !folded.has(k);
+    const cname = getCourseIdentity(courseById(k.slice(2))).name;
+    html += '<section class="group"><h2>' +
+      '<button class="secttitle" data-act="fold" data-v="' + esc(k) + '" aria-expanded="' + open + '">' +
+      '<span class="daytitle"><bdi>' + esc(cname) + '</bdi></span>' +
+      '<span class="count">' + g.length + '</span><span class="dayrule"></span>' + icon('down', 'fold') +
+      '</button></h2>' +
+      (open ? '<div class="mat-list">' + g.map(materialCardHTML).join('') + '</div>' : '') +
+      '</section>';
+  }
+  return html;
+}
+
+function gradesView() {
+  if (loadState === 'loading') {
+    return '<div class="empty">' + icon('clock') + '<h2>جاري تحميل الدرجات...</h2></div>';
+  }
+  const allGrades = semesterGrades().filter((t) => (!courseFilter || t.courseId === courseFilter) && (!search || matches(t)));
+  const tabsBar = '<div class="tabbar"><div class="tabs">' +
+    GRADE_KINDS.map((gk) => {
+      const cnt = gk.key === 'all' ? allGrades.length : allGrades.filter((t) => gradeKind(t) === gk.key).length;
+      return '<button data-act="gradeKind" data-v="' + gk.key + '" class="tab ' + (gradeKindFilter === gk.key ? 'active' : '') + '" aria-pressed="' + (gradeKindFilter === gk.key) + '">' +
+        gk.label + '<span class="count">' + cnt + '</span></button>';
+    }).join('') +
+    '</div></div>' +
+    (courseFilter || search
+      ? '<div class="filters">' +
+        (courseFilter ? btn('clear', '<bdi>' + esc(courseById(courseFilter)?.name || 'مادة') + '</bdi>' + icon('close'), '', 'filter', 'course') : '') +
+        (search ? btn('clear', '<bdi>' + esc(search) + '</bdi>' + icon('close'), '', 'filter', 'search') : '') +
+        btn('clear', 'مسح الكل', '', 'link', 'all') + '</div>'
+      : '');
+
+  const shown = gradeKindFilter === 'all' ? allGrades : allGrades.filter((t) => gradeKind(t) === gradeKindFilter);
+  if (!shown.length) {
+    return tabsBar + '<div class="empty">' + icon('grades') + '<h2>' +
+      (courseFilter || gradeKindFilter !== 'all' || search ? 'لا توجد درجات مطابقة' : 'لا توجد درجات منشورة بعد') +
+      '</h2><p class="quiet">أي ملف أو منشور درجات (كويزات، ميدتيرم، أعمال سنة) ينزل على Teams هيظهر هنا تلقائيًا بعيدًا عن التكليفات والامتحانات.</p>' +
+      '<div class="actions" style="width:min(360px,100%)">' +
+      (courseFilter || gradeKindFilter !== 'all' || search ? btn('clear', 'عرض كل الدرجات', '', 'control', 'all') : btn('new', 'إضافة درجات', 'plus', 'primary')) +
+      '</div></div>';
+  }
+
+  if (courseFilter) {
+    return tabsBar + '<div class="mat-list">' + shown.map((t) => materialCardHTML(t, gradeKindLabel(t))).join('') + '</div>';
+  }
+
+  const groups = new Map();
+  for (const t of shown) {
+    const k = 'g:' + (t.courseId || '_general');
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(t);
+  }
+  const sortedGroups = new Map([...groups].sort(([a], [b]) => {
+    const na = getCourseIdentity(courseById(a.slice(2))).name;
+    const nb = getCourseIdentity(courseById(b.slice(2))).name;
+    return na.localeCompare(nb, 'ar');
+  }));
+
+  let html = tabsBar;
+  for (const [k, g] of sortedGroups) {
+    const open = !folded.has(k);
+    const cname = getCourseIdentity(courseById(k.slice(2))).name;
+    html += '<section class="group"><h2>' +
+      '<button class="secttitle" data-act="fold" data-v="' + esc(k) + '" aria-expanded="' + open + '">' +
+      '<span class="daytitle"><bdi>' + esc(cname) + '</bdi></span>' +
+      '<span class="count">' + g.length + '</span><span class="dayrule"></span>' + icon('down', 'fold') +
+      '</button></h2>' +
+      (open ? '<div class="mat-list">' + g.map((t) => materialCardHTML(t, gradeKindLabel(t))).join('') + '</div>' : '') +
+      '</section>';
+  }
+  return html;
+}
+
+function waCardHTML(t) {
+  const grp = waGroupName(t);
+  const badge = waCatLabel(t);
+  const sender = String(t.author || '').trim();
+  const p = taskLocalParts(t);
+  const atts = t.attachments || [];
+  const filePills = atts.length
+    ? '<div class="mat-files">' + atts.map((a) => {
+        const pv = buildAttachmentPreview(a);
+        const pvBtn = pv ? '<button type="button" class="preview-btn" data-act="previewModal" data-v="' + esc(t.id + '|' + a.id) + '">' + icon('eye') + 'معاينة</button>' : '';
+        if (a.localFileId) {
+          return pvBtn + '<a class="mat-file-pill" href="/api/files/' + encodeURIComponent(a.localFileId) + '?download=1" download="' + esc(a.name) + '">' +
+            icon('download') + '<bdi>' + esc(a.name) + '</bdi></a>';
+        }
+        const href = a.originalUrl || '';
+        return pvBtn + (href
+          ? '<a class="mat-file-pill" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' + icon('download') + '<bdi>' + esc(a.name) + '</bdi></a>'
+          : '<span class="mat-file-pill">' + icon('clip') + '<bdi>' + esc(a.name) + '</bdi></span>');
+      }).join('') + '</div>'
+    : '';
+
+  return '<article class="mat-card" data-id="' + esc(t.id) + '" style="--tint:#59daba">' +
+    '<span aria-hidden="true" class="tile" style="--tint:#59daba">' + icon('whatsapp') + '</span>' +
+    '<div class="mat-body">' +
+    '<div class="mat-head">' +
+    '<button class="open-task" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(t.title) + '</bdi></button>' +
+    '<span class="wa-badge">' + esc(grp) + '</span>' +
+    '<span class="folder-pill">' + esc(badge) + '</span>' +
+    (p.hasDate ? '<span class="folder-pill">الموعد: ' + fullDate(p.day) + ' · ' + diffWords(t) + '</span>' : '') +
+    '</div>' +
+    '<div class="metadata">' +
+    (sender ? '<bdi class="subname">' + esc(sender) + '</bdi><i class="sep"></i>' : '') +
+    (t.notes ? '<span class="quiet" style="font-size:.82rem">' + esc(String(t.notes).replace(/\s+/g, ' ').slice(0, 110)) + '</span>' : '') +
+    '</div>' +
+    filePills +
+    '</div></article>';
+}
+
+function whatsappView() {
+  if (loadState === 'loading') return '<div class="empty">' + icon('clock') + '<h2>جاري تحميل رسائل واتساب...</h2></div>';
+  const allWa = semesterWhatsApp();
+  const groups = [...new Set([...(dbState.settings.monitoredWhatsAppGroups || []), ...allWa.map(waGroupName)])].filter(Boolean);
+  const byGroup = waGroupFilter ? allWa.filter((t) => waGroupName(t) === waGroupFilter) : allWa;
+  const shown = waCatFilter === 'all' ? byGroup : byGroup.filter((t) => waCategory(t) === waCatFilter);
+
+  const grpBar = '<div class="wa-groups-bar">' +
+    '<button class="wa-chip ' + (!waGroupFilter ? 'active' : '') + '" data-act="waGroup" data-v="">كل الجروبات (' + allWa.length + ')</button>' +
+    groups.map((g) => {
+      const cnt = allWa.filter((t) => waGroupName(t) === g).length;
+      return '<button class="wa-chip ' + (waGroupFilter === g ? 'active' : '') + '" data-act="waGroup" data-v="' + esc(g) + '"><bdi>' + esc(g) + '</bdi> (' + cnt + ')</button>';
+    }).join('') +
+    btn('autosync', '+ إدارة الجروبات', '', 'link') +
+    '</div>';
+
+  const tabsBar = '<div class="tabbar"><div class="tabs">' +
+    WA_CATS.map((ck) => {
+      const cnt = ck.key === 'all' ? byGroup.length : byGroup.filter((t) => waCategory(t) === ck.key).length;
+      return '<button data-act="waCat" data-v="' + ck.key + '" class="tab ' + (waCatFilter === ck.key ? 'active' : '') + '">' + ck.label + '<span class="count">' + cnt + '</span></button>';
+    }).join('') + '</div></div>';
+
+  if (!shown.length) {
+    return grpBar + tabsBar + '<div class="empty">' + icon('whatsapp') + '<h2>' +
+      (waGroupFilter || waCatFilter !== 'all' ? 'لا توجد رسائل أو ملفات مطابقة في هذا الجروب' : 'لم يتم سحب تنبيهات من واتساب بعد') +
+      '</h2><p class="quiet">أضف اسم جروب الدفعة في «إدارة الجروبات» وافتح WhatsApp Web — مسار هيسحب التنبيهات المهمة والصور والملفات (زي جدول الفاينل) تلقائياً للمعاينة والتحميل هنا!</p>' +
+      '<div class="actions" style="width:min(380px,100%)">' + btn('autosync', 'إضافة جروبات واتساب للمراقبة', 'bolt', 'primary') + btn('new', 'إضافة تنبيه يدوي', 'plus', 'control') + '</div></div>';
+  }
+  return grpBar + tabsBar + '<div class="mat-list" style="margin-top:16px">' + shown.map(waCardHTML).join('') + '</div>';
+}
+
+function webUpdateBannerHTML() {
+  const chk = dbState.system?.webVersionCheck;
+  if (!chk || chk.status !== 'outdated') return '';
+  const locV = chk.local?.version || dbState.system?.localVersion?.version || '3.5.0';
+  const webV = chk.web?.version || 'قديـم';
+  return '<div class="ver-banner">' +
+    '<div><strong>موقع الموبايل متأخر عن الكمبيوتر:</strong> إصدار الجهاز <bdi dir="ltr">v' + esc(locV) + '</bdi> — إصدار الويب <bdi dir="ltr">' + esc(webV) + '</bdi></div>' +
+    '<div class="ver-banner-acts">' +
+    btn('deployWebNow', 'نشر التحديث على الويب الآن', 'bolt', 'primary') +
+    btn('cloudSync', 'مقارنة الإصدارين', '', 'control') +
+    '</div></div>';
+}
+
+function render(top = false) {
+  nav();
+  aside();
+  const courses = semesterCourses();
+  const banner = webUpdateBannerHTML();
+  $('#main').innerHTML = banner + (screen === 'calendar'
+    ? '<div class="surface fullcal">' + cal(true) + '</div>' +
+      (courses.length ? '<div class="legend">' + courses.map((c) => {
+        const ci = getCourseIdentity(c);
+        return '<span><i class="dot" style="--tint:' + ci.color + '"></i><bdi>' + esc(c.name) + '</bdi></span>';
+      }).join('') + '</div>' : '')
+    : screen === 'materials'
+      ? materialsView()
+      : screen === 'grades'
+        ? gradesView()
+        : screen === 'whatsapp'
+          ? whatsappView()
+          : agenda());
+  if (top) window.scrollTo({ top: 0 });
+}
+
+// =========================================================
+// DIALOGS, DRAWER & TOAST
+// =========================================================
+const dlg = $('#modal');
+let popup = '';
+let popupTaskId = '';
+let toastTimer;
+let undo = null;
+let origin = null;
+
+const close = () => {
+  popup = '';
+  popupTaskId = '';
+  if (dlg.open) dlg.close();
+};
+
+function show(name, title, html, drawer = false) {
+  popup = name;
+  dlg.className = drawer ? 'drawer' : '';
+  dlg.innerHTML = '<div class="between dhead"><h2 id="dialogTitle">' + title + '</h2>' + ib('close', 'close', 'إغلاق') + '</div><div class="dcontent">' + html + '</div>';
+  if (!dlg.open) {
+    origin = document.activeElement;
+    dlg.showModal();
+  }
+  dlg.scrollTop = 0;
+  const target = dlg.querySelector('[autofocus]') || dlg.querySelector('button');
+  target?.focus({ preventScroll: true });
+}
+
+dlg.addEventListener('close', () => {
+  if (!dlg.open) {
+    popup = '';
+    popupTaskId = '';
+    if (origin?.isConnected) origin.focus({ preventScroll: true });
+  }
+});
+
+dlg.addEventListener('click', (e) => {
+  if (e.target === dlg) {
+    const b = dlg.getBoundingClientRect();
+    if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) close();
+  }
+});
+
+function toast(txt, fn = null) {
+  clearTimeout(toastTimer);
+  undo = fn;
+  $('#toast').innerHTML = '<span>' + esc(txt) + '</span>' + (fn ? btn('undo', 'تراجع', '', 'link') : '');
+  $('#toast').classList.add('show');
+  toastTimer = setTimeout(clearToast, 6000);
+}
+
+function clearToast() {
+  $('#toast').classList.remove('show');
+  undo = null;
+}
+
+// =========================================================
+// ADD / EDIT DIALOG (WITH MULTILINE PASTE + SMART EXTRACT + INLINE COURSE)
+// =========================================================
+function courseSelectHTML(selectedId, allLabel = '') {
+  const courses = semesterCourses();
+  return '<label><div class="between"><span>المادة</span>' +
+    (allLabel ? '' : '<button type="button" class="link" data-act="quickCourse" style="font-size:.82rem">+ مادة جديدة</button>') +
+    '</div><select name="course">' +
+    '<option value="">' + (allLabel || '— عام (بدون مادة) —') + '</option>' +
+    courses.map((c) => '<option value="' + esc(c.id) + '" ' + (selectedId === c.id ? 'selected' : '') + '>' + esc(c.code ? c.code + ' — ' + c.name : c.name) + '</option>').join('') +
+    '</select></label>';
+}
+
+function typeSelectHTML(selectedKey, allLabel = '') {
+  return '<label>النوع<select name="type">' +
+    (allLabel ? '<option value="">' + allLabel + '</option>' : '') +
+    TYPE_META.map((tm) => '<option value="' + tm.key + '" ' + (selectedKey === tm.key ? 'selected' : '') + '>' + tm.label + '</option>').join('') +
+    '</select></label>';
+}
+
+function showEdit(t = null) {
+  const defType = t ? (t.type || 'assignment') : (screen === 'materials' ? 'material' : screen === 'grades' ? 'grade' : (typeFilter || 'assignment'));
+  const isNoDue = defType === 'material' || defType === 'grade';
+  const p = t ? taskLocalParts(t) : { hasDate: false, day: chosen || today(), time: '23:59' };
+  const defDay = isNoDue ? '' : (t ? (p.hasDate ? p.day : '') : (chosen || today()));
+  const defTime = t ? (p.hasDate ? p.time : '23:59') : '23:59';
+  const defCourse = t ? (t.courseId || '') : (courseFilter || semesterCourses()[0]?.id || '');
+
+  const dialogHeading = t
+    ? (defType === 'material' ? 'تعديل المحاضرة / الشرح' : defType === 'grade' ? 'تعديل الدرجات' : 'تعديل المهمة')
+    : (defType === 'material' ? 'إضافة محاضرة / شرح' : defType === 'grade' ? 'إضافة درجات' : 'إضافة مهمة');
+  const titlePlaceholder = defType === 'material'
+    ? 'مثال: Lecture 5 — Lab 6 — Sheet 4'
+    : defType === 'grade'
+      ? 'مثال: Quiz 2 marks — درجات الميدتيرم'
+      : 'اكتب العنوان أو الصق نص التكليف';
+  const submitLabel = t
+    ? 'حفظ التعديلات'
+    : (defType === 'material' ? 'إضافة للمحاضرات' : defType === 'grade' ? 'إضافة للدرجات' : 'إضافة المهمة');
+
+  show(
+    'edit',
+    dialogHeading,
+    (!t ? '<div class="between panel" style="padding:10px 12px"><span style="font-size:.86rem;font-weight:600">عندك جدول الفاينال PDF؟</span>' + btn('pdfSchedule', 'استيراد جدول الفاينال من PDF', 'file', 'control') + '</div>' : '') +
+    (!t ? '<details class="panel"><summary style="cursor:pointer;font-weight:600;color:var(--accent);font-size:.9rem">✨ استخراج ذكي من رسالة (Teams / واتساب)</summary><div class="smart-paste-box" style="margin-top:12px"><textarea id="smartPasteInput" dir="auto" placeholder="الصق رسالة الدكتور هنا لاستخراج العنوان والموعد والنقاط تلقائيًا (يعمل بدون إنترنت وبـ Gemini)..."></textarea><button type="button" class="control" id="runExtractBtn" data-act="smartExtract">' + icon('bolt') + 'استخراج ومراجعة التفاصيل</button></div></details>' : '') +
+    '<form class="secondary" id="edit" data-id="' + esc(t?.id || '') + '">' +
+    '<label>العنوان<input dir="auto" name="title" value="' + esc(t?.title || '') + '" required maxlength="180" placeholder="' + titlePlaceholder + '" autofocus></label>' +
+    courseSelectHTML(defCourse) +
+    typeSelectHTML(defType) +
+    '<div class="fields" id="editDateFields"' + (isNoDue ? ' hidden' : '') + '><label>التاريخ (اتركه فارغًا لبدون موعد)<input name="when" type="date" value="' + esc(defDay) + '" min="1900-01-01" max="9999-12-31"></label>' +
+    '<label>الوقت<input name="hour" dir="ltr" type="time" value="' + esc(defTime) + '"></label></div>' +
+    '<label>ملاحظات وتفاصيل<textarea dir="auto" name="notes" maxlength="5000" placeholder="التفاصيل أو الروابط">' + esc(t?.notes || '') + '</textarea></label>' +
+    '<div class="actions"><button class="primary" type="submit">' + icon('check') + submitLabel + '</button>' + btn('close', 'إلغاء') + '</div></form>'
+  );
+
+  $('#edit [name="type"]')?.addEventListener('change', (e) => {
+    const hideDate = e.target.value === 'material' || e.target.value === 'grade';
+    const df = $('#editDateFields');
+    if (df) df.hidden = hideDate;
+    if (hideDate) {
+      const w = $('#edit [name="when"]');
+      if (w) w.value = '';
+    }
+  });
+
+  // Reference multiline quick-paste behavior on title input
+  $('#edit [name="title"]')?.addEventListener('paste', (e) => {
+    const lines = e.clipboardData.getData('text').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (lines.length < 2) return;
+    e.preventDefault();
+    e.target.value = lines.shift().slice(0, 180);
+    const area = $('#edit textarea[name="notes"]');
+    area.value = [area.value, ...lines].filter(Boolean).join('\n').slice(0, 5000);
+  });
+}
+
+async function runSmartExtractInModal() {
+  const txt = $('#smartPasteInput')?.value?.trim() || '';
+  if (txt.length < 4) { toast('الصق نص الرسالة أولًا'); return; }
+  const b = $('#runExtractBtn');
+  if (b) { b.disabled = true; b.textContent = 'جاري الاستخراج...'; }
+  try {
+    const res = await api('/api/extract', 'POST', { text: txt });
+    const f = $('#edit');
+    if (f) {
+      if (res.title) f.querySelector('[name="title"]').value = res.title;
+      if (res.type) f.querySelector('[name="type"]').value = res.type;
+      if (res.dueAt) {
+        const d = new Date(res.dueAt);
+        if (!Number.isNaN(d.getTime())) {
+          f.querySelector('[name="when"]').value = dateKey(d);
+          f.querySelector('[name="hour"]').value = pad(d.getHours()) + ':' + pad(d.getMinutes());
+        }
+      } else {
+        f.querySelector('[name="when"]').value = '';
+      }
+      if (res.courseGuess) {
+        const match = semesterCourses().find((c) =>
+          c.name.toLowerCase().includes(res.courseGuess.toLowerCase()) ||
+          res.courseGuess.toLowerCase().includes(c.name.toLowerCase()) ||
+          (c.code && res.courseGuess.toLowerCase().includes(c.code.toLowerCase()))
+        );
+        if (match) f.querySelector('[name="course"]').value = match.id;
+      }
+      const notesLines = [];
+      if (Array.isArray(res.requirements) && res.requirements.length) {
+        notesLines.push(...res.requirements.map((r) => '• ' + r));
+      }
+      if (Array.isArray(res.attachmentUrls) && res.attachmentUrls.length) {
+        notesLines.push(...res.attachmentUrls);
+      }
+      if (notesLines.length) {
+        f.querySelector('[name="notes"]').value = notesLines.join('\n');
+      }
+    }
+    toast(res.engine === 'gemini-2.5-flash' ? 'تم الاستخراج بـ Gemini — راجع ثم اضغط إضافة' : 'تم الاستخراج الذكي أوفلاين — راجع ثم اضغط إضافة');
+  } catch (err) {
+    toast('تعذّر الاستخراج: ' + err.message);
+  } finally {
+    if (b) { b.disabled = false; b.innerHTML = icon('bolt') + 'استخراج ومراجعة التفاصيل'; }
+  }
+}
+
+// =========================================================
+// TASK DETAILS LEFT DRAWER (WITH CHECKLIST, LOCAL FILES, SNOOZE, BLOCKS)
+// =========================================================
+function showDetail(t) {
+  if (!t) return;
+  popupTaskId = t.id;
+  const cObj = courseById(t.courseId);
+  const ci = getCourseIdentity(cObj);
+  const p = taskLocalParts(t);
+  const good = isDone(t);
+  const reqs = t.requirements || [];
+  const atts = t.attachments || [];
+  const snoozedActive = t.snoozedUntil && new Date(t.snoozedUntil).getTime() > Date.now();
+
+  const deadlinePanel = p.hasDate
+    ? '<div class="panel secondary"><div class="between"><span class="row">' + icon('calendar') + ' &nbsp;' + fullDate(p.day, true) + '</span>' + clock(p.time) + '</div>' +
+      '<div class="' + (good ? 'good' : late(t) ? 'warn' : 'quiet') + '" data-diff="' + esc(t.id) + '">' + diffWords(t) + '</div>' +
+      (!good ? '<div class="snooze-bar"><span class="quiet" style="font-size:.82rem;align-self:center">غفوة:</span>' +
+        btn('snooze', '+15 د', '', 'control', t.id + '|15') +
+        btn('snooze', '+ساعة', '', 'control', t.id + '|60') +
+        btn('snooze', '+3 س', '', 'control', t.id + '|180') +
+        btn('snooze', 'غدًا 9 ص', '', 'control', t.id + '|tom') +
+        (snoozedActive ? btn('snooze', 'إلغاء الغفوة', '', 'link warn', t.id + '|0') : '') +
+        '</div>' : '') +
+      (snoozedActive ? '<p class="quiet" style="font-size:.82rem">مؤجّل التذكير حتى: ' + new Date(t.snoozedUntil).toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }) + '</p>' : '') +
+      '</div>'
+    : '<div class="panel"><div class="quiet">بدون موعد نهائي محدد — اضغط تعديل لإضافة موعد وتفعيل التذكيرات.</div></div>';
+
+  const reqsHTML = '<div class="secondary"><h3>قائمة المطلوب' + (reqs.length ? ' (' + reqs.filter((r) => r.done).length + '/' + reqs.length + ')' : '') + '</h3>' +
+    (reqs.length ? '<div class="req-list">' + reqs.map((r) =>
+      '<div class="req-row ' + (r.done ? 'done' : '') + '"><label><input type="checkbox" ' + (r.done ? 'checked' : '') + ' data-req-toggle="' + esc(t.id + '|' + r.id) + '"><span dir="auto">' + esc(r.text) + '</span></label>' + ib('delReq', 'close', 'حذف النقطة', t.id + '|' + r.id) + '</div>'
+    ).join('') + '</div>' : '') +
+    '<form id="addReqForm" data-id="' + esc(t.id) + '" class="inline-add"><input name="reqText" dir="auto" placeholder="أضف نقطة مطلوبة..." maxlength="220"><button type="submit" class="control">' + icon('plus') + '</button></form></div>';
+
+  const filesHTML = '<div class="secondary"><div class="between"><h3>المرفقات والملفات</h3>' +
+    '<label class="upload-label">' + icon('clip') + 'إرفاق ملف<input type="file" id="attachFileInput" data-task="' + esc(t.id) + '"></label></div>' +
+    (atts.length ? atts.map((a) => {
+      const hasUrl = Boolean(a.originalUrl);
+      const isDirectDl = hasUrl && /download\.aspx|sharepoint\.com/i.test(a.originalUrl);
+      const isTeamsLink = hasUrl && /teams\.(microsoft|cloud\.microsoft|live)\.com/i.test(a.originalUrl);
+      const openHref = hasUrl ? a.originalUrl : (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
+      const linkLabel = isDirectDl ? 'تحميل من Teams' : (isTeamsLink || !hasUrl ? 'فتح في Teams' : 'فتح الرابط');
+      const canPv = Boolean(buildAttachmentPreview(a));
+      return '<div class="file-row"><div class="file-row-left">' + icon(isDirectDl ? 'download' : 'clip') + '<bdi>' + esc(a.name) + '</bdi></div><div class="file-row-acts">' +
+        (canPv ? btn('previewModal', 'معاينة', 'eye', 'control', t.id + '|' + a.id) : '') +
+        (a.localFileId ? btn('openFile', 'فتح', 'external', 'control', a.localFileId) : '') +
+        (openHref ? '<a class="control" style="min-height:34px;padding:0 10px;font-size:.82rem;text-decoration:none;display:inline-flex;align-items:center;gap:5px" href="' + esc(openHref) + '" target="_blank" rel="noopener noreferrer">' + icon(isDirectDl ? 'download' : 'external') + linkLabel + '</a>' : '') +
+        ib('delAtt', 'trash', 'حذف المرفق', t.id + '|' + a.id) +
+        '</div></div>';
+    }).join('') : '<p class="quiet">لا توجد مرفقات. يمكنك إرفاق ملفات PDF أو صور وحفظها محليًا على جهازك.</p>') + '</div>';
+
+  const mat = isMaterial(t);
+  const grd = isGrade(t);
+  const waOnly = isWaNoticeOnly(t);
+  const noDue = mat || grd || waOnly;
+  const curSection = mat ? 'material' : grd ? 'grade' : isWaItem(t) ? 'whatsapp' : 'agenda';
+  const moveBarHTML = '<div class="move-section-bar"><span class="quiet" style="font-size:.78rem">نقل إلى قسم:</span>' +
+    [['agenda', 'الجدول'], ['material', 'المحاضرات'], ['grade', 'الدرجات'], ['whatsapp', 'واتساب']].map(([sk, sl]) =>
+      '<button type="button" class="move-pill ' + (curSection === sk ? 'active' : '') + '" data-act="moveSection" data-v="' + esc(t.id + '|' + sk) + '">' + sl + '</button>'
+    ).join('') + '</div>';
+  const firstPvAtt = atts.find((a) => buildAttachmentPreview(a)) || ((grd || isWaItem(t)) ? atts[0] : null);
+  const inlinePreviewHTML = firstPvAtt ? previewBoxHTML(t, firstPvAtt, false) : '';
+  show(
+    'detail',
+    mat ? 'تفاصيل المحاضرة / الشرح' : grd ? 'تفاصيل ومعاينة الدرجات' : 'تفاصيل المهمة',
+    '<div class="subject" style="--tint:' + ci.color + '">' + tile(cObj) + '<div><bdi>' + esc(ci.full) + '</bdi><p>' +
+    (t.author ? 'المرسل: ' + esc(t.author) + ' · ' : '') + (mat ? materialKindLabel(t) + ' (شرح ومحاضرات)' : grd ? gradeKindLabel(t) : typeLabel(t.type)) + '</p></div></div>' +
+    '<h3 class="bigtitle"><bdi>' + esc(t.title) + '</bdi></h3>' +
+    moveBarHTML +
+    (noDue ? '' : deadlinePanel) +
+    inlinePreviewHTML +
+    (t.notes ? '<div class="secondary"><h3>التفاصيل والملاحظات</h3><p class="notes" dir="auto">' + esc(t.notes) + '</p></div>' : '') +
+    (noDue ? '' : reqsHTML) +
+    filesHTML +
+    (noDue ? '' : '<div class="actions">' +
+    (!good ? btn('focus', 'بدء التركيز', 'timer', 'primary', t.id) : '') +
+    btn('done', good ? 'إعادة فتح' : 'إكمال المهمة', good ? 'reset' : 'check', 'control', t.id) +
+    '</div>') +
+    '<div class="between">' + btn('edit', 'تعديل', 'edit', 'link', t.id) +
+    (!noDue && p.hasDate ? '<a class="link" style="text-decoration:none" href="/api/export/ics?taskId=' + encodeURIComponent(t.id) + '">تصدير .ics</a>' : '') +
+    btn('delete', 'حذف', 'trash', 'link warn', t.id) + '</div>',
+    true
+  );
+}
+
+// =========================================================
+// SEARCH, FILTER & COURSES MANAGEMENT DIALOGS
+// =========================================================
+function smallTasks(ts) {
+  if (!ts.length) return '<p class="quiet">لا توجد مهام مطابقة.</p>';
+  return ts.map((t) => {
+    const cObj = courseById(t.courseId);
+    const ci = getCourseIdentity(cObj);
+    const p = taskLocalParts(t);
+    const primary = courseFilter ? (t.title || ci.name) : ci.name;
+    const secondary = courseFilter
+      ? (t.author ? esc(t.author) + ' · ' : '')
+      : (t.author ? esc(t.author) + ' · ' : '') + esc(t.title) + ' · ';
+    return '<button class="choice" data-act="detail" data-v="' + esc(t.id) + '" style="--tint:' + ci.color + '">' +
+      tile(cObj) + '<span><bdi>' + esc(primary) + '</bdi><small>' +
+      secondary +
+      (isMaterial(t) ? materialKindLabel(t) + ' · محاضرات وشرح' : isGrade(t) ? gradeKindLabel(t) + ' · درجات' : (p.hasDate ? fullDate(p.day) + ' · ' + timeStr(p.time) : 'بدون موعد')) +
+      (!isNonDeadline(t) && isDone(t) ? ' · مكتملة' : '') + '</small></span></button>';
+  }).join('');
+}
+
+function searchDialog() {
+  show(
+    'search',
+    'البحث في المهام',
+    '<form class="secondary" id="lookup"><input type="search" dir="auto" name="q" aria-label="ابحث عن مهمة" placeholder="اكتب اسم المهمة أو المادة" value="' + esc(search) + '" autofocus><button class="control" type="submit">تصفية الجدول بالبحث</button></form><div id="results" class="choices"></div>'
+  );
+  const s = $('#lookup input');
+  const run = () => {
+    const q = s.value.trim().toLowerCase();
+    const list = [...semesterTasks()].sort((a, b) => Number(isDone(a)) - Number(isDone(b)) || byTime(a, b)).filter((t) => {
+      if (!q) return true;
+      const ci = getCourseIdentity(courseById(t.courseId));
+      return [t.title, ci.full, t.notes, typeLabel(t.type)].join(' ').toLowerCase().includes(q);
+    });
+    $('#results').innerHTML = smallTasks(list);
+  };
+  s.addEventListener('input', run);
+  run();
+  s.select();
+}
+
+function filterDialog() {
+  show(
+    'filter',
+    'تصفية المهام',
+    '<form class="secondary" id="filter">' +
+    courseSelectHTML(courseFilter, 'كل المواد') +
+    typeSelectHTML(typeFilter, 'كل الأنواع') +
+    '<label>تاريخ محدد<input type="date" name="day" min="1900-01-01" max="9999-12-31" value="' + esc(chosen) + '"></label>' +
+    '<label>كلمة البحث<input dir="auto" name="q" type="search" value="' + esc(search) + '" placeholder="عنوان أو وصف"></label>' +
+    '<div class="quick-filters-row">' +
+    '<button type="button" class="control ' + (weekOnly ? 'on' : '') + '" data-act="toggleWeek">خلال 7 أيام فقط</button>' +
+    '<button type="button" class="control ' + (examsOnly ? 'on' : '') + '" data-act="toggleExams">امتحانات وكويزات فقط</button>' +
+    '</div>' +
+    '<div class="actions"><button type="submit" class="primary">تطبيق</button>' + btn('clear', 'مسح الكل', '', 'control', 'all') + '</div></form>'
+  );
+}
+
+let pickCourseColor = REF_PALETTE[0];
+let pickCourseIcon = REF_ICONS[0];
+
+function coursesDialog() {
+  const courses = semesterCourses();
+  const tasks = semesterTasks();
+  const done = tasks.filter(isDone).length;
+
+  show(
+    'courses',
+    'المواد الدراسية',
+    '<div class="choices">' +
+    btn('course', 'كل المواد', '', 'choice ' + (!courseFilter ? 'selected' : ''), '') +
+    courses.map((c) => {
+      const ci = getCourseIdentity(c);
+      const cnt = tasks.filter((t) => t.courseId === c.id).length;
+      return '<div class="file-row" style="--tint:' + ci.color + '">' +
+        '<button type="button" class="file-row-left" data-act="course" data-v="' + esc(c.id) + '" style="justify-content:flex-start">' +
+        tile(c) + '<div style="text-align:right"><bdi style="font-weight:650">' + esc(c.name) + '</bdi>' +
+        '<div class="quiet" style="font-size:.8rem">' + (c.code ? esc(c.code) + ' · ' : '') + cnt + ' مهام</div></div></button>' +
+        ib('delCourse', 'trash', 'حذف المادة', c.id) + '</div>';
+    }).join('') +
+    '</div>' +
+    '<form id="addCourseForm" class="panel secondary"><h3>إضافة مادة جديدة</h3>' +
+    '<div class="fields"><label>اسم المادة<input name="cname" dir="auto" required placeholder="مثال: Programming I"></label>' +
+    '<label>الكود (اختياري)<input name="ccode" dir="ltr" placeholder="CS101"></label></div>' +
+    '<div class="between"><span class="quiet" style="font-size:.85rem">اللون:</span><div class="swatch-row">' +
+    REF_PALETTE.map((col) => '<button type="button" class="swatch-btn ' + (pickCourseColor === col ? 'selected' : '') + '" style="background:' + col + '" data-act="pickColor" data-v="' + col + '" aria-label="لون"></button>').join('') +
+    '</div></div>' +
+    '<div class="between"><span class="quiet" style="font-size:.85rem">الأيقونة:</span><div class="icon-pick">' +
+    REF_ICONS.map((ic) => '<button type="button" class="choice ' + (pickCourseIcon === ic ? 'selected' : '') + '" data-act="pickIcon" data-v="' + ic + '" aria-label="' + ic + '">' + icon(ic) + '</button>').join('') +
+    '</div></div>' +
+    '<button type="submit" class="primary">' + icon('plus') + 'حفظ المادة</button></form>' +
+    '<div class="panel">أنجزت ' + done + ' من ' + tasks.length + ' مهمة هذا الفصل.</div>'
+  );
+}
+
+function semestersDialog() {
+  const cur = activeSemester();
+  show(
+    'semesters',
+    'الفصول الدراسية',
+    '<div class="choices">' +
+    dbState.semesters.map((s) =>
+      '<div class="file-row"><button type="button" class="file-row-left" data-act="selectSem" data-v="' + esc(s.id) + '" style="justify-content:flex-start">' +
+      '<div style="text-align:right"><strong>' + esc(s.name) + '</strong><div class="quiet" style="font-size:.8rem">' +
+      (s.status === 'archived' ? 'مؤرشف' : 'نشط') + (cur?.id === s.id ? ' · المعروض حاليًا' : '') + '</div></div></button>' +
+      btn('archiveSem', s.status === 'archived' ? 'استعادة' : 'أرشفة', '', 'link', s.id) + '</div>'
+    ).join('') + '</div>' +
+    '<form id="addSemForm" class="inline-add"><input name="semName" dir="auto" required placeholder="إنشاء فصل جديد (مثال: ربيع 2027)..."><button type="submit" class="primary">' + icon('plus') + 'إنشاء</button></form>' +
+    btn('setting', 'فتح الإعدادات الكاملة', 'setting')
+  );
+}
+
+// =========================================================
+// MUTATIONS WITH PERSISTENCE & UNDO ROLLBACK
+// =========================================================
+async function completeTask(t) {
+  const prevStatus = t.status;
+  const nextStatus = isDone(t) ? 'todo' : 'done';
+  // Optimistic update
+  t.status = nextStatus;
+  if (nextStatus === 'done' && focusSession?.id === t.id) await setSession(null);
+  close();
+  render();
+  try {
+    const res = await api(`/api/tasks/${t.id}/update`, 'POST', { status: nextStatus });
+    Object.assign(t, res.task);
+    render();
+    if (nextStatus === 'done') playChime();
+    toast(nextStatus === 'done' ? 'تم إكمال المهمة' : 'عادت المهمة إلى الجدول', async () => {
+      try {
+        const rev = await api(`/api/tasks/${t.id}/update`, 'POST', { status: prevStatus });
+        Object.assign(t, rev.task);
+        render();
+      } catch {
+        toast('تعذّر التراجع عن الإكمال');
+      }
+    });
+  } catch (err) {
+    // Rollback on failure per prompt Section 04
+    t.status = prevStatus;
+    render();
+    toast('فشل حفظ التغيير: ' + err.message);
+  }
+}
+
+async function removeTask(t) {
+  if (focusSession?.id === t.id) await setSession(null);
+  try {
+    await api(`/api/tasks/${t.id}/delete`, 'POST', {});
+    dbState.tasks = dbState.tasks.filter((x) => x.id !== t.id);
+    close();
+    render();
+    toast('تم حذف المهمة');
+  } catch (err) {
+    toast('فشل الحذف: ' + err.message);
+  }
+}
+
+// =========================================================
+// FOCUS TIMER — EXACT SECTION 07 STATE MACHINE
+// =========================================================
+async function setSession(s) {
+  focusSession = s;
+  try { localStorage.setItem('msr.desktop.timer', JSON.stringify(s)); } catch {}
+  api('/api/settings', 'POST', { focusSession: s }).catch(() => {});
+}
+
+const remaining = () => focusSession
+  ? Math.max(0, focusSession.end ? Math.ceil((focusSession.end - Date.now()) / 1000) : focusSession.left)
+  : 0;
+
+const fmt = (s) => pad(Math.floor(s / 60)) + ':' + pad(s % 60);
+
+function timerPane(t, dur = 25) {
+  if (!t || isDone(t)) {
+    show('timer', 'التركيز', '<p class="quiet">لا توجد مهام نشطة. أضف مهمة لبدء جلسة تركيز.</p>' + btn('new', 'إضافة مهمة', 'plus', 'primary'));
+    return;
+  }
+  const started = focusSession && focusSession.id === t.id;
+  if (focusSession && !started && remaining() > 0) {
+    const curTask = byId(focusSession.id);
+    if (curTask && !isDone(curTask)) {
+      show(
+        'replace',
+        'جلسة قيد التنفيذ',
+        '<p>لديك جلسة تركيز على <bdi>' + esc(curTask.title) + '</bdi>. هل تريد إنهاءها والبدء في المهمة الجديدة؟</p>' +
+        '<div class="actions">' + btn('switch', 'تغيير المهمة', 'timer', 'primary', t.id) + btn('timer', 'العودة للجلسة') + '</div>'
+      );
+      return;
+    } else {
+      void setSession(null);
+    }
+  }
+  if (started) dur = Math.round(focusSession.total / 60);
+  const left = started ? remaining() : dur * 60;
+  const ended = started && left === 0;
+  const running = started && Boolean(focusSession.end) && left > 0;
+  const act = activeTasks();
+  const sel = '<label>المهمة<select name="focusItem" id="focusitem">' +
+    act.map((x) => '<option value="' + esc(x.id) + '" ' + (x.id === t.id ? 'selected' : '') + '>' + esc(x.title) + '</option>').join('') +
+    '</select></label>';
+
+  const controls = ended
+    ? btn('done', 'إكمال المهمة', 'check', 'primary', t.id) + btn('resettimer', 'جلسة جديدة', 'reset', 'control', t.id)
+    : btn(running ? 'pause' : 'run', running ? 'إيقاف مؤقت' : started ? 'متابعة' : 'ابدأ التركيز', running ? 'pause' : 'play', 'primary', t.id) +
+      (started ? btn('resettimer', 'إنهاء الجلسة', '', 'control', t.id) : '');
+
+  show(
+    'timer',
+    ended ? 'انتهت الجلسة' : 'جلسة تركيز',
+    (started ? '<h3 class="bigtitle"><bdi>' + esc(t.title) + '</bdi></h3>' : sel) +
+    '<div class="timer-ring">' + circle((100 * left) / (dur * 60), 'var(--accent)') + '<strong id="tick" dir="ltr" data-duration="' + dur + '">' + fmt(left) + '</strong></div>' +
+    (started
+      ? '<p class="quiet" style="text-align:center">' + (ended ? 'انتهى وقت التركيز. هل أنهيت المهمة؟' : running ? 'المؤقت مستمر حتى لو أغلقت هذه النافذة.' : 'الجلسة متوقفة مؤقتًا.') + '</p>'
+      : '<div class="timerpresets">' + [15, 25, 50].map((n) => btn('preset', n + ' دقيقة', '', 'choice ' + (n === dur ? 'selected' : ''), n)).join('') + '</div>') +
+    '<div class="actions">' + controls + '</div>'
+  );
+}
+
+async function runTimer(t) {
+  if (!t) return;
+  const secs = Number($('#tick')?.dataset.duration || 25) * 60;
+  const left = focusSession?.id === t.id ? remaining() : secs;
+  await setSession({ id: t.id, total: secs, left, end: Date.now() + left * 1000 });
+  nav();
+  timerPane(t);
+}
+
+function tick() {
+  if (!focusSession) return;
+  const linked = byId(focusSession.id);
+  if (!linked || isDone(linked)) {
+    void setSession(null);
+    nav();
+    return;
+  }
+  const val = remaining();
+  const txt = fmt(val);
+  if ($('#ticknav')) $('#ticknav').textContent = txt;
+  if ($('#tick')) {
+    $('#tick').textContent = txt;
+    const arc = $('.timer-ring .strokevalue');
+    if (arc) arc.setAttribute('stroke-dasharray', (100 * val) / focusSession.total + ' 100');
+  }
+  if (val === 0 && focusSession.end) {
+    void setSession({ ...focusSession, left: 0, end: null });
+    playChime();
+    if (popup === 'timer') timerPane(linked);
+    else toast('انتهت جلسة التركيز');
+  }
+}
+
+setInterval(tick, 1000);
+
+// Separate 20-second deadline refresh + visibility reconciliation
+let prevDay = today();
+let oldLate = 0;
+
+function refreshDeadlines() {
+  if (loadState !== 'ready') return;
+  const count = activeTasks().filter(late).length;
+  if (prevDay !== today() || count !== oldLate) {
+    prevDay = today();
+    oldLate = count;
+    render();
+    return;
+  }
+  $$('[data-diff]').forEach((el) => {
+    const t = byId(el.dataset.diff);
+    if (t) el.textContent = diffWords(t);
+  });
+}
+
+setInterval(refreshDeadlines, 20000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    tick();
+    refreshDeadlines();
+  }
+});
+
+// Poll native local reminder engine notifications & live Auto-Sync version
+let lastKnownSyncVersion = 0;
+
+setInterval(async () => {
+  try {
+    const res = await api('/api/desktop/notifications?consumer=ui');
+    for (const n of res.notifications || []) {
+      unreadDesktopAlerts++;
+      playChime();
+      nav();
+      toast(n.title + ' — ' + String(n.body || '').replace(/\n/g, ' · '));
+    }
+  } catch {}
+}, 12000);
+
+setInterval(async () => {
+  if (loadState !== 'ready') return;
+  try {
+    const v = await api('/api/sync/version');
+    if (lastKnownSyncVersion && v.syncVersion > lastKnownSyncVersion) {
+      lastKnownSyncVersion = v.syncVersion;
+      await syncFromServer();
+      render();
+      if (popup === 'autosync') autoSyncDialog();
+    } else if (!lastKnownSyncVersion) {
+      lastKnownSyncVersion = v.syncVersion || 1;
+    }
+  } catch {}
+}, 4000);
+
+// =========================================================
+// AUTO-SYNC HUB DIALOG (MICROSOFT TEAMS + WHATSAPP + TELEGRAM)
+// =========================================================
+function autoSyncDialog() {
+  const s = dbState.settings;
+  const sys = dbState.system || {};
+  const waGroups = Array.isArray(s.monitoredWhatsAppGroups) ? s.monitoredWhatsAppGroups : [];
+  const lastSyncTxt = s.lastSyncAt
+    ? new Date(s.lastSyncAt).toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' })
+    : 'لم تتم مزامنة بعد';
+
+  show(
+    'autosync',
+    'السحب التلقائي (Teams وواتساب وتليجرام)',
+    '<div class="panel secondary">' +
+    '<div class="between"><strong>1. إضافة المتصفح لـ Microsoft Teams و WhatsApp Web</strong><span class="good" style="font-size:.82rem">مربوطة جاهزة ✓</span></div>' +
+    '<p class="quiet">تسحب موادك، منشورات الدكاترة، الواجبات، الامتحانات، ملفات PDF، وحالة التسليم تلقائيًا لبرنامج مسار بدون كتابة يدوية وبدون حفظ كلمة مرور الجامعة.</p>' +
+    '<ol class="quiet" style="margin:0;padding-inline-start:18px;display:flex;flex-direction:column;gap:5px">' +
+    '<li>افتح <bdi dir="ltr">edge://extensions</bdi> أو <bdi dir="ltr">chrome://extensions</bdi> وفعّل <strong>Developer mode</strong>.</li>' +
+    '<li>اضغط <strong>Load unpacked</strong> واختر مجلد الإضافة الجاهز مباشرة:<br><bdi dir="ltr" style="color:var(--accent);font-size:.82rem">' + esc(sys.extensionDir || 'D:\\gemini\\Masar\\extension') + '</bdi></li>' +
+    '<li>افتح <strong>Microsoft Teams</strong> واضغط أيقونة الإضافة لتأكيد موادك مرة واحدة — بعدها أي بوست أو واجب جديد يتسحب تلقائيًا!</li>' +
+    '</ol>' +
+    '<div class="actions">' +
+    btn('openExtFolder', 'فتح مجلد الإضافة الجاهزة', 'external', 'primary') +
+    btn('downloadExtZip', 'تحميل الإضافة (.zip)', 'download', 'control') +
+    '</div>' +
+    '<div class="actions">' +
+    '<a class="control" style="text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:7px" href="https://teams.microsoft.com" target="_blank" rel="noopener noreferrer">' + icon('external') + 'فتح Teams</a>' +
+    '<a class="control" style="text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:7px" href="https://web.whatsapp.com" target="_blank" rel="noopener noreferrer">' + icon('external') + 'فتح WhatsApp Web</a>' +
+    '</div>' +
+    '<div class="quiet" style="font-size:.82rem">آخر سحب تلقائي: <strong>' + esc(lastSyncTxt) + '</strong></div>' +
+    '</div>' +
+
+    '<div class="panel secondary">' +
+    '<h3>2. جروبات واتساب المراقَبة تلقائيًا (Anti-Ban)</h3>' +
+    '<p class="quiet">أضف أسماء جروبات الكلية أو الدفعة ليقرأها مسار تلقائيًا أثناء فتح WhatsApp Web ويستخرج منها المواعيد فقط ويتجاهل الدردشة العادية:</p>' +
+    (waGroups.length
+      ? '<div class="req-list">' + waGroups.map((g) =>
+          '<div class="file-row"><span style="font-size:.9rem"><bdi>' + esc(g) + '</bdi></span>' + ib('delWaGroup', 'close', 'حذف الجروب', g) + '</div>'
+        ).join('') + '</div>'
+      : '<p class="quiet" style="font-size:.84rem">لم تضف جروبات بعد.</p>') +
+    '<form id="addWaGroupForm" class="inline-add"><input name="waGroup" dir="auto" required placeholder="اسم الجروب كما يظهر في واتساب..."><button type="submit" class="control">' + icon('plus') + 'إضافة</button></form>' +
+    '</div>' +
+
+    '<div class="panel secondary">' +
+    '<h3>3. السحب التلقائي من الموبايل عبر بوت تليجرام (يعمل على جهازك بدون سيرفر!)</h3>' +
+    '<p class="quiet">ضع توكن بوتك من <bdi dir="ltr">@BotFather</bdi> هنا، ثم أرسل <bdi dir="ltr">/start</bdi> للبوت، وبعدها أي رسالة تحوّلها من واتساب الموبايل للبوت هتتضاف تلقائيًا لجدول مسار على جهازك!</p>' +
+    '<form id="quickTgForm" class="secondary">' +
+    '<label>Telegram Bot Token<input name="telegramBotToken" type="password" dir="ltr" value="' + esc(s.telegramBotToken || '') + '" placeholder="123456:ABC..."></label>' +
+    '<label>Gemini API Key (اختياري لدقة استخراج أعلى مع Teams)<input name="geminiApiKey" type="password" dir="ltr" value="' + esc(s.geminiApiKey || '') + '" placeholder="AIzaSy..."></label>' +
+    '<div class="actions"><button type="submit" class="primary">حفظ وتفعيل السحب التلقائي</button>' + btn('setting', 'باقي الإعدادات', 'setting') + '</div>' +
+    '</form></div>'
+  );
+}
+
+// =========================================================
+// SETTINGS DIALOG (DENSITY, THEME, DESKTOP TRAY, STARTUP, AI, TELEGRAM, BACKUP)
+// =========================================================
+function parseFirebaseConfigInput(rawText) {
+  const txt = String(rawText || '').trim();
+  if (!txt) return null;
+  try {
+    const direct = JSON.parse(txt);
+    if (direct && direct.apiKey && direct.projectId) return direct;
+  } catch {}
+  const keys = ['apiKey', 'authDomain', 'projectId', 'storageBucket', 'messagingSenderId', 'appId'];
+  const out = {};
+  for (const k of keys) {
+    const m = txt.match(new RegExp(k + '\\s*["\']?\\s*[:=]\\s*["\']([^"\']+)["\']', 'i'));
+    if (m) out[k] = m[1].trim();
+  }
+  return (out.apiKey && out.projectId) ? out : null;
+}
+
+function cloudSyncDialog() {
+  const s = dbState.settings || {};
+  const sys = dbState.system || {};
+  const cfg = (s.firebaseConfig && s.firebaseConfig.projectId) ? s.firebaseConfig : null;
+  const connected = Boolean(s.cloudConnected);
+  const hostUrl = String(s.firebaseHostingUrl || (cfg ? ('https://' + cfg.projectId + '.web.app') : '')).trim();
+  const locVer = sys.localVersion || { version: '3.5.0', build: '', changes: [] };
+  const chk = sys.webVersionCheck || null;
+  const webVerLabel = chk?.web?.version
+    ? (/^\d/.test(chk.web.version) ? 'v' + chk.web.version : chk.web.version)
+    : (chk?.status === 'error' ? 'تعذر الاتصال' : 'لم يُفحص بعد');
+  const isUpToDate = chk?.status === 'up_to_date';
+  const isOutdated = chk?.status === 'outdated';
+  const statusBadge = isUpToDate
+    ? '<span class="ver-badge-ok">محدّث ومطابق ✓</span>'
+    : isOutdated
+      ? '<span class="ver-badge-old">يحتاج تحديث على الويب ⚠️</span>'
+      : '<span class="quiet" style="font-size:.82rem">' + esc(chk?.error || 'اضغط فحص الإصدار') + '</span>';
+  const autoDeployOn = s.autoDeployWeb !== false;
+
+  let magicLink = '';
+  if (hostUrl && cfg) {
+    try {
+      const b64 = btoa(JSON.stringify(cfg));
+      magicLink = hostUrl.replace(/\/+$/, '') + '/#cfg=' + encodeURIComponent(b64);
+    } catch {}
+  }
+
+  show(
+    'cloud',
+    'تطبيق الموبايل والمزامنة السحابية',
+    '<div class="panel secondary">' +
+    '<div class="between"><strong>مقارنة الإصدار والنشر المباشر على الويب</strong>' + statusBadge + '</div>' +
+    '<div class="ver-grid">' +
+    '<div class="ver-box"><small>إصدار الكمبيوتر (الجهاز)</small><strong dir="ltr">v' + esc(locVer.version) + '</strong><small dir="ltr">' + esc(locVer.build || '') + '</small></div>' +
+    '<div class="ver-box"><small>إصدار الويب / الموبايل</small><strong dir="ltr">' + esc(webVerLabel) + '</strong><small dir="ltr">' + esc(chk?.web?.build || (hostUrl ? hostUrl.replace(/^https?:\/\//, '') : '')) + '</small></div>' +
+    '</div>' +
+    (isOutdated && (locVer.changes || []).length
+      ? '<div><strong style="font-size:.83rem">الجديد الموجود على الكمبيوتر ولم يُرفع للموبايل بعد:</strong><ul class="ver-changes">' +
+        locVer.changes.map((c) => '<li>' + esc(c) + '</li>').join('') + '</ul></div>'
+      : (isUpToDate ? '<p class="good" style="font-size:.83rem">الكمبيوتر وموقع الموبايل (' + esc(hostUrl) + ') يعملان على نفس الإصدار تماماً ✓</p>' : '')) +
+    '<div class="setting-row"><div><strong>رفع تلقائي للويب عند تحديث الكمبيوتر</strong><small>يرفع التحديث تلقائياً بمجرد توفر جلسة جوجل النشطة</small></div>' +
+    btn('toggleAutoDeployWeb', autoDeployOn ? 'مفعّل' : 'متوقف', '', 'control pill-toggle ' + (autoDeployOn ? 'on' : '')) + '</div>' +
+    (s.lastWebDeployAt ? '<p class="quiet" style="font-size:.8rem">آخر نشر على الويب: ' + new Date(s.lastWebDeployAt).toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }) + '</p>' : '') +
+    '<div class="actions">' +
+    (cfg ? btn('deployWebNow', isOutdated ? 'نشر التحديث على الويب الآن (ثانيتين)' : 'إعادة نشر نسخة الويب الآن', 'bolt', isOutdated ? 'primary' : 'control') : '') +
+    btn('checkWebVersion', 'فحص الإصدار الآن', 'reset', 'control') +
+    '</div></div>' +
+
+    '<div class="panel secondary">' +
+    '<div class="between"><strong>حالة الربط مع Firebase (جوجل)</strong><span class="' + (connected ? 'good' : 'quiet') + '" style="font-size:.84rem">' +
+    (connected ? 'متصل ✓ (' + esc(s.firebaseEmail || 'Google') + ')' : 'غير مربوط بعد') + '</span></div>' +
+    (s.lastCloudSyncAt ? '<p class="quiet" style="font-size:.82rem">آخر مزامنة للبيانات: ' + new Date(s.lastCloudSyncAt).toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' }) + '</p>' : '') +
+    (s.lastCloudSyncError ? '<p class="warn" style="font-size:.82rem">' + esc(s.lastCloudSyncError) + '</p>' : '') +
+    '<div class="actions">' +
+    (cfg
+      ? (connected
+        ? btn('cloudSyncNow', 'مزامنة البيانات الآن', 'reset', 'primary') + btn('cloudDisconnect', 'فصل الحساب', '', 'control warn')
+        : btn('cloudGoogleLogin', 'تسجيل الدخول بحساب جوجل وبدء المزامنة', 'bolt', 'primary'))
+      : '<p class="quiet" style="font-size:.84rem">الصق إعدادات Firebase بالأسفل أولاً ثم اضغط تسجيل الدخول بجوجل.</p>') +
+    '</div></div>' +
+
+    '<div class="panel secondary">' +
+    '<h3>رابط تطبيق الموبايل (Firebase Hosting)</h3>' +
+    '<p class="quiet" style="font-size:.83rem;line-height:1.6">رابط موبايلك المباشر: ' + (hostUrl ? '<a href="' + esc(hostUrl) + '" target="_blank" dir="ltr" style="color:var(--accent)">' + esc(hostUrl) + '</a>' : 'غير مضبوط') + '. افتحه من كروم على الموبايل واضغط <b>إضافة إلى الشاشة الرئيسية</b> — وأي تحديث جديد على الكمبيوتر يمكنك رفعه بضغطة واحدة من الزر بالأعلى بدون Cloud Shell!</p>' +
+    '<div class="actions">' +
+    (magicLink ? btn('copyMagicLink', 'نسخ رابط الموبايل السريع', 'clip', 'control', magicLink) : '') +
+    btn('openMobileFolder', 'فتح مجلد تطبيق الموبايل', 'external', 'control') +
+    '</div></div>' +
+
+    '<details class="panel"><summary style="cursor:pointer;font-weight:650">إعدادات مشروع Firebase (مضبوطة مسبقاً)</summary>' +
+    '<form id="desktopFbForm" class="secondary" style="margin-top:12px">' +
+    '<textarea name="fbConfigText" dir="ltr" rows="5" placeholder="const firebaseConfig = { apiKey: &quot;...&quot;, authDomain: &quot;...&quot;, projectId: &quot;...&quot; };">' + esc(cfg ? JSON.stringify(cfg, null, 2) : '') + '</textarea>' +
+    '<label>رابط موقع الموبايل (Firebase Hosting)<input name="hostingUrl" dir="ltr" type="url" value="' + esc(hostUrl) + '" placeholder="https://masar-c074a.web.app"></label>' +
+    '<div class="actions"><button type="submit" class="primary">' + icon('check') + 'حفظ إعدادات السحابة</button>' +
+    btn('copyFirestoreRules', 'نسخ قواعد أمان Firestore', 'file') + '</div></form></details>'
+  );
+}
+
+let pdfImportDraft = { fileId: '', fileName: '', exams: [], tracks: [], filterMode: 'mine', trackFilter: '', hasText: true, engine: '' };
+
+function getVisiblePdfEntries() {
+  const d = pdfImportDraft;
+  return (d.exams || []).map((ex, idx) => ({ ex, idx })).filter(({ ex }) => {
+    if (d.filterMode === 'mine') return Boolean(ex.matchedCourseId);
+    if (d.filterMode === 'track' && d.trackFilter) return String(ex.track || '') === d.trackFilter;
+    return true;
+  });
+}
+
+function pdfScheduleDialog() {
+  const courses = semesterCourses();
+  const d = pdfImportDraft;
+  const rows = d.exams || [];
+  const mineCount = rows.filter((e) => Boolean(e.matchedCourseId)).length;
+  const visibleEntries = getVisiblePdfEntries();
+  const selectedCount = rows.filter((e) => e.selected).length;
+  const hasAnyRoom = rows.some((e) => Boolean((e.building || '').trim() || (e.room || '').trim()));
+  const lastPdf = dbState.system?.lastSchedulePdf || null;
+  const sortedTracks = [...(d.tracks || [])].sort((a, b) => {
+    const na = Number((String(a).match(/\d+/) || [999])[0]);
+    const nb = Number((String(b).match(/\d+/) || [999])[0]);
+    return na !== nb ? na - nb : String(a).localeCompare(String(b));
+  });
+
+  const uploadBox = '<div class="panel secondary">' +
+    '<p class="quiet" style="font-size:.84rem;line-height:1.6">ارفع ملف <strong>جدول الفاينال (PDF)</strong> — مسار يقرأ الجداول العادية والمصفوفية (مثل Term 1 / Term 3) تلقائياً، يطابق موادك، ويستخرج <b>المادة، التاريخ، الساعة، والمبنى/القاعة</b> مع إرفاق الـ PDF للمعاينة.</p>' +
+    '<label class="upload-label" style="width:100%;min-height:46px;justify-content:center;font-weight:650">' + icon('file') + (d.fileName ? 'تغيير ملف PDF (' + esc(d.fileName) + ')' : 'اختيار ورفع ملف جدول الامتحانات (PDF)') +
+    '<input type="file" id="schedulePdfInput" accept=".pdf,application/pdf"></label>' +
+    '<div class="actions" style="flex-wrap:wrap;gap:8px">' +
+    (!d.fileName && lastPdf?.fileId
+      ? btn('reparseLastSchedulePdf', 'إعادة قراءة آخر ملف مرفوع (' + lastPdf.fileName + ')', 'reset', 'primary', lastPdf.fileId)
+      : '') +
+    (d.fileId ? btn('previewLocal', 'معاينة ملف الـ PDF', 'external', 'control', d.fileId) : '') +
+    '</div>' +
+    (d.engine ? '<div class="quiet" style="font-size:.78rem">تم التحليل عبر: <b>' + esc(d.engine) + '</b>' + (d.fileName ? ' · الملف: ' + esc(d.fileName) : '') + '</div>' : '') +
+    '</div>';
+
+  const filterBar = rows.length
+    ? '<div class="quick-filters-row" style="flex-wrap:wrap;gap:6px">' +
+      (mineCount > 0 ? '<button type="button" class="control ' + (d.filterMode === 'mine' ? 'on' : '') + '" data-act="pdfFilterMine">موادي فقط (' + mineCount + ')</button>' : '') +
+      sortedTracks.slice(0, 6).map((tr) => {
+        const cnt = rows.filter((e) => String(e.track || '') === tr).length;
+        const active = d.filterMode === 'track' && d.trackFilter === tr;
+        return '<button type="button" class="control ' + (active ? 'on' : '') + '" data-act="pdfFilterTrack" data-v="' + esc(tr) + '">' + esc(tr) + ' (' + cnt + ')</button>';
+      }).join('') +
+      '<button type="button" class="control ' + (d.filterMode === 'all' ? 'on' : '') + '" data-act="pdfFilterAll">كل الجدول (' + rows.length + ')</button>' +
+      '</div>'
+    : '';
+
+  const noRoomsNote = rows.length && !hasAnyRoom
+    ? '<div class="quiet" style="font-size:.8rem;background:rgba(134,173,255,.08);border:1px solid rgba(134,173,255,.22);border-radius:10px;padding:8px 12px;line-height:1.55">ملاحظة: هذا الجدول المبدئي لا يحتوي على أرقام المباني أو القاعات — يمكنك تركها فارغة أو إضافتها لاحقاً، وعند نزول جدول القاعات النهائي أعد رفعه وسيتم تحديث القاعات تلقائياً بدون تكرار.</div>'
+    : '';
+
+  const bodyHTML = rows.length
+    ? '<form id="importPdfExamsForm" class="secondary">' +
+      '<div class="between" style="flex-wrap:wrap;gap:8px">' +
+      '<span style="font-size:.86rem">تم استخراج <strong>' + rows.length + '</strong> امتحان (المختار: <b>' + selectedCount + '</b> · المعروض: <b>' + visibleEntries.length + '</b>)</span>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+      btn('pdfSelectAll', 'تحديد/إلغاء المعروض', '', 'link') +
+      btn('pdfAddRow', '+ صف يدوي', '', 'link') +
+      '</div></div>' +
+      filterBar +
+      noRoomsNote +
+      '<div class="actions"><button type="submit" class="primary">' + icon('check') + 'إضافة الامتحانات المحددة للجدول (' + selectedCount + ') وتفعيل التنبيهات</button></div>' +
+      '<div class="secondary" id="pdfExamsList">' +
+      (visibleEntries.length
+        ? visibleEntries.map(({ ex, idx }) =>
+          '<div class="pdf-exam-row" data-pdf-idx="' + idx + '">' +
+          '<div class="between" style="flex-wrap:wrap;gap:6px"><label style="display:flex;align-items:center;gap:8px;font-weight:650;font-size:.86rem;cursor:pointer">' +
+          '<input type="checkbox" class="px-sel" ' + (ex.selected ? 'checked' : '') + ' style="width:18px;height:18px;accent-color:var(--brand)">' +
+          '<span>' + esc(ex.courseName || ex.title || 'امتحان') + (ex.courseCode ? ' (' + esc(ex.courseCode) + ')' : '') + '</span></label>' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+          (ex.track ? '<span class="quiet" style="font-size:.72rem;border:1px solid var(--line);border-radius:999px;padding:2px 8px">' + esc(ex.track) + '</span>' : '') +
+          (ex.matchedCourseId ? '<span class="ver-badge-ok" style="font-size:.72rem">مطابق لمادتك ✓</span>' : '') +
+          ib('pdfDelRow', 'trash', 'حذف الصف', String(idx)) + '</div></div>' +
+          '<div class="pdf-exam-grid">' +
+          '<label>عنوان الامتحان<input class="px-title" dir="auto" value="' + esc(ex.title || '') + '"></label>' +
+          '<label>المادة<select class="px-crs"><option value="">— عام —</option>' +
+          courses.map((c) => '<option value="' + esc(c.id) + '" ' + (ex.matchedCourseId === c.id ? 'selected' : '') + '>' + esc(c.name) + '</option>').join('') +
+          '</select></label>' +
+          '<label>التاريخ<input class="px-date" type="date" value="' + esc(ex.date || '') + '"></label>' +
+          '<label>من الساعة<input class="px-start" dir="ltr" type="time" value="' + esc(ex.startTime || '09:00') + '"></label>' +
+          '<label>إلى الساعة<input class="px-end" dir="ltr" type="time" value="' + esc(ex.endTime || '') + '"></label>' +
+          '<label>المبنى<input class="px-bldg" dir="auto" value="' + esc(ex.building || '') + '" placeholder="مثال: Building A"></label>' +
+          '<label>القاعة / المدرج<input class="px-room" dir="auto" value="' + esc(ex.room || '') + '" placeholder="مثال: Hall 3"></label>' +
+          '</div></div>'
+        ).join('')
+        : '<div class="panel"><p class="quiet" style="font-size:.86rem">لا توجد امتحانات ضمن هذا الفلتر — اضغط «كل الجدول» أو اختر فرقة أخرى.</p></div>') +
+      '</div>' +
+      (visibleEntries.length > 3 ? '<div class="actions"><button type="submit" class="primary">' + icon('check') + 'إضافة الامتحانات المحددة للجدول (' + selectedCount + ') وتفعيل التنبيهات</button></div>' : '') +
+      '</form>'
+    : (d.fileName
+      ? '<div class="panel secondary"><p class="quiet" style="font-size:.86rem">' +
+        (!d.hasText
+          ? 'هذا الملف يبدو مصوراً (Scan بدون نص قابل للقراءة). يمكنك إضافة Gemini API Key في الإعدادات ليقرأ الصور تلقائياً، أو أضف الامتحانات بالأسفل مع إرفاق الـ PDF:'
+          : 'لم يتم العثور على صفوف واضحة تلقائياً — يمكنك إضافة الصفوف يدوياً أو تعديلها:') +
+        '</p>' + btn('pdfAddRow', '+ إضافة امتحان يدوي مع إرفاق الـ PDF', 'plus', 'control') + '</div>'
+      : '');
+
+  show('pdfSchedule', 'استيراد جدول الفاينال من PDF', uploadBox + bodyHTML);
+  dlg.className = 'preview-modal';
+}
+
+function readPdfDraftFromDOM() {
+  $$('#pdfExamsList .pdf-exam-row').forEach((row) => {
+    const idx = Number(row.dataset.pdfIdx);
+    const ex = pdfImportDraft.exams[idx];
+    if (!ex) return;
+    ex.selected = row.querySelector('.px-sel')?.checked !== false;
+    ex.title = row.querySelector('.px-title')?.value?.trim() || ex.title;
+    ex.matchedCourseId = row.querySelector('.px-crs')?.value || '';
+    ex.date = row.querySelector('.px-date')?.value || '';
+    ex.startTime = row.querySelector('.px-start')?.value || '09:00';
+    ex.endTime = row.querySelector('.px-end')?.value || '';
+    ex.building = row.querySelector('.px-bldg')?.value?.trim() || '';
+    ex.room = row.querySelector('.px-room')?.value?.trim() || '';
+  });
+}
+
+let draftReminderRules = null;
+
+function reminderRulesDialog(useDraft = false) {
+  if (!useDraft || !draftReminderRules) {
+    draftReminderRules = JSON.parse(JSON.stringify(getReminderRules()));
+  }
+  const r = draftReminderRules;
+  const hourChoices = [
+    [48, 'كل يومين (48 س)'],
+    [24, 'مرة كل يوم (24 س)'],
+    [12, 'مرتين يومياً (كل 12 س)'],
+    [8, '3 مرات يومياً (كل 8 س)'],
+    [6, 'كل 6 ساعات'],
+    [4, 'كل 4 ساعات'],
+    [3, 'كل 3 ساعات'],
+    [2, 'كل ساعتين'],
+    [1, 'كل ساعة']
+  ];
+  const finalChoices = [
+    [180, 'قبل 3 ساعات'],
+    [60, 'قبل ساعة'],
+    [30, 'قبل 30 دقيقة'],
+    [15, 'قبل 15 دقيقة'],
+    [0, 'عند الموعد بالظبط']
+  ];
+
+  show(
+    'reminderRules',
+    'تخصيص جدول التنبيهات',
+    '<div class="rule-summary"><strong>ملخص جدولك الحالي:</strong><br>' + esc(summarizeReminderRules(r)) + '</div>' +
+    '<form id="reminderRulesForm" class="secondary">' +
+    '<div class="setting-row"><div><strong>تفعيل التنبيهات المجدولة</strong><small>تُطبّق تلقائياً على الكمبيوتر والموبايل وتليجرام</small></div>' +
+    '<input type="checkbox" id="rulesMasterToggle" ' + (r.enabled ? 'checked' : '') + ' style="width:20px;height:20px;accent-color:var(--good)"></div>' +
+    '<div class="between"><h3>مراحل التذكير قبل الموعد</h3>' + btn('addRuleStage', '+ مرحلة جديدة', '', 'link') + '</div>' +
+    '<div class="secondary" id="ruleStagesList">' +
+    (r.stages || []).map((st, idx) =>
+      '<div class="rule-row" data-stage-idx="' + idx + '">' +
+      '<input type="checkbox" class="st-en" ' + (st.enabled ? 'checked' : '') + ' title="تفعيل المرحلة">' +
+      '<label>قبل الموعد بـ (أيام)<input type="number" class="st-days" min="1" max="30" step="1" value="' + esc(st.withinDays) + '"></label>' +
+      '<label>التكرار<select class="st-hrs">' +
+      hourChoices.map(([val, lbl]) => '<option value="' + val + '" ' + (Number(st.everyHours) === val ? 'selected' : '') + '>' + lbl + '</option>').join('') +
+      '</select></label>' +
+      ib('delRuleStage', 'trash', 'حذف المرحلة', String(idx)) +
+      '</div>'
+    ).join('') +
+    '</div>' +
+    '<div class="secondary"><h3>التنبيه العاجل قبل التسليم/الامتحان</h3><div class="quick-filters-row">' +
+    finalChoices.map(([m, lbl]) => {
+      const on = (r.finalMinutes || []).includes(m);
+      return '<button type="button" class="control ' + (on ? 'on' : '') + '" data-act="toggleFinalMin" data-v="' + m + '">' + lbl + '</button>';
+    }).join('') +
+    '</div></div>' +
+    '<div class="actions"><button type="submit" class="primary">' + icon('check') + 'حفظ جدول التنبيهات</button>' +
+    btn('resetRuleStages', 'استعادة الافتراضي', 'reset') + '</div></form>'
+  );
+}
+
+function readDraftRulesFromDOM() {
+  if (!draftReminderRules) draftReminderRules = JSON.parse(JSON.stringify(getReminderRules()));
+  const master = $('#rulesMasterToggle');
+  if (master) draftReminderRules.enabled = master.checked;
+  const rows = $$('#ruleStagesList .rule-row');
+  if (rows.length) {
+    draftReminderRules.stages = rows.map((row, idx) => {
+      const en = row.querySelector('.st-en')?.checked !== false;
+      const daysVal = Math.max(1, Math.min(30, Number(row.querySelector('.st-days')?.value || 1)));
+      const hrsVal = Math.max(1, Math.min(168, Number(row.querySelector('.st-hrs')?.value || 24)));
+      const lbl = daysVal === 1 ? 'في نفس اليوم (آخر 24 ساعة)' : ('قبل الموعد بـ ' + daysVal + ' يوم');
+      return { id: draftReminderRules.stages[idx]?.id || ('st_' + Date.now() + '_' + idx), label: lbl, withinDays: daysVal, everyHours: hrsVal, enabled: en };
+    });
+  }
+  return draftReminderRules;
+}
+
+function settingsDialog() {
+  const s = dbState.settings;
+  const sys = dbState.system || {};
+  const isLight = s.theme === 'light';
+
+  show(
+    'setting',
+    'الإعدادات',
+    '<div class="panel secondary">' +
+    '<div class="between"><strong>تطبيق الموبايل والمزامنة السحابية (Google / Firebase)</strong><span class="' + (s.cloudConnected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.cloudConnected ? 'متصل ✓' : 'جاهز للإعداد') + '</span></div>' +
+    '<p class="quiet">إصدار الكمبيوتر: <bdi dir="ltr">v' + esc(sys.localVersion?.version || '3.5.0') + '</bdi> · إصدار الويب: <bdi dir="ltr">' + esc(sys.webVersionCheck?.web?.version ? (/^\d/.test(sys.webVersionCheck.web.version) ? 'v' + sys.webVersionCheck.web.version : sys.webVersionCheck.web.version) : 'اضغط للفحص') + '</bdi>' +
+    (sys.webVersionCheck?.status === 'outdated' ? ' <span class="ver-badge-old">يحتاج نشر ⚠️</span>' : (sys.webVersionCheck?.status === 'up_to_date' ? ' <span class="ver-badge-ok">مطابق ✓</span>' : '')) + '</p>' +
+    '<div class="actions">' +
+    btn('cloudSync', 'مقارنة الإصدار والنشر على الويب', 'bolt', 'primary') +
+    (sys.webVersionCheck?.status === 'outdated' ? btn('deployWebNow', 'نشر الآن', 'download', 'control') : '') +
+    '</div></div>' +
+
+    '<div class="panel secondary">' +
+    '<div class="between"><strong>السحب التلقائي (Teams · واتساب · تليجرام)</strong><span class="good" style="font-size:.82rem">جاهز</span></div>' +
+    '<p class="quiet">اربط إضافة المتصفح أو بوت تليجرام لسحب موادك ومواعيدك وملفاتك تلقائيًا بدون كتابة يدوية.</p>' +
+    btn('autosync', 'إعداد السحب التلقائي وفتح مجلد الإضافة', 'bolt', 'control') +
+    '</div>' +
+
+    '<div class="secondary"><h3>كثافة الجدول</h3><div class="actions">' +
+    btn('density', 'مريحة', !compact ? 'check' : '', !compact ? 'primary' : 'control', '0') +
+    btn('density', 'مضغوطة', compact ? 'check' : '', compact ? 'primary' : 'control', '1') +
+    '</div></div>' +
+
+    '<div class="secondary"><h3>المظهر</h3><div class="actions">' +
+    btn('theme', 'داكن', !isLight ? 'check' : '', !isLight ? 'primary' : 'control', 'dark') +
+    btn('theme', 'فاتح', isLight ? 'check' : '', isLight ? 'primary' : 'control', 'light') +
+    '</div></div>' +
+
+    '<div class="secondary"><h3>البرنامج والتنبيهات على الجهاز</h3>' +
+    '<div class="setting-row"><div><strong>إشعارات الويندوز (System Tray)</strong><small>تعمل في الخلفية حتى عند إغلاق النافذة</small></div>' +
+    btn('toggleSetting', s.desktopNotificationsEnabled ? 'مفعّلة' : 'متوقفة', '', 'control pill-toggle ' + (s.desktopNotificationsEnabled ? 'on' : ''), 'desktopNotificationsEnabled') + '</div>' +
+    '<div class="setting-row"><div><strong>صوت التنبيه داخل البرنامج</strong><small>نغمة خفيفة عند التذكير وانتهاء التركيز</small></div>' +
+    btn('toggleSetting', s.soundEnabled ? 'مفعّل' : 'صامت', '', 'control pill-toggle ' + (s.soundEnabled ? 'on' : ''), 'soundEnabled') + '</div>' +
+    '<div class="setting-row"><div><strong>تشغيل تلقائي مع الويندوز</strong><small>يبدأ مسار بجانب الساعة تلقائيًا عند فتح الجهاز</small></div>' +
+    btn('toggleStartup', sys.startupEnabled ? 'مفعّل' : 'إيقاف', '', 'control pill-toggle ' + (sys.startupEnabled ? 'on' : '')) + '</div>' +
+    '<div class="setting-row"><div><strong>جدول تكرار التنبيهات المخصص</strong><small>' + esc(summarizeReminderRules(getReminderRules())) + '</small></div>' +
+    btn('reminderRules', 'تخصيص', 'clock', 'control pill-toggle on') + '</div>' +
+    '<div class="actions">' + btn('testAlert', 'اختبار تنبيه الآن', 'bell') + btn('createShortcut', 'اختصار على سطح المكتب', 'plus') + '</div>' +
+    '</div>' +
+
+    '<div class="secondary"><h3>الفصول الدراسية والمواد</h3><div class="actions">' +
+    btn('semesters', 'إدارة الفصول', 'calendar') + btn('courses', 'إدارة المواد', 'courses') +
+    '</div></div>' +
+
+    '<details class="panel"><summary style="cursor:pointer;font-weight:650">الذكاء الاصطناعي (Gemini) وبوت تليجرام (اختياري)</summary>' +
+    '<form id="integrationsForm" class="secondary" style="margin-top:14px">' +
+    '<label>Gemini API Key (اختياري للاستخراج الأذكى)<input name="geminiApiKey" type="password" dir="ltr" value="' + esc(s.geminiApiKey || '') + '" placeholder="AIzaSy..."></label>' +
+    '<label>Telegram Bot Token<input name="telegramBotToken" type="password" dir="ltr" value="' + esc(s.telegramBotToken || '') + '" placeholder="123456:ABC..."></label>' +
+    '<label>Telegram Chat ID<input name="telegramChatId" dir="ltr" value="' + esc(s.telegramChatId || '') + '" placeholder="123456789"></label>' +
+    '<div class="actions"><button type="submit" class="primary">حفظ الإعدادات</button>' + btn('testTelegram', 'اختبار تليجرام', 'bell') + '</div>' +
+    '</form></details>' +
+
+    '<div class="secondary"><h3>التصدير والنسخ الاحتياطي</h3>' +
+    '<div class="actions">' +
+    btn('export', 'تصدير التقويم .ics', 'download') +
+    btn('backupExport', 'نسخة احتياطية JSON', 'file') +
+    '</div>' +
+    '<label class="upload-label" style="width:100%;min-height:43px">' + icon('reset') + 'استعادة نسخة احتياطية (.json)<input type="file" id="backupImportInput" accept=".json"></label>' +
+    '</div>'
+  );
+}
+
+// =========================================================
+// ACTION ROUTER
+// =========================================================
+function go() {
+  close();
+  screen = 'agenda';
+  folded.clear();
+  render(true);
+}
+
+async function action(a, v) {
+  const t = byId(v);
+  switch (a) {
+    case 'home':
+    case 'agenda':
+      clearAll();
+      month = mon();
+      tabState = 'active';
+      go();
+      break;
+    case 'calendar':
+      close();
+      clearAll();
+      tabState = 'active';
+      screen = 'calendar';
+      month = mon();
+      render(true);
+      break;
+    case 'materials':
+      close();
+      chosen = '';
+      typeFilter = '';
+      weekOnly = false;
+      examsOnly = false;
+      screen = 'materials';
+      folded.clear();
+      render(true);
+      break;
+    case 'matKind':
+      matKindFilter = v || 'all';
+      render();
+      break;
+    case 'grades':
+      close();
+      chosen = '';
+      typeFilter = '';
+      weekOnly = false;
+      examsOnly = false;
+      screen = 'grades';
+      folded.clear();
+      render(true);
+      break;
+    case 'gradeKind':
+      gradeKindFilter = v || 'all';
+      render();
+      break;
+    case 'whatsapp':
+      close();
+      chosen = '';
+      typeFilter = '';
+      screen = 'whatsapp';
+      render(true);
+      break;
+    case 'waGroup':
+      waGroupFilter = waGroupFilter === v ? '' : v;
+      render(true);
+      break;
+    case 'waCat':
+      waCatFilter = v || 'all';
+      render();
+      break;
+    case 'reminderRules':
+      reminderRulesDialog(false);
+      break;
+    case 'addRuleStage':
+      readDraftRulesFromDOM();
+      draftReminderRules.stages.push({ id: 'st_' + Date.now(), label: 'قبل 3 أيام', withinDays: 3, everyHours: 12, enabled: true });
+      reminderRulesDialog(true);
+      break;
+    case 'delRuleStage':
+      readDraftRulesFromDOM();
+      draftReminderRules.stages.splice(Number(v), 1);
+      reminderRulesDialog(true);
+      break;
+    case 'toggleFinalMin': {
+      readDraftRulesFromDOM();
+      const m = Number(v);
+      const arr = draftReminderRules.finalMinutes || [];
+      draftReminderRules.finalMinutes = arr.includes(m) ? arr.filter((x) => x !== m) : [...arr, m].sort((a, b) => b - a);
+      reminderRulesDialog(true);
+      break;
+    }
+    case 'resetRuleStages':
+      draftReminderRules = defaultReminderRules();
+      reminderRulesDialog(true);
+      break;
+    case 'retry':
+      await boot();
+      break;
+    case 'pick':
+      month = mon(chosen || today());
+      show('pick', 'اختر يومًا', cal());
+      break;
+    case 'prev':
+    case 'next':
+    case 'now':
+      month = a === 'now' ? mon() : new Date(month.getFullYear(), month.getMonth() + (a === 'next' ? 1 : -1), 1, 12);
+      if (popup === 'pick') show('pick', 'اختر يومًا', cal());
+      else render();
+      break;
+    case 'day':
+      chosen = v === chosen ? '' : v;
+      month = mon(v);
+      go();
+      break;
+    case 'courses':
+      coursesDialog();
+      break;
+    case 'course':
+      courseFilter = courseFilter === v ? '' : v;
+      if (screen === 'materials' || screen === 'grades') {
+        close();
+        render(true);
+      } else {
+        go();
+      }
+      break;
+    case 'pickColor':
+      pickCourseColor = v;
+      coursesDialog();
+      break;
+    case 'pickIcon':
+      pickCourseIcon = v;
+      coursesDialog();
+      break;
+    case 'quickCourse': {
+      const cname = prompt('أدخل اسم المادة الجديدة:');
+      if (!cname || !cname.trim()) return;
+      try {
+        const res = await api('/api/courses', 'POST', { name: cname.trim() });
+        dbState.courses.push(res.course);
+        const sel = $('#edit select[name="course"]');
+        if (sel) {
+          const opt = document.createElement('option');
+          opt.value = res.course.id;
+          opt.textContent = res.course.name;
+          sel.appendChild(opt);
+          sel.value = res.course.id;
+        }
+        aside();
+        toast('تمت إضافة المادة');
+      } catch (err) { toast(err.message); }
+      break;
+    }
+    case 'delCourse': {
+      const cObj = courseById(v);
+      if (!cObj) return;
+      const linked = semesterTasks().filter((x) => x.courseId === v).length;
+      show(
+        'confirmCourse',
+        'حذف المادة',
+        '<p>هل تريد حذف <bdi>' + esc(cObj.name) + '</bdi>؟' +
+        (linked ? ' ستنتقل المهام المرتبطة بها (' + linked + ') إلى «عام» بدون حذفها.' : '') + '</p>' +
+        '<div class="actions">' + btn('removeCourse', 'حذف المادة', 'trash', 'control warn', v) + btn('courses', 'إلغاء') + '</div>'
+      );
+      break;
+    }
+    case 'removeCourse':
+      try {
+        await api(`/api/courses/${v}/delete`, 'POST', { mode: 'unassign' });
+        if (courseFilter === v) courseFilter = '';
+        await syncFromServer();
+        coursesDialog();
+        toast('تم حذف المادة');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'semesters':
+      semestersDialog();
+      break;
+    case 'selectSem':
+      try {
+        await api('/api/settings', 'POST', { activeSemesterId: v });
+        clearAll();
+        await syncFromServer();
+        close();
+        render(true);
+        toast('تم تبديل الفصل الدراسي');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'archiveSem':
+      try {
+        await api(`/api/semesters/${v}/toggle-archive`, 'POST', {});
+        await syncFromServer();
+        semestersDialog();
+      } catch (err) { toast(err.message); }
+      break;
+    case 'expandLate':
+      showAllLate = !showAllLate;
+      render();
+      break;
+    case 'fold':
+      folded.has(v) ? folded.delete(v) : folded.add(v);
+      $('#main').innerHTML = screen === 'materials' ? materialsView() : screen === 'grades' ? gradesView() : agenda();
+      $('[data-act="fold"][data-v="' + CSS.escape(v) + '"]')?.focus({ preventScroll: true });
+      break;
+    case 'tab':
+      tabState = v;
+      go();
+      $('[data-act="tab"][data-v="' + v + '"]')?.focus({ preventScroll: true });
+      break;
+    case 'sort':
+      show(
+        'sort',
+        'ترتيب المهام',
+        '<div class="choices">' +
+        [['time', 'حسب الوقت'], ['subject', 'حسب المادة'], ['reverse', 'الأبعد أولًا']].map(([k, n]) =>
+          btn('order', '<span>' + n + '</span>' + (sort === k ? icon('check') : ''), '', 'choice ' + (sort === k ? 'selected' : ''), k)
+        ).join('') + '</div>'
+      );
+      break;
+    case 'order':
+      sort = v;
+      dbState.settings.sort = v;
+      api('/api/settings', 'POST', { sort: v }).catch(() => {});
+      go();
+      break;
+    case 'filter':
+      filterDialog();
+      break;
+    case 'toggleWeek':
+      weekOnly = !weekOnly;
+      filterDialog();
+      break;
+    case 'toggleExams':
+      examsOnly = !examsOnly;
+      filterDialog();
+      break;
+    case 'search':
+      searchDialog();
+      break;
+    case 'clear':
+      if (v === 'day') chosen = '';
+      else if (v === 'course') courseFilter = '';
+      else if (v === 'type') typeFilter = '';
+      else if (v === 'search') search = '';
+      else if (v === 'weekOnly') weekOnly = false;
+      else if (v === 'examsOnly') examsOnly = false;
+      else { clearAll(); matKindFilter = 'all'; gradeKindFilter = 'all'; }
+      if (screen === 'materials' || screen === 'grades') {
+        close();
+        render(true);
+      } else {
+        go();
+      }
+      break;
+    case 'alerts': {
+      seen = today();
+      unreadDesktopAlerts = 0;
+      dbState.settings.seenAlertsDate = seen;
+      api('/api/settings', 'POST', { seenAlertsDate: seen }).catch(() => {});
+      nav();
+      const urgentList = semesterTasks().filter((x) => {
+        if (isDone(x) || isMaterial(x) || isGrade(x)) return false;
+        const p = taskLocalParts(x);
+        return p.hasDate && p.day <= today();
+      }).sort(byTime);
+      show(
+        'alerts',
+        'المتأخر ومواعيد اليوم',
+        '<div class="choices">' + smallTasks(urgentList) + '</div>' +
+        '<div class="actions">' + btn('autosync', 'السحب التلقائي (Teams / واتساب)', 'bolt', 'primary') + btn('testAlert', 'اختبار تنبيه الويندوز', 'bell') + '</div>'
+      );
+      break;
+    }
+    case 'autosync':
+      autoSyncDialog();
+      break;
+    case 'cloudSync':
+      cloudSyncDialog();
+      api('/api/cloud/version-check').then((chk) => {
+        if (dbState.system) dbState.system.webVersionCheck = chk;
+        render();
+        if (popup === 'cloud') cloudSyncDialog();
+      }).catch(() => {});
+      break;
+    case 'checkWebVersion':
+      try {
+        toast('جاري فحص إصدار الويب ومقارنته بالكمبيوتر...');
+        const chk = await api('/api/cloud/version-check');
+        if (dbState.system) dbState.system.webVersionCheck = chk;
+        render();
+        if (popup === 'cloud') cloudSyncDialog();
+        else if (popup === 'setting') settingsDialog();
+        toast(chk.upToDate ? 'موقع الموبايل محدّث ومطابق للكمبيوتر ✓ (v' + chk.local.version + ')' : (chk.status === 'outdated' ? 'يوجد فرق! الكمبيوتر v' + chk.local.version + ' والويب ' + (chk.web?.version || 'قديم') : ('تعذر الفحص: ' + (chk.error || ''))));
+      } catch (err) { toast('فشل فحص الإصدار: ' + err.message); }
+      break;
+    case 'deployWebNow':
+      try {
+        toast('جاري تجهيز ورفع تحديث الموبايل على Firebase Hosting...');
+        const r = await api('/api/cloud/deploy-web', 'POST', {});
+        if (r.needsAuth && r.authUrl) {
+          window.open(r.authUrl, '_blank', 'width=520,height=660');
+          toast('أكمل تأكيد حساب جوجل في النافذة المفتوحة وسيتم النشر فوراً في ثانيتين...');
+          const pollVer = async (tries) => {
+            if (tries <= 0) return;
+            try {
+              await syncFromServer();
+              const chk = await api('/api/cloud/version-check');
+              if (dbState.system) dbState.system.webVersionCheck = chk;
+              render();
+              if (popup === 'cloud') cloudSyncDialog();
+              else if (popup === 'setting') settingsDialog();
+              if (chk.upToDate) { toast('تم نشر الإصدار v' + chk.local.version + ' على موقع الموبايل بنجاح ✓'); return; }
+            } catch {}
+            setTimeout(() => void pollVer(tries - 1), 3000);
+          };
+          setTimeout(() => void pollVer(10), 4000);
+          return;
+        }
+        if (r.ok) {
+          if (dbState.system && r.webVersionCheck) dbState.system.webVersionCheck = r.webVersionCheck;
+          await syncFromServer();
+          render();
+          if (popup === 'cloud') cloudSyncDialog();
+          else if (popup === 'setting') settingsDialog();
+          toast('تم نشر الإصدار v' + r.version + ' على الويب بنجاح ✓ (' + r.uploadedFiles + ' ملف محدّث)');
+        } else {
+          toast('تعذر النشر: ' + (r.error || 'خطأ غير معروف'));
+        }
+      } catch (err) { toast('فشل نشر التحديث: ' + err.message); }
+      break;
+    case 'toggleAutoDeployWeb':
+      try {
+        const nextAuto = dbState.settings.autoDeployWeb === false;
+        await api('/api/settings', 'POST', { autoDeployWeb: nextAuto });
+        dbState.settings.autoDeployWeb = nextAuto;
+        if (popup === 'cloud') cloudSyncDialog();
+        toast(nextAuto ? 'تم تفعيل النشر التلقائي للويب عند تحديث الكمبيوتر ✓' : 'تم إيقاف النشر التلقائي (يبقى النشر اليدوي متاحاً)');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'cloudGoogleLogin':
+      window.open('http://localhost:47821/cloud-login', '_blank', 'width=520,height=660');
+      toast('أكمل تسجيل الدخول بحساب جوجل في النافذة المفتوحة...');
+      setTimeout(async () => { try { await syncFromServer(); if (popup === 'cloud') cloudSyncDialog(); } catch {} }, 4000);
+      break;
+    case 'cloudSyncNow':
+      try {
+        toast('جاري المزامنة مع Firebase...');
+        const r = await api('/api/cloud/sync-now', 'POST', {});
+        await syncFromServer();
+        render();
+        if (popup === 'cloud') cloudSyncDialog();
+        toast('تمت المزامنة السحابية بنجاح ✓' + (r.pulled ? ' (تم سحب ' + r.pulled + ' تحديث من الموبايل)' : ''));
+      } catch (err) { toast('فشلت المزامنة: ' + err.message); }
+      break;
+    case 'cloudDisconnect':
+      try {
+        await api('/api/cloud/disconnect', 'POST', {});
+        await syncFromServer();
+        cloudSyncDialog();
+        toast('تم فصل حساب جوجل');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'openMobileFolder':
+      try {
+        await api('/api/cloud/open-mobile-folder', 'POST', {});
+        toast('تم فتح مجلد تطبيق الموبايل (mobile) — جاهز للرفع بالسحب والإفلات!');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'copyFirestoreRules': {
+      const rules = "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    match /users/{userId}/{document=**} {\n      allow read, write: if request.auth != null && request.auth.uid == userId;\n    }\n  }\n}";
+      try { await navigator.clipboard.writeText(rules); toast('تم نسخ قواعد أمان Firestore ✓'); } catch { toast('ملف القواعد موجود في mobile/firestore.rules'); }
+      break;
+    }
+    case 'copyMagicLink':
+      try { await navigator.clipboard.writeText(v); toast('تم نسخ رابط الموبايل السريع ✓ ابعته لموبايلك وافتحه في كروم'); } catch { toast('تعذر النسخ'); }
+      break;
+    case 'openExtFolder':
+      try {
+        await api('/api/extension/open-folder', 'POST', {});
+        toast('تم فتح مجلد الإضافة الجاهزة — اختره في Load unpacked');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'downloadExtZip':
+      window.location.href = '/api/extension/download';
+      break;
+    case 'delWaGroup': {
+      const next = (dbState.settings.monitoredWhatsAppGroups || []).filter((g) => g !== v);
+      await api('/api/settings', 'POST', { monitoredWhatsAppGroups: next });
+      dbState.settings.monitoredWhatsAppGroups = next;
+      autoSyncDialog();
+      toast('تم تحديث قائمة جروبات واتساب');
+      break;
+    }
+    case 'new':
+      showEdit(null);
+      break;
+    case 'pdfSchedule':
+      pdfScheduleDialog();
+      break;
+    case 'reparseLastSchedulePdf':
+      try {
+        toast('جاري إعادة قراءة جدول الامتحانات من آخر ملف مرفوع...');
+        const parsed = await api('/api/schedule/reparse-pdf', 'POST', { fileId: v || '' });
+        const exList = Array.isArray(parsed.exams) ? parsed.exams : [];
+        const hasMine = exList.some((e) => Boolean(e.matchedCourseId));
+        pdfImportDraft = {
+          fileId: parsed.fileId || '',
+          fileName: parsed.fileName || 'جدول الفاينال.pdf',
+          exams: exList,
+          tracks: Array.isArray(parsed.tracks) ? parsed.tracks : [],
+          filterMode: hasMine ? 'mine' : 'all',
+          trackFilter: '',
+          hasText: parsed.hasText !== false,
+          engine: parsed.engine || ''
+        };
+        pdfScheduleDialog();
+        const mineCnt = exList.filter((e) => e.matchedCourseId).length;
+        toast(exList.length
+          ? 'تم استخراج ' + exList.length + ' امتحان' + (mineCnt ? ' (' + mineCnt + ' مطابقة لموادك ✓)' : '')
+          : 'تمت قراءة الملف ولم يُعثر على صفوف واضحة');
+      } catch (err) { toast('تعذرت إعادة القراءة: ' + err.message); }
+      break;
+    case 'pdfFilterMine':
+      readPdfDraftFromDOM();
+      pdfImportDraft.filterMode = 'mine';
+      pdfImportDraft.trackFilter = '';
+      pdfScheduleDialog();
+      break;
+    case 'pdfFilterAll':
+      readPdfDraftFromDOM();
+      pdfImportDraft.filterMode = 'all';
+      pdfImportDraft.trackFilter = '';
+      pdfScheduleDialog();
+      break;
+    case 'pdfFilterTrack':
+      readPdfDraftFromDOM();
+      pdfImportDraft.filterMode = 'track';
+      pdfImportDraft.trackFilter = String(v || '');
+      pdfScheduleDialog();
+      break;
+    case 'pdfSelectAll': {
+      readPdfDraftFromDOM();
+      const vis = getVisiblePdfEntries();
+      const allOn = vis.length > 0 && vis.every(({ ex }) => ex.selected);
+      vis.forEach(({ ex }) => { ex.selected = !allOn; });
+      pdfScheduleDialog();
+      break;
+    }
+    case 'pdfAddRow':
+      readPdfDraftFromDOM();
+      pdfImportDraft.exams.push({
+        courseName: 'امتحان جديد', courseCode: '', title: 'امتحان الفاينال',
+        date: today(), startTime: '09:00', endTime: '11:00', building: '', room: '',
+        matchedCourseId: '', matchedCourseName: '', selected: true, track: '', notes: ''
+      });
+      if (pdfImportDraft.filterMode === 'mine') pdfImportDraft.filterMode = 'all';
+      pdfScheduleDialog();
+      break;
+    case 'pdfDelRow':
+      readPdfDraftFromDOM();
+      pdfImportDraft.exams.splice(Number(v), 1);
+      pdfScheduleDialog();
+      break;
+    case 'moveSection': {
+      const [tid, dest] = String(v || '').split('|');
+      const target = byId(tid);
+      if (!target) return;
+      const prevSnap = { type: target.type, sourceType: target.sourceType, dueAt: target.dueAt };
+      let patch = {};
+      let labelDest = '';
+      if (dest === 'grade') {
+        patch = { type: 'grade', sourceType: target.sourceType === 'whatsapp' ? 'whatsapp_moved' : target.sourceType };
+        labelDest = 'الدرجات';
+      } else if (dest === 'material') {
+        patch = { type: 'material', sourceType: target.sourceType === 'whatsapp' ? 'whatsapp_moved' : target.sourceType };
+        labelDest = 'المحاضرات';
+      } else if (dest === 'whatsapp') {
+        patch = { type: 'wa_notice', sourceType: 'whatsapp' };
+        labelDest = 'واتساب';
+      } else {
+        const nextType = (isMaterial(target) || isGrade(target) || target.type === 'wa_notice') ? 'assignment' : target.type;
+        patch = { type: nextType, sourceType: target.sourceType === 'whatsapp' ? 'whatsapp_moved' : target.sourceType };
+        labelDest = 'الجدول';
+      }
+      try {
+        const res = await api(`/api/tasks/${tid}/update`, 'POST', patch);
+        Object.assign(target, res.task);
+        render();
+        showDetail(target);
+        toast('تم النقل إلى قسم «' + labelDest + '» ✓', async () => {
+          try {
+            const rev = await api(`/api/tasks/${tid}/update`, 'POST', prevSnap);
+            Object.assign(target, rev.task);
+            render();
+            if (popup === 'detail') showDetail(target);
+          } catch {}
+        });
+      } catch (err) { toast('تعذر النقل: ' + err.message); }
+      break;
+    }
+    case 'smartExtract':
+      await runSmartExtractInModal();
+      break;
+    case 'detail':
+      showDetail(t);
+      break;
+    case 'edit':
+      showEdit(t);
+      break;
+    case 'done':
+      if (t) await completeTask(t);
+      break;
+    case 'undo':
+      if (undo) await undo();
+      clearToast();
+      break;
+    case 'delete':
+      if (!t) return;
+      show(
+        'confirm',
+        'حذف المهمة',
+        '<p>هل تريد حذف <bdi>' + esc(t.title) + '</bdi>؟</p>' +
+        '<div class="actions">' + btn('remove', 'حذف', 'trash', 'control warn', v) + btn('detail', 'إلغاء', '', 'control', v) + '</div>'
+      );
+      break;
+    case 'remove':
+      if (t) await removeTask(t);
+      break;
+    case 'snooze': {
+      const [tid, mode] = v.split('|');
+      let until = '';
+      if (mode === 'tom') {
+        const d = new Date();
+        d.setDate(d.getDate() + 1);
+        d.setHours(9, 0, 0, 0);
+        until = d.toISOString();
+      } else if (Number(mode) > 0) {
+        until = new Date(Date.now() + Number(mode) * 60000).toISOString();
+      }
+      try {
+        const res = await api(`/api/tasks/${tid}/update`, 'POST', { snoozedUntil: until });
+        const target = byId(tid);
+        if (target) Object.assign(target, res.task);
+        showDetail(target);
+        toast(until ? 'تم تأجيل التذكير' : 'تم إلغاء الغفوة');
+      } catch (err) { toast(err.message); }
+      break;
+    }
+    case 'delReq': {
+      const [tid, rid] = v.split('|');
+      const target = byId(tid);
+      if (!target) return;
+      const next = (target.requirements || []).filter((r) => r.id !== rid);
+      const res = await api(`/api/tasks/${tid}/update`, 'POST', { requirements: next });
+      Object.assign(target, res.task);
+      showDetail(target);
+      break;
+    }
+    case 'delAtt': {
+      const [tid, aid] = v.split('|');
+      const target = byId(tid);
+      if (!target) return;
+      const next = (target.attachments || []).filter((a) => a.id !== aid);
+      const res = await api(`/api/tasks/${tid}/update`, 'POST', { attachments: next });
+      Object.assign(target, res.task);
+      render();
+      showDetail(target);
+      break;
+    }
+    case 'openFile':
+      try {
+        await api(`/api/files/open/${v}`, 'POST', {});
+      } catch {
+        window.open(`/api/files/${v}`, '_blank');
+      }
+      break;
+    case 'previewModal': {
+      const [tid, aid] = String(v || '').split('|');
+      const target = byId(tid);
+      const att = target && (target.attachments || []).find((a) => a.id === aid) || (target?.attachments || [])[0];
+      if (!target || !att) return;
+      show('preview', 'معاينة: ' + esc(att.name), previewBoxHTML(target, att, true), false);
+      dlg.className = 'preview-modal';
+      break;
+    }
+    case 'timer':
+      timerPane(byId(focusSession?.id) || upcomingTasks()[0] || activeTasks()[0]);
+      break;
+    case 'switch':
+    case 'resettimer':
+      await setSession(null);
+      nav();
+      timerPane(t);
+      break;
+    case 'focus':
+      timerPane(t);
+      break;
+    case 'preset':
+      timerPane(byId($('#focusitem')?.value), Number(v));
+      break;
+    case 'run':
+      await runTimer(byId($('#focusitem')?.value || v));
+      break;
+    case 'pause':
+      await setSession({ ...focusSession, end: null, left: remaining() });
+      nav();
+      timerPane(t);
+      break;
+    case 'setting':
+      settingsDialog();
+      break;
+    case 'density':
+      compact = v === '1';
+      dbState.settings.compact = compact;
+      api('/api/settings', 'POST', { compact }).catch(() => {});
+      render();
+      settingsDialog();
+      break;
+    case 'theme':
+      dbState.settings.theme = v;
+      api('/api/settings', 'POST', { theme: v }).catch(() => {});
+      nav();
+      settingsDialog();
+      break;
+    case 'toggleSetting':
+      try {
+        const nextVal = !dbState.settings[v];
+        await api('/api/settings', 'POST', { [v]: nextVal });
+        dbState.settings[v] = nextVal;
+        settingsDialog();
+      } catch (err) { toast(err.message); }
+      break;
+    case 'toggleStartup':
+      try {
+        const res = await api('/api/system/startup', 'POST', { enabled: !dbState.system.startupEnabled });
+        dbState.system.startupEnabled = res.startupEnabled;
+        settingsDialog();
+        toast(res.startupEnabled ? 'تم تفعيل التشغيل التلقائي مع الويندوز' : 'تم إيقاف التشغيل التلقائي');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'createShortcut':
+      try {
+        await api('/api/system/shortcut', 'POST', {});
+        toast('تم إنشاء اختصار «مسار» على سطح المكتب');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'testAlert':
+      try {
+        await api('/api/reminders/test-desktop', 'POST', {});
+        playChime();
+        toast('تم إرسال تنبيه اختباري للويندوز');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'testTelegram':
+      try {
+        const f = $('#integrationsForm');
+        await api('/api/reminders/test-telegram', 'POST', {
+          telegramBotToken: f?.querySelector('[name="telegramBotToken"]')?.value?.trim() || '',
+          telegramChatId: f?.querySelector('[name="telegramChatId"]')?.value?.trim() || ''
+        });
+        toast('تم إرسال رسالة تجريبية لحسابك في تليجرام');
+      } catch (err) { toast('فشل اختبار تليجرام: ' + err.message); }
+      break;
+    case 'export':
+      window.location.href = '/api/export/ics';
+      close();
+      break;
+    case 'backupExport':
+      window.location.href = '/api/backup/export';
+      close();
+      break;
+    case 'close':
+      close();
+      break;
+  }
+}
+
+// =========================================================
+// GLOBAL EVENT DELEGATION
+// =========================================================
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-act]');
+  if (b && !b.disabled) void action(b.dataset.act, b.dataset.v);
+});
+
+document.addEventListener('change', async (e) => {
+  const el = e.target;
+  if (el.dataset?.reqToggle) {
+    const [tid, rid] = el.dataset.reqToggle.split('|');
+    const target = byId(tid);
+    if (!target) return;
+    const next = (target.requirements || []).map((r) => (r.id === rid ? { ...r, done: el.checked } : r));
+    const res = await api(`/api/tasks/${tid}/update`, 'POST', { requirements: next });
+    Object.assign(target, res.task);
+    showDetail(target);
+  } else if (el.id === 'attachFileInput') {
+    const file = el.files?.[0];
+    const tid = el.dataset.task;
+    if (!file || !tid) return;
+    try {
+      const b64 = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => res(String(r.result).split(',')[1] || '');
+        r.onerror = rej;
+        r.readAsDataURL(file);
+      });
+      const up = await api('/api/files/upload', 'POST', {
+        fileName: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        base64Data: b64
+      });
+      const target = byId(tid);
+      const next = [...(target.attachments || []), {
+        id: 'att_' + Date.now(),
+        name: file.name,
+        originalUrl: '',
+        localFileId: up.fileId,
+        mimeType: file.type,
+        sizeBytes: file.size
+      }];
+      const res = await api(`/api/tasks/${tid}/update`, 'POST', { attachments: next });
+      Object.assign(target, res.task);
+      render();
+      showDetail(target);
+      toast('تم حفظ الملف على جهازك وربطه بالمهمة');
+    } catch (err) { toast('فشل إرفاق الملف: ' + err.message); }
+    el.value = '';
+  } else if (el.id === 'schedulePdfInput') {
+    const file = el.files?.[0];
+    if (!file) return;
+    try {
+      toast('جاري قراءة واستخراج جدول الامتحانات من الـ PDF...');
+      const b64 = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => res(String(r.result).split(',')[1] || '');
+        r.onerror = rej;
+        r.readAsDataURL(file);
+      });
+      const parsed = await api('/api/schedule/parse-pdf', 'POST', { fileName: file.name, base64Data: b64 });
+      const exList = Array.isArray(parsed.exams) ? parsed.exams : [];
+      const hasMine = exList.some((x) => Boolean(x.matchedCourseId));
+      pdfImportDraft = {
+        fileId: parsed.fileId || '',
+        fileName: parsed.fileName || file.name,
+        exams: exList,
+        tracks: Array.isArray(parsed.tracks) ? parsed.tracks : [],
+        filterMode: hasMine ? 'mine' : 'all',
+        trackFilter: '',
+        hasText: parsed.hasText !== false,
+        engine: parsed.engine || ''
+      };
+      pdfScheduleDialog();
+      const mineCnt = exList.filter((x) => x.matchedCourseId).length;
+      toast(exList.length
+        ? 'تم استخراج ' + exList.length + ' امتحان' + (mineCnt ? ' (' + mineCnt + ' مطابقة لموادك ✓)' : '') + ' — راجع واضغط إضافة'
+        : 'تم رفع الـ PDF — راجع التفاصيل لإضافة الامتحانات');
+    } catch (err) { toast('تعذّرت قراءة ملف الـ PDF: ' + err.message); }
+    el.value = '';
+  } else if (el.id === 'backupImportInput') {
+    const file = el.files?.[0];
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      await api('/api/backup/import', 'POST', { data });
+      await syncFromServer();
+      close();
+      render(true);
+      toast('تمت استعادة النسخة الاحتياطية بنجاح');
+    } catch (err) { toast('ملف غير صالح: ' + err.message); }
+    el.value = '';
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !dlg.open) {
+    e.preventDefault();
+    searchDialog();
+  }
+});
+
+document.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const fd = new FormData(f);
+
+  if (f.id === 'edit') {
+    const title = String(fd.get('title') || '').trim();
+    if (!title) {
+      const i = f.querySelector('[name="title"]');
+      i.value = '';
+      i.reportValidity();
+      return;
+    }
+    const typeVal = String(fd.get('type') || 'assignment');
+    const when = String(fd.get('when') || '').trim();
+    const hour = String(fd.get('hour') || '23:59').trim() || '23:59';
+    let dueAt = '';
+    if (when && typeVal !== 'material' && typeVal !== 'grade') {
+      const parsed = new Date(when + 'T' + hour);
+      if (!Number.isNaN(parsed.getTime())) dueAt = parsed.toISOString();
+    }
+    const payload = {
+      title,
+      courseId: String(fd.get('course') || ''),
+      type: typeVal,
+      dueAt,
+      notes: String(fd.get('notes') || '').trim()
+    };
+
+    try {
+      let saved;
+      if (f.dataset.id) {
+        const res = await api(`/api/tasks/${f.dataset.id}/update`, 'POST', payload);
+        saved = res.task;
+        const idx = dbState.tasks.findIndex((x) => x.id === saved.id);
+        if (idx >= 0) dbState.tasks[idx] = saved;
+      } else {
+        const res = await api('/api/tasks', 'POST', payload);
+        saved = res.task;
+        dbState.tasks.push(saved);
+      }
+      clearAll();
+      if (isMaterial(saved)) {
+        close();
+        screen = 'materials';
+        matKindFilter = 'all';
+        render(true);
+        toast(f.dataset.id ? 'تم تعديل المحاضرة / الشرح' : 'تمت الإضافة لقسم المحاضرات والشرح');
+      } else if (isGrade(saved)) {
+        close();
+        screen = 'grades';
+        gradeKindFilter = 'all';
+        render(true);
+        toast(f.dataset.id ? 'تم تعديل الدرجات' : 'تمت الإضافة لقسم الدرجات');
+      } else {
+        tabState = isDone(saved) ? 'done' : 'active';
+        const p = taskLocalParts(saved);
+        if (p.hasDate) month = mon(p.day);
+        if (late(saved)) showAllLate = true;
+        go();
+        const row = $('[data-id="' + CSS.escape(saved.id) + '"]');
+        row?.scrollIntoView({ block: 'nearest' });
+        row?.querySelector('.open-task')?.focus({ preventScroll: true });
+        toast(f.dataset.id ? 'تم تعديل المهمة' : 'تمت إضافة المهمة');
+      }
+    } catch (err) { toast('فشل الحفظ: ' + err.message); }
+  } else if (f.id === 'filter') {
+    courseFilter = String(fd.get('course') || '');
+    typeFilter = String(fd.get('type') || '');
+    chosen = String(fd.get('day') || '');
+    search = String(fd.get('q') || '').trim();
+    if (chosen) month = mon(chosen);
+    go();
+  } else if (f.id === 'lookup') {
+    clearAll();
+    search = String(fd.get('q') || '').trim();
+    if (!semesterTasks().some((t) => matches(t) && isDone(t) === (tabState === 'done')) && semesterTasks().some(matches)) {
+      tabState = tabState === 'done' ? 'active' : 'done';
+    }
+    go();
+  } else if (f.id === 'addCourseForm') {
+    const name = String(fd.get('cname') || '').trim();
+    if (!name) return;
+    try {
+      const res = await api('/api/courses', 'POST', {
+        name,
+        code: String(fd.get('ccode') || '').trim(),
+        color: pickCourseColor,
+        icon: pickCourseIcon
+      });
+      dbState.courses.push(res.course);
+      pickCourseColor = REF_PALETTE[dbState.courses.length % REF_PALETTE.length];
+      pickCourseIcon = REF_ICONS[dbState.courses.length % REF_ICONS.length];
+      aside();
+      coursesDialog();
+      toast('تمت إضافة المادة');
+    } catch (err) { toast(err.message); }
+  } else if (f.id === 'addSemForm') {
+    const name = String(fd.get('semName') || '').trim();
+    if (!name) return;
+    try {
+      await api('/api/semesters', 'POST', { name });
+      clearAll();
+      await syncFromServer();
+      semestersDialog();
+      render();
+      toast('تم إنشاء الفصل الدراسي');
+    } catch (err) { toast(err.message); }
+  } else if (f.id === 'addReqForm') {
+    const tid = f.dataset.id;
+    const text = String(fd.get('reqText') || '').trim();
+    if (!text) return;
+    const target = byId(tid);
+    if (!target) return;
+    const next = [...(target.requirements || []), { id: 'req_' + Date.now(), text, done: false }];
+    const res = await api(`/api/tasks/${tid}/update`, 'POST', { requirements: next });
+    Object.assign(target, res.task);
+    showDetail(target);
+  } else if (f.id === 'addWaGroupForm') {
+    const g = String(fd.get('waGroup') || '').trim();
+    if (!g) return;
+    const cur = Array.isArray(dbState.settings.monitoredWhatsAppGroups) ? dbState.settings.monitoredWhatsAppGroups : [];
+    if (!cur.includes(g)) {
+      const next = [...cur, g];
+      await api('/api/settings', 'POST', { monitoredWhatsAppGroups: next });
+      dbState.settings.monitoredWhatsAppGroups = next;
+    }
+    autoSyncDialog();
+    toast('تمت إضافة الجروب للمراقبة التلقائية');
+  } else if (f.id === 'quickTgForm') {
+    const telegramBotToken = String(fd.get('telegramBotToken') || '').trim();
+    const geminiApiKey = String(fd.get('geminiApiKey') || '').trim();
+    await api('/api/settings', 'POST', { telegramBotToken, geminiApiKey, telegramEnabled: Boolean(telegramBotToken) });
+    await syncFromServer();
+    autoSyncDialog();
+    toast('تم تفعيل السحب التلقائي ✓');
+  } else if (f.id === 'importPdfExamsForm') {
+    readPdfDraftFromDOM();
+    const chosenExams = (pdfImportDraft.exams || []).filter((e) => e.selected && e.date).map((e) => ({
+      title: e.title, courseId: e.matchedCourseId || '', date: e.date,
+      startTime: e.startTime || '09:00', endTime: e.endTime || '',
+      building: e.building || '', room: e.room || '', notes: e.notes || ''
+    }));
+    if (!chosenExams.length) { toast('اختر امتحاناً واحداً على الأقل مع تاريخ صحيح'); return; }
+    try {
+      const res = await api('/api/schedule/import-exams', 'POST', {
+        fileId: pdfImportDraft.fileId,
+        fileName: pdfImportDraft.fileName || 'جدول الفاينال.pdf',
+        exams: chosenExams
+      });
+      await syncFromServer();
+      pdfImportDraft = { fileId: '', fileName: '', exams: [], tracks: [], filterMode: 'mine', trackFilter: '', hasText: true, engine: '' };
+      close();
+      tabState = 'active';
+      go();
+      toast('تمت إضافة ' + res.addedCount + ' امتحان وتفعيل التنبيهات ✓' + (res.updatedCount ? ' (وتحديث ' + res.updatedCount + ')' : ''));
+    } catch (err) { toast('فشل استيراد الامتحانات: ' + err.message); }
+  } else if (f.id === 'reminderRulesForm') {
+    const rules = readDraftRulesFromDOM();
+    try {
+      const res = await api('/api/settings', 'POST', { reminderRules: rules });
+      dbState.settings.reminderRules = res.settings.reminderRules;
+      toast('تم حفظ جدول التنبيهات المخصص وتفعيله على الكمبيوتر والموبايل ✓');
+      settingsDialog();
+    } catch (err) { toast('فشل الحفظ: ' + err.message); }
+  } else if (f.id === 'desktopFbForm') {
+    const rawCfg = String(fd.get('fbConfigText') || '').trim();
+    const hostingUrl = String(fd.get('hostingUrl') || '').trim();
+    const parsedCfg = parseFirebaseConfigInput(rawCfg);
+    if (!parsedCfg) { toast('تأكد من لصق كود firebaseConfig (يجب أن يحتوي على apiKey و projectId)'); return; }
+    try {
+      await api('/api/cloud/config', 'POST', { firebaseConfig: parsedCfg, firebaseHostingUrl: hostingUrl });
+      await syncFromServer();
+      cloudSyncDialog();
+      toast('تم حفظ إعدادات Firebase وتحديث مجلد الموبايل تلقائياً ✓ اضغط الآن تسجيل الدخول بجوجل');
+    } catch (err) { toast('فشل الحفظ: ' + err.message); }
+  } else if (f.id === 'integrationsForm') {
+    const geminiApiKey = String(fd.get('geminiApiKey') || '').trim();
+    const telegramBotToken = String(fd.get('telegramBotToken') || '').trim();
+    const telegramChatId = String(fd.get('telegramChatId') || '').trim();
+    try {
+      await api('/api/settings', 'POST', {
+        geminiApiKey,
+        telegramBotToken,
+        telegramChatId,
+        telegramEnabled: Boolean(telegramBotToken && telegramChatId)
+      });
+      await syncFromServer();
+      settingsDialog();
+      toast('تم حفظ إعدادات الربط');
+    } catch (err) { toast(err.message); }
+  }
+});
+
+// =========================================================
+// BOOTSTRAP
+// =========================================================
+async function syncFromServer() {
+  const data = await api('/api/state');
+  dbState = data;
+  compact = Boolean(dbState.settings.compact);
+  sort = ['time', 'subject', 'reverse'].includes(dbState.settings.sort) ? dbState.settings.sort : 'time';
+  seen = String(dbState.settings.seenAlertsDate || '');
+  focusSession = dbState.settings.focusSession || null;
+  if (!focusSession) {
+    try {
+      const localTimer = JSON.parse(localStorage.getItem('msr.desktop.timer') || 'null');
+      if (localTimer && byId(localTimer.id) && !isDone(byId(localTimer.id))) focusSession = localTimer;
+    } catch {}
+  }
+  oldLate = activeTasks().filter(late).length;
+  if (dbState.system?.syncVersion) lastKnownSyncVersion = dbState.system.syncVersion;
+}
+
+async function boot() {
+  loadState = 'loading';
+  render();
+  try {
+    await syncFromServer();
+    loadState = 'ready';
+    render();
+    setTimeout(async () => {
+      try {
+        const chk = await api('/api/cloud/version-check');
+        if (dbState.system) dbState.system.webVersionCheck = chk;
+        render();
+      } catch {}
+    }, 1500);
+  } catch (err) {
+    loadState = 'error';
+    loadErrorMsg = err.message || 'Server unavailable';
+    render();
+  }
+}
+
+void boot();

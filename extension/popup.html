@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <title>مسار — المزامنة التلقائية</title>
+  <style>
+    :root {
+      --bg:#0d0f16; --surface:#151822; --lift:#1b1f2c; --edge:#272c3c;
+      --text:#f3f5fd; --sub:#9aa3bc; --muted:#77819c; --brand:#5d69e6;
+      --brand-h:#6d78f2; --accent:#a4afff; --good:#59daba; --bad:#ff7d88;
+    }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    body {
+      font-family:"Segoe UI", Tahoma, sans-serif;
+      width:405px; background:var(--bg); color:var(--text);
+      padding:14px; font-size:12.5px; line-height:1.45;
+    }
+    .topbar {
+      display:flex; align-items:center; justify-content:space-between;
+      margin-bottom:12px; padding-bottom:11px; border-bottom:1px solid var(--edge);
+    }
+    .brand { display:flex; align-items:center; gap:9px; }
+    .logo {
+      width:32px; height:32px; border-radius:10px; background:var(--surface);
+      border:1px solid var(--edge); display:grid; place-items:center;
+    }
+    .brand h1 { font-size:15px; font-weight:700; letter-spacing:-.2px; }
+    .brand small { display:block; font-size:10.5px; color:var(--sub); }
+    .conn-pill {
+      display:inline-flex; align-items:center; gap:6px; padding:4px 9px;
+      border-radius:999px; font-size:10.5px; font-weight:600;
+      background:#1b1f2c; border:1px solid var(--edge); color:var(--sub);
+    }
+    .conn-pill.ok { background:#112922; border-color:#205745; color:var(--good); }
+    .conn-pill.err { background:#2a171f; border-color:#612d3c; color:var(--bad); }
+    .dot { width:7px; height:7px; border-radius:50%; background:currentColor; }
+
+    .step-card {
+      background:var(--surface); border:1px solid var(--edge); border-radius:13px;
+      padding:11px 12px; margin-bottom:9px;
+    }
+    .step-head {
+      display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:7px;
+    }
+    .step-title { display:flex; align-items:center; gap:8px; font-size:12.5px; font-weight:700; }
+    .num {
+      width:22px; height:22px; border-radius:7px; background:#23294d; color:var(--accent);
+      font-size:11.5px; font-weight:800; display:grid; place-items:center; flex-shrink:0;
+    }
+    .pill {
+      font-size:10.5px; font-weight:600; padding:2px 8px; border-radius:999px;
+      background:var(--lift); color:var(--sub); border:1px solid var(--edge);
+    }
+    .pill.good { background:#112922; color:var(--good); border-color:#205745; }
+    .desc { font-size:11px; color:var(--sub); margin-bottom:8px; }
+    .btn-row { display:grid; grid-template-columns:1fr auto; gap:6px; }
+    .btn-row.single { grid-template-columns:1fr; }
+
+    button {
+      font-family:inherit; border:0; border-radius:9px; padding:8px 11px;
+      font-size:11.8px; font-weight:600; cursor:pointer;
+      display:inline-flex; align-items:center; justify-content:center; gap:6px;
+      transition:background .15s, border-color .15s, opacity .15s;
+    }
+    button:disabled { opacity:.5; cursor:wait; }
+    .btn-primary { background:var(--brand); color:#fff; }
+    .btn-primary:hover:not(:disabled) { background:var(--brand-h); }
+    .btn-good { background:#197a5a; color:#fff; }
+    .btn-good:hover:not(:disabled) { background:#1f8f6a; }
+    .btn-soft { background:#202748; color:var(--accent); border:1px solid #3d487e; }
+    .btn-soft:hover:not(:disabled) { background:#283159; }
+    .btn-outline { background:var(--lift); color:var(--text); border:1px solid var(--edge); }
+    .btn-outline:hover:not(:disabled) { background:#23293a; border-color:#3d445c; }
+    .btn-danger { background:#4a1d2a; color:var(--bad); border:1px solid #7d3245; }
+    .btn-link { background:transparent; color:var(--accent); padding:2px 6px; font-size:11px; }
+
+    .checklist-box {
+      margin-top:8px; padding-top:8px; border-top:1px solid var(--edge); display:none;
+    }
+    .list {
+      max-height:135px; overflow-y:auto; background:var(--bg);
+      border:1px solid var(--edge); border-radius:9px; padding:4px 8px; margin:6px 0 8px;
+    }
+    .item {
+      display:flex; align-items:center; gap:7px; padding:5px 2px;
+      font-size:11.6px; border-bottom:1px solid #181c28;
+    }
+    .item:last-child { border-bottom:0; }
+    .item label {
+      display:flex; align-items:center; gap:7px; flex:1; min-width:0; cursor:pointer;
+    }
+    .item input { accent-color:var(--brand); width:14px; height:14px; flex-shrink:0; }
+    .item .cname {
+      flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    }
+    .item.excluded .cname {
+      color:var(--muted); text-decoration:line-through; opacity:.75;
+    }
+    .item-tag {
+      font-size:9.8px; font-weight:700; padding:1px 6px; border-radius:999px; flex-shrink:0;
+    }
+    .item-tag.on { background:#112922; color:var(--good); border:1px solid #205745; }
+    .item-tag.off { background:#2a171f; color:var(--bad); border:1px solid #612d3c; }
+    .rm-btn {
+      background:transparent; color:var(--muted); padding:1px 5px; border-radius:6px;
+      font-size:14px; line-height:1; flex-shrink:0;
+    }
+    .rm-btn:hover { background:#2a171f; color:var(--bad); }
+    .inline-add-row {
+      display:flex; gap:6px; margin-bottom:8px;
+    }
+    .inline-add-row input {
+      flex:1; min-width:0; padding:6px 8px; border-radius:8px; border:1px solid var(--edge);
+      background:var(--bg); color:var(--text); font-size:11.4px;
+    }
+    .tiny-note { font-size:10.3px; color:var(--muted); margin-top:6px; line-height:1.4; }
+
+    .prog-wrap {
+      display:none; background:#191f38; border:1px solid #3c477d;
+      border-radius:11px; padding:9px 11px; margin-bottom:9px;
+    }
+    .prog-top { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; font-size:11.2px; color:#d0d7ff; }
+    .bar-bg { height:6px; border-radius:99px; background:#0d0f16; overflow:hidden; }
+    .bar-fill { height:100%; width:0%; background:linear-gradient(90deg,#5d69e6,#59daba); transition:width .25s; }
+
+    .status {
+      font-size:11.4px; padding:9px 11px; border-radius:10px;
+      background:var(--surface); border:1px solid var(--edge);
+      color:var(--sub); white-space:pre-line; line-height:1.55; margin-bottom:8px;
+    }
+    .status.ok { background:#10251e; border-color:#1f5241; color:#7de6c3; }
+    .status.err { background:#28161e; border-color:#5e2b3a; color:#ff98a1; }
+
+    .footer-row {
+      display:flex; align-items:center; justify-content:space-between;
+      padding:6px 2px; font-size:11.2px; color:var(--sub);
+    }
+    .switch { display:inline-flex; align-items:center; gap:6px; cursor:pointer; }
+    .switch input { accent-color:var(--good); }
+
+    details { margin-top:6px; background:var(--surface); border:1px solid var(--edge); border-radius:10px; padding:8px 10px; }
+    summary { cursor:pointer; font-size:11.2px; font-weight:600; color:var(--sub); }
+    label.fld { display:block; font-size:10.8px; color:var(--sub); margin:8px 0 3px; }
+    input[type="url"], input[type="password"], textarea {
+      width:100%; padding:6px 8px; border-radius:8px; border:1px solid var(--edge);
+      background:var(--bg); color:var(--text); font-size:11.5px; direction:ltr; text-align:left;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <div class="logo">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+          <path d="M5 18L9.5 6H12.5L8 18H5Z" fill="#6874ee"/>
+          <path d="M11 18L15.5 6H18.5L14 18H11Z" fill="#a4afff"/>
+          <circle cx="18.2" cy="16.2" r="2.2" fill="#59daba"/>
+        </svg>
+      </div>
+      <div>
+        <h1>مسار — المزامنة التلقائية</h1>
+        <small>Microsoft Teams · SharePoint · WhatsApp</small>
+      </div>
+    </div>
+    <span id="connPill" class="conn-pill"><i class="dot"></i><span>جاري الفحص</span></span>
+  </div>
+
+  <!-- STEP 1: Interactive Course Manager -->
+  <section class="step-card">
+    <div class="step-head">
+      <div class="step-title"><span class="num">1</span>إدارة مواد السحب</div>
+      <span id="courseBadge" class="pill">0 مفعّلة</span>
+    </div>
+    <p class="desc">تحكّم في المواد في أي وقت: ألغِ التحديد لاستبعاد مادة من السحب، أو أضف/احذف براحتك.</p>
+    <div class="btn-row">
+      <button id="manageCoursesBtn" class="btn-outline">تعديل / استبعاد المواد</button>
+      <button id="scanCoursesBtn" class="btn-soft">اكتشاف من Teams</button>
+    </div>
+    <div id="confirmPanel" class="checklist-box">
+      <div class="step-head" style="margin-bottom:4px;">
+        <span id="courseCountHint" style="font-size:11px; color:var(--accent);">مفعّلة: 0 · مستبعدة: 0</span>
+        <div>
+          <button id="selectAllBtn" type="button" class="btn-link">الكل</button>
+          <button id="selectNoneBtn" type="button" class="btn-link">لا شيء</button>
+        </div>
+      </div>
+      <div id="courseList" class="list"></div>
+      <div class="inline-add-row">
+        <input id="manualCourseInput" type="text" dir="auto" placeholder="إضافة اسم مادة يدوياً..." />
+        <button id="addCourseBtn" type="button" class="btn-outline" style="padding:6px 10px;">+ إضافة</button>
+      </div>
+      <div class="btn-row single">
+        <button id="saveCoursesBtn" class="btn-good">حفظ ومزامنة القائمة ✓</button>
+      </div>
+      <div class="tiny-note">أي تعديل يُحفظ فوراً تلقائياً — المواد المستبعدة لن يُسحب منها أي منشورات أو ملفات.</div>
+    </div>
+  </section>
+
+  <!-- STEP 2: Sync Deadlines & Posts -->
+  <section class="step-card">
+    <div class="step-head">
+      <div class="step-title"><span class="num">2</span>سحب المواعيد والمنشورات</div>
+      <span class="pill">امتحانات · تكليفات · درجات</span>
+    </div>
+    <p class="desc">يمر على منشورات الدكاترة والمعيدين (بدون ردود الطلبة) ويسحب المواعيد والدرجات.</p>
+    <div class="btn-row">
+      <button id="sweepPostsBtn" class="btn-primary">سحب مواعيد كل موادي</button>
+      <button id="scanOpenPostsBtn" class="btn-outline" title="سحب منشورات القناة المفتوحة حالياً فقط">الحالية فقط</button>
+    </div>
+  </section>
+
+  <!-- STEP 3: Sync Shared Files (Lectures, Labs/Sheets, Sections) -->
+  <section class="step-card">
+    <div class="step-head">
+      <div class="step-title"><span class="num">3</span>سحب المحاضرات واللابات (Shared)</div>
+      <span class="pill">كل المجلدات</span>
+    </div>
+    <p class="desc">يدخل تبويب Shared ويسحب كل مجلدات المحاضرات واللابات والشيتات والسكاشن والدرجات تحت كل مادة باسمها.</p>
+    <div class="btn-row">
+      <button id="sweepSharedBtn" class="btn-soft">سحب ملفات كل موادي</button>
+      <button id="scanOpenSharedBtn" class="btn-outline" title="سحب ملفات Shared للقناة المفتوحة حالياً فقط">الحالية فقط</button>
+    </div>
+  </section>
+
+  <!-- LIVE PROGRESS BAR -->
+  <div id="progWrap" class="prog-wrap">
+    <div class="prog-top">
+      <span id="progText">جاري المسح...</span>
+      <button id="stopBtn" type="button" class="btn-danger" style="padding:3px 9px; font-size:10.5px;">إيقاف</button>
+    </div>
+    <div class="bar-bg"><div id="progBar" class="bar-fill"></div></div>
+  </div>
+
+  <!-- STATUS OUTPUT -->
+  <div id="status" class="status">جاهز للمزامنة مع برنامج مسار.</div>
+
+  <div class="footer-row">
+    <label class="switch"><input id="autoSync" type="checkbox" checked /> سحب تلقائي في الخلفية عند تصفح Teams وواتساب</label>
+  </div>
+
+  <details>
+    <summary>الإعدادات المتقدمة (رابط مسار · جروبات واتساب)</summary>
+    <label class="fld" for="appUrl">رابط مسار المحلي</label>
+    <input id="appUrl" type="url" value="http://127.0.0.1:47821" />
+    <label class="fld" for="syncToken">رمز المزامنة (Sync Token)</label>
+    <input id="syncToken" type="password" placeholder="msr_..." />
+    <label class="fld" for="waGroups">جروبات واتساب المسموح بمراقبتها (سطر لكل جروب)</label>
+    <textarea id="waGroups" rows="2" placeholder="جروب الدفعة&#10;CS101"></textarea>
+    <button id="saveCfgBtn" class="btn-soft" style="width:100%; margin-top:8px;">حفظ الإعدادات</button>
+  </details>
+  <script src="popup.js"></script>
+</body>
+</html>

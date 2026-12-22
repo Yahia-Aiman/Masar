@@ -1,0 +1,14 @@
+# Local user data & secrets (NEVER commit)
+data/
+mobile/firebase-config.js
+extension/masar-config.json
+.ecc/
+
+# Python caches
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Packaged binaries & archives
+*.zip
+*.exe

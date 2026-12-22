@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""
+Masar Direct Firebase Hosting Deployer & Live Version Comparator
+Zero-dependency Python 3 stdlib implementation of Firebase Hosting REST API v1beta1:
+- Compares local PC Masar version against live https://<projectId>.web.app/version.json
+- Deploys D:\\gemini\\Masar\\mobile\\ directly to Firebase Hosting in ~2 seconds using gzipped SHA-256 uploads
+  (ZERO Node/npm, ZERO 315 MB CLI, ZERO Cloud Shell!)
+"""
+
+import datetime
+import gzip
+import hashlib
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOSTING_API = "https://firebasehosting.googleapis.com/v1beta1"
+
+LOCAL_VERSION_INFO = {
+    "version": "3.8.1",
+    "build": "2026.12.22.15",
+    "releasedAt": "2026-12-22T15:35:00+02:00",
+    "changes": [
+        "تحسين إشعارات شريط أندرويد على الموبايل: إرسال موثوق عبر Service Worker مع صوت واهتزاز قوي وزر اختبار مباشر في الإعدادات",
+        "فتح تفاصيل المهمة مباشرة عند الضغط على إشعار الموبايل + فحص دوري للتنبيهات في الخلفية (Periodic Sync)",
+        "إضافة مسار v3.3.0: إدارة مواد السحب في أي وقت (استبعاد/تفعيل/حذف/إضافة) مع حماية كاملة من السحب من المواد المستبعدة",
+        "قارئ مصفوفي لجدول الفاينال PDF (Term 1/3/5/7 والتواريخ الرأسية) مع مطابقة دقيقة لموادك",
+    ],
+}
+
+SKIP_DEPLOY_FILES = {"firebase.json", "firestore.rules", "desktop.ini", ".DS_Store"}
+
+
+def write_local_version_json(mobile_dir: Path) -> Path:
+    mobile_dir.mkdir(parents=True, exist_ok=True)
+    vpath = mobile_dir / "version.json"
+    vpath.write_text(json.dumps(LOCAL_VERSION_INFO, ensure_ascii=False, indent=2), encoding="utf-8")
+    return vpath
+
+
+def check_live_web_version(hosting_url: str) -> dict:
+    """Fetches live <hosting_url>/version.json and compares it with LOCAL_VERSION_INFO."""
+    base = str(hosting_url or "").strip().rstrip("/")
+    checked_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    result = {
+        "ok": True,
+        "hostingUrl": base,
+        "local": LOCAL_VERSION_INFO,
+        "web": None,
+        "upToDate": False,
+        "status": "unknown",
+        "checkedAt": checked_at,
+        "error": "",
+    }
+    if not base:
+        result["status"] = "no_url"
+        result["error"] = "لم يتم ضبط رابط استضافة الموبايل بعد."
+        return result
+
+    url = f"{base}/version.json?t={int(time.time())}"
+    try:
+        req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "MasarDesktop/3.5"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            web_info = json.loads(raw)
+        result["web"] = web_info
+        same = (
+            str(web_info.get("version") or "") == LOCAL_VERSION_INFO["version"]
+            and str(web_info.get("build") or "") == LOCAL_VERSION_INFO["build"]
+        )
+        result["upToDate"] = same
+        result["status"] = "up_to_date" if same else "outdated"
+        return result
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            # Older mobile deploy existed before version.json was introduced -> outdated!
+            result["web"] = {"version": "3.0.0 (إصدار قديم)", "build": "legacy", "changes": []}
+            result["upToDate"] = False
+            result["status"] = "outdated"
+            return result
+        result["ok"] = False
+        result["status"] = "error"
+        result["error"] = f"HTTP {e.code}"
+        return result
+    except Exception as e:
+        result["ok"] = False
+        result["status"] = "error"
+        result["error"] = str(e)[:180]
+        return result
+
+
+def _api_json(url: str, access_token: str, method: str = "GET", payload: dict = None) -> dict:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {
+        "Authorization": f"Bearer {access_token.strip()}",
+        "Content-Type": "application/json",
+    }
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", errors="ignore")[:400]
+        except Exception:
+            pass
+        raise RuntimeError(f"Firebase Hosting API {e.code}: {detail}")
+
+
+def deploy_mobile_to_firebase_hosting(project_id: str, access_token: str, mobile_dir: Path) -> dict:
+    """
+    Publishes all files in mobile_dir directly to https://<project_id>.web.app
+    using Firebase Hosting REST API v1beta1.
+    """
+    site_id = str(project_id or "").strip()
+    tok = str(access_token or "").strip()
+    if not site_id or not tok:
+        raise RuntimeError("Missing projectId or Google OAuth access token for Firebase Hosting")
+    if not mobile_dir.exists():
+        raise RuntimeError(f"Mobile directory not found: {mobile_dir}")
+
+    # Always stamp latest version.json before deploying
+    write_local_version_json(mobile_dir)
+
+    # 1. Collect & gzip-hash all deployable static files
+    files_map = {}
+    gzip_by_hash = {}
+    for f in sorted(mobile_dir.iterdir()):
+        if not f.is_file():
+            continue
+        if f.name in SKIP_DEPLOY_FILES or f.suffix.lower() == ".txt":
+            continue
+        raw = f.read_bytes()
+        gz = gzip.compress(raw, compresslevel=6, mtime=0)
+        h = hashlib.sha256(gz).hexdigest()
+        files_map["/" + f.name] = h
+        gzip_by_hash[h] = gz
+
+    if not files_map:
+        raise RuntimeError("No deployable files found in mobile directory")
+
+    # 2. Create new Firebase Hosting version with no-cache headers for sw.js & version.json
+    ver_resp = _api_json(
+        f"{HOSTING_API}/sites/{urllib.parse.quote(site_id)}/versions",
+        tok,
+        method="POST",
+        payload={
+            "config": {
+                "headers": [
+                    {"glob": "/sw.js", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                    {"glob": "/version.json", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                    {"glob": "/index.html", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                    {"glob": "/mobile-app.js", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                    {"glob": "/mobile-pwa.css", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                    {"glob": "/desktop-extras.css", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                ]
+            }
+        },
+    )
+    version_name = ver_resp.get("name")
+    if not version_name:
+        raise RuntimeError("Firebase Hosting did not return a version name")
+
+    # 3. Populate file manifest -> Firebase tells us which hashes actually need uploading
+    pop_resp = _api_json(
+        f"{HOSTING_API}/{version_name}:populateFiles",
+        tok,
+        method="POST",
+        payload={"files": files_map},
+    )
+    upload_url = str(pop_resp.get("uploadUrl") or "").rstrip("/")
+    required_hashes = list(pop_resp.get("uploadRequiredHashes") or [])
+
+    # 4. Upload only changed gzipped blobs
+    uploaded_count = 0
+    for h in required_hashes:
+        gz_bytes = gzip_by_hash.get(h)
+        if gz_bytes is None:
+            continue
+        req = urllib.request.Request(
+            f"{upload_url}/{h}",
+            data=gz_bytes,
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/octet-stream",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f"Upload failed ({resp.status}) for hash {h[:10]}")
+        uploaded_count += 1
+
+    # 5. Finalize version
+    _api_json(
+        f"{HOSTING_API}/{version_name}?update_mask=status",
+        tok,
+        method="PATCH",
+        payload={"status": "FINALIZED"},
+    )
+
+    # 6. Release live to https://<site_id>.web.app
+    rel_resp = _api_json(
+        f"{HOSTING_API}/sites/{urllib.parse.quote(site_id)}/releases?versionName={urllib.parse.quote(version_name)}",
+        tok,
+        method="POST",
+        payload={},
+    )
+
+    live_url = f"https://{site_id}.web.app"
+    return {
+        "ok": True,
+        "liveUrl": live_url,
+        "version": LOCAL_VERSION_INFO["version"],
+        "build": LOCAL_VERSION_INFO["build"],
+        "totalFiles": len(files_map),
+        "uploadedFiles": uploaded_count,
+        "releaseName": rel_resp.get("name", ""),
+        "deployedAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
