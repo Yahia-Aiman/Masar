@@ -130,6 +130,121 @@ def safe_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(6)}"
 
 
+SESSION_TOKEN = secrets.token_hex(24)
+
+ALLOWED_UPLOAD_EXTS = {
+    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls",
+    ".csv", ".txt", ".zip",
+}
+
+SAFE_INLINE_MIMES = {
+    "application/pdf",
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "text/plain",
+}
+
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def is_allowed_host(host_header: str) -> bool:
+    h = str(host_header or "").strip().lower()
+    return h in (f"{HOST}:{PORT}", f"localhost:{PORT}", f"127.0.0.1:{PORT}")
+
+
+def is_authorized_api_request(method: str, path: str, headers: dict, query_params: dict) -> bool:
+    """
+    Enforces localhost API protection:
+    - Native Masar.exe tray (no Origin AND no Sec-Fetch-Site) allowed ONLY on 3 minimal routes.
+    - Extension Bearer routes validate their own syncToken in handler.
+    - All other /api/* requests require per-process SESSION_TOKEN via X-Masar-Session or ?token=.
+    """
+    lower_hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    origin = lower_hdrs.get("origin", "").strip()
+    sfs = lower_hdrs.get("sec-fetch-site", "").strip()
+    is_native_no_browser = (not origin) and (not sfs)
+
+    if path == "/api/health" and method == "GET" and is_native_no_browser:
+        return True
+    if path == "/api/desktop/notifications" and method == "GET" and is_native_no_browser:
+        consumer = ((query_params or {}).get("consumer") or ["tray"])[0]
+        if consumer == "tray":
+            return True
+    if path == "/api/system/shutdown" and method == "POST" and is_native_no_browser:
+        return True
+    if path in ("/api/sync/config", "/api/sync/ingest"):
+        return True
+    if origin and origin not in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"):
+        if not (
+            origin.startswith("chrome-extension://")
+            or origin.startswith("edge-extension://")
+            or origin.startswith("moz-extension://")
+            or origin.startswith("extension://")
+        ):
+            return False
+    hdr_tok = lower_hdrs.get("x-masar-session", "").strip()
+    qs_tok = ((query_params or {}).get("token") or [""])[0].strip()
+    cand = hdr_tok or qs_tok
+    return bool(cand and secrets.compare_digest(cand, SESSION_TOKEN))
+
+
+def redact_settings_for_client(settings: dict) -> dict:
+    s = dict(settings or {})
+    gem = str(s.get("geminiApiKey") or "").strip()
+    tg = str(s.get("telegramBotToken") or "").strip()
+    rt = str(s.get("firebaseRefreshToken") or "").strip()
+    s["hasGeminiApiKey"] = bool(gem)
+    s["hasTelegramBotToken"] = bool(tg)
+    s["cloudConnected"] = bool(
+        s.get("firebaseUid") and rt and (s.get("firebaseConfig") or {}).get("projectId")
+    )
+    s["geminiApiKey"] = ""
+    s["telegramBotToken"] = ""
+    s["firebaseRefreshToken"] = ""
+    s["syncToken"] = ""
+    return s
+
+
+def is_allowed_upload_filename(file_name: str) -> bool:
+    ext = Path(str(file_name or "")).suffix.lower()
+    return ext in ALLOWED_UPLOAD_EXTS
+
+
+def is_safe_inline_mime(mime_type: str) -> bool:
+    base = str(mime_type or "").split(";", 1)[0].strip().lower()
+    return base in SAFE_INLINE_MIMES
+
+
+def safe_resolve_stored_file(stored_name: str, files_dir: Path = None):
+    name = str(stored_name or "").strip()
+    if not name or "\\" in name or "/" in name or Path(name).name != name:
+        return None
+    root = (files_dir or FILES_DIR).resolve()
+    cand = (root / name).resolve()
+    if not cand.is_relative_to(root) or not cand.exists() or not cand.is_file():
+        return None
+    return cand
+
+
+def sanitize_hex_color(raw_color: str, default: str = "#5b6bf0") -> str:
+    val = str(raw_color or "").strip()
+    return val if HEX_COLOR_RE.match(val) else default
+
+
+def is_valid_hosting_url(raw_url: str) -> bool:
+    u = str(raw_url or "").strip()
+    if not u:
+        return True
+    try:
+        p = urlparse(u)
+        return p.scheme == "https" and bool(p.hostname) and "." in p.hostname
+    except Exception:
+        return False
+
+
 def sanitize_url(raw: str) -> str:
     if not isinstance(raw, str):
         return ""
@@ -331,10 +446,11 @@ def cleanup_orphan_files(db: dict, files_dir: Path, max_age_days: int = 7) -> di
         stored = str(meta.get("storedFileName") or "").strip()
         if not stored:
             continue
-        fpath = files_dir / stored
-        if not fpath.exists():
-            del files_meta[fid]
-            deleted_count += 1
+        fpath = safe_resolve_stored_file(stored, files_dir)
+        if not fpath:
+            if not (files_dir / stored).exists():
+                del files_meta[fid]
+                deleted_count += 1
             continue
         try:
             st = fpath.stat()
@@ -1211,13 +1327,15 @@ def ingest_synced_payload(payload: dict) -> dict:
                 raw_bytes = base64.b64decode(b64_data)
                 if not raw_bytes or len(raw_bytes) > 10_500_000:
                     return ""
-                ext = Path(fname).suffix[:10] or (".jpg" if "jpeg" in mime_hint else (".png" if "png" in mime_hint else ".pdf"))
-                if not re.match(r"^\.[a-zA-Z0-9]+$", ext):
-                    ext = ".bin"
+                ext = Path(fname).suffix.lower()[:10] or (".jpg" if "jpeg" in mime_hint else (".png" if "png" in mime_hint else ".pdf"))
+                if ext not in ALLOWED_UPLOAD_EXTS:
+                    return ""
+                if ext == ".pdf" and not raw_bytes.startswith(b"%PDF"):
+                    return ""
                 fid = f"f_{secrets.token_hex(10)}"
                 stored = f"{fid}{ext}"
                 (FILES_DIR / stored).write_bytes(raw_bytes)
-                mime_t = str(mime_hint or mimetypes.guess_type(fname)[0] or "application/pdf")[:100]
+                mime_t = mimetypes.guess_type(f"file{ext}")[0] or "application/octet-stream"
                 DB["filesMeta"][fid] = {
                     "id": fid,
                     "originalName": fname[:160],
@@ -1633,10 +1751,22 @@ def telegram_polling_loop():
                         continue
 
                     if text.startswith("/start"):
+                        parts = text.split(None, 1)
+                        provided_code = parts[1].strip() if len(parts) > 1 else ""
                         if not saved_chat:
+                            with DB_LOCK:
+                                pairing_code = str(DB["settings"].get("telegramPairingCode") or "").strip()
+                            if not pairing_code or not provided_code or not secrets.compare_digest(provided_code, pairing_code):
+                                send_telegram_direct(
+                                    token,
+                                    chat_id,
+                                    "مسار: أرسل رمز الإقران الصحيح مع الأمر: /start <code> (تجده في إعدادات مسار على جهازك).",
+                                )
+                                continue
                             with DB_LOCK:
                                 DB["settings"]["telegramChatId"] = chat_id
                                 DB["settings"]["telegramEnabled"] = True
+                                DB["settings"]["telegramPairingCode"] = ""
                                 save_db(DB)
                                 saved_chat = chat_id
                         if chat_id == saved_chat:
@@ -1647,7 +1777,7 @@ def telegram_polling_loop():
                             )
                         continue
 
-                    if saved_chat and chat_id != saved_chat:
+                    if not saved_chat or chat_id != saved_chat:
                         continue
 
                     res = ingest_synced_payload({
@@ -1718,7 +1848,7 @@ def gemini_extract_message(api_key: str, raw_text: str, courses: list) -> dict:
         f"Known courses: {course_names}\n"
         f"--- MESSAGE ---\n{raw_text[:6000]}"
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key.strip()}"
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
     body = json.dumps({
         "system_instruction": {"parts": [{"text": sys_prompt}]},
         "contents": [{"parts": [{"text": user_prompt}]}],
@@ -1728,7 +1858,12 @@ def gemini_extract_message(api_key: str, raw_text: str, courses: list) -> dict:
         },
     }).encode("utf-8")
 
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key.strip()},
+        method="POST",
+    )
     with urllib.request.urlopen(req, timeout=20) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
@@ -1835,18 +1970,22 @@ def create_desktop_shortcut() -> str:
     exe = str(get_exe_path())
     icon = str(ASSETS_DIR / "masar.ico")
     workdir = str(ROOT_DIR)
+    env = os.environ.copy()
+    env["MASAR_EXE"] = exe
+    env["MASAR_WORKDIR"] = workdir
+    env["MASAR_ICON"] = icon
     ps = (
         '$ws = New-Object -ComObject WScript.Shell; '
         '$desk = [Environment]::GetFolderPath("Desktop"); '
         '$sc = $ws.CreateShortcut((Join-Path $desk "Masar - مسار.lnk")); '
-        f'$sc.TargetPath = "{exe}"; '
-        f'$sc.WorkingDirectory = "{workdir}"; '
-        f'$sc.IconLocation = "{icon}"; '
+        '$sc.TargetPath = $env:MASAR_EXE; '
+        '$sc.WorkingDirectory = $env:MASAR_WORKDIR; '
+        '$sc.IconLocation = $env:MASAR_ICON; '
         '$sc.Description = "Masar Academic Deadline & Study Planner"; '
         '$sc.Save(); '
         'Write-Output $sc.FullName'
     )
-    res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, check=True)
+    res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, check=True, env=env)
     return res.stdout.strip()
 
 
@@ -1869,9 +2008,13 @@ class MasarHandler(BaseHTTPRequestHandler):
         ):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Masar-Session")
 
     def do_OPTIONS(self):
+        if not is_allowed_host(self.headers.get("Host", "")):
+            self.send_response(403)
+            self.end_headers()
+            return
         self.send_response(204)
         self._set_cors()
         self.end_headers()
@@ -1918,6 +2061,13 @@ class MasarHandler(BaseHTTPRequestHandler):
     def _handle_get(self):
         parsed = urlparse(self.path)
         p = parsed.path
+        if not is_allowed_host(self.headers.get("Host", "")):
+            self._send_json({"error": "Forbidden host"}, 403)
+            return
+        if p.startswith("/api/"):
+            if not is_authorized_api_request("GET", p, dict(self.headers), parse_qs(parsed.query)):
+                self._send_json({"error": "Unauthorized"}, 403)
+                return
 
         if p == "/api/health":
             self._send_json({"ok": True, "port": PORT, "version": "2.1-desktop-autosync"})
@@ -1940,7 +2090,7 @@ class MasarHandler(BaseHTTPRequestHandler):
                     for c in DB["courses"]
                     if c.get("semesterId") == sem_id and str(c.get("name") or "").strip()
                 ]
-            if not bearer or bearer != expected:
+            if not expected or not bearer or not secrets.compare_digest(bearer, expected):
                 self._send_json({"error": "رمز المزامنة غير صحيح — أعد تحميل الإضافة من برنامج مسار."}, 401)
                 return
             self._send_json({"ok": True, "monitoredWhatsAppGroups": groups, "desktopCourses": desktop_courses})
@@ -1965,7 +2115,7 @@ class MasarHandler(BaseHTTPRequestHandler):
             is_deploy_mode = mode == "deploy"
             with DB_LOCK:
                 cfg = DB["settings"].get("firebaseConfig") or {}
-            cfg_json = json.dumps(cfg, ensure_ascii=False)
+            cfg_json = json.dumps(cfg, ensure_ascii=False).replace("<", "\\u003c")
             ver_str = firebase_hosting_deploy.LOCAL_VERSION_INFO["version"]
             page_title = "مسار — نشر تحديث الموبايل على الويب" if is_deploy_mode else "مسار — ربط حساب جوجل والموبايل"
             heading = f"نشر تحديث مسار (v{ver_str}) على الويب" if is_deploy_mode else "ربط مسار بحساب جوجل (Firebase)"
@@ -2008,7 +2158,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
   const app = initializeApp(cfg);
   const auth = getAuth(app);
   const provider = new GoogleAuthProvider();
-  provider.addScope('https://www.googleapis.com/auth/firebase.hosting');
+  if (isDeployMode) {{
+    provider.addScope('https://www.googleapis.com/auth/firebase.hosting');
+  }}
   btn.addEventListener('click', async () => {{
     btn.disabled = true;
     st.className = 'status';
@@ -2024,12 +2176,12 @@ if (!cfg.apiKey || !cfg.projectId) {{
         st.textContent = 'تم التأكيد ✓ جاري رفع ملفات الإصدار الجديد على Firebase Hosting...';
         await fetch('/api/cloud/auth', {{
           method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
+          headers: {{ 'Content-Type': 'application/json', 'X-Masar-Session': '{SESSION_TOKEN}' }},
           body: JSON.stringify({{ uid: user.uid, email: user.email || '', refreshToken: rtok, hostingAccessToken: hostingToken, skipAutoDeploy: true }})
         }}).catch(() => {{}});
         const dResp = await fetch('/api/cloud/deploy-web', {{
           method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
+          headers: {{ 'Content-Type': 'application/json', 'X-Masar-Session': '{SESSION_TOKEN}' }},
           body: JSON.stringify({{ hostingAccessToken: hostingToken }})
         }});
         const dData = await dResp.json();
@@ -2040,7 +2192,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
       }} else {{
         const resp = await fetch('/api/cloud/auth', {{
           method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
+          headers: {{ 'Content-Type': 'application/json', 'X-Masar-Session': '{SESSION_TOKEN}' }},
           body: JSON.stringify({{ uid: user.uid, email: user.email || '', refreshToken: rtok, hostingAccessToken: hostingToken }})
         }});
         const data = await resp.json();
@@ -2057,7 +2209,16 @@ if (!cfg.apiKey || !cfg.projectId) {{
   }});
 }}
 </script></body></html>"""
-            self._send_bytes(html_doc.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_bytes(
+                html_doc.encode("utf-8"),
+                "text/html; charset=utf-8",
+                extra_headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "Referrer-Policy": "no-referrer",
+                    "Cache-Control": "no-store",
+                },
+            )
             return
 
         if p == "/api/cloud/version-check":
@@ -2067,14 +2228,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
 
         if p == "/api/state":
             with DB_LOCK:
-                safe_settings = dict(DB["settings"])
-                # Never expose raw refreshToken to frontend JS state
-                safe_settings["cloudConnected"] = bool(
-                    safe_settings.get("firebaseUid")
-                    and safe_settings.get("firebaseRefreshToken")
-                    and (safe_settings.get("firebaseConfig") or {}).get("projectId")
-                )
-                safe_settings["firebaseRefreshToken"] = ""
+                safe_settings = redact_settings_for_client(DB["settings"])
                 last_pdf = None
                 lp_id = str(safe_settings.get("lastSchedulePdfId") or "").strip()
                 if lp_id and lp_id in DB["filesMeta"]:
@@ -2142,7 +2296,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
 
         if p == "/api/backup/export":
             with DB_LOCK:
-                raw = json.dumps(DB, ensure_ascii=False, indent=2).encode("utf-8")
+                export_db = dict(DB)
+                export_db["settings"] = redact_settings_for_client(DB["settings"])
+                raw = json.dumps(export_db, ensure_ascii=False, indent=2).encode("utf-8")
             self._send_bytes(
                 raw,
                 "application/json; charset=utf-8",
@@ -2160,21 +2316,26 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not meta:
                 self._send_json({"error": "File not found"}, 404)
                 return
-            fpath = (FILES_DIR / meta["storedFileName"]).resolve()
-            if not str(fpath).startswith(str(FILES_DIR.resolve())) or not fpath.exists():
+            fpath = safe_resolve_stored_file(meta.get("storedFileName") or "")
+            if not fpath:
                 self._send_json({"error": "File missing on disk"}, 404)
                 return
             qs = parse_qs(parsed.query)
-            force_dl = (qs.get("download") or ["0"])[0] == "1"
+            mime_val = str(meta.get("mimeType") or "application/octet-stream")
+            force_dl = (qs.get("download") or ["0"])[0] == "1" or not is_safe_inline_mime(mime_val)
             disp = "attachment" if force_dl else "inline"
             safe_name = re.sub(r"[^a-zA-Z0-9._\- ]", "_", meta.get("originalName", "file"))
+            file_headers = {
+                "Content-Disposition": f'{disp}; filename="{safe_name}"',
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            }
+            if mime_val.split(";", 1)[0].strip().lower() != "application/pdf":
+                file_headers["Content-Security-Policy"] = "sandbox"
             self._send_bytes(
                 fpath.read_bytes(),
-                meta.get("mimeType") or "application/octet-stream",
-                extra_headers={
-                    "Content-Disposition": f'{disp}; filename="{safe_name}"',
-                    "X-Content-Type-Options": "nosniff",
-                },
+                mime_val,
+                extra_headers=file_headers,
             )
             return
 
@@ -2189,9 +2350,10 @@ if (!cfg.apiKey || !cfg.projectId) {{
             ".ico": "image/x-icon",
         }
         rel_name = p.lstrip("/")
-        if rel_name and "/" not in rel_name:
-            cand = (UI_DIR / rel_name).resolve()
-            if str(cand).startswith(str(UI_DIR.resolve())) and cand.is_file() and cand.suffix.lower() in ui_static_mimes:
+        if rel_name and "/" not in rel_name and "\\" not in rel_name and Path(rel_name).name == rel_name:
+            ui_root = UI_DIR.resolve()
+            cand = (ui_root / rel_name).resolve()
+            if cand.is_relative_to(ui_root) and cand.is_file() and cand.suffix.lower() in ui_static_mimes:
                 cache_hdr = {"Cache-Control": "public, max-age=86400"} if cand.suffix.lower() == ".woff2" else {"Cache-Control": "no-store"}
                 self._send_bytes(cand.read_bytes(), ui_static_mimes[cand.suffix.lower()], extra_headers=cache_hdr)
                 return
@@ -2208,10 +2370,23 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 self._send_bytes(ico.read_bytes(), "image/x-icon")
                 return
 
-        # Serve SPA UI
+        # Serve SPA UI with per-process session token injected
         index_file = UI_DIR / "index.html"
         if index_file.exists():
-            self._send_bytes(index_file.read_bytes(), "text/html; charset=utf-8")
+            html_txt = index_file.read_text(encoding="utf-8")
+            meta_tag = f'<meta name="masar-token" content="{SESSION_TOKEN}">'
+            if "</head>" in html_txt:
+                html_txt = html_txt.replace("</head>", f"{meta_tag}\n</head>", 1)
+            self._send_bytes(
+                html_txt.encode("utf-8"),
+                "text/html; charset=utf-8",
+                extra_headers={
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "SAMEORIGIN",
+                    "Referrer-Policy": "same-origin",
+                    "Cache-Control": "no-store",
+                },
+            )
         else:
             self._send_json({"error": "UI missing"}, 404)
 
@@ -2229,6 +2404,13 @@ if (!cfg.apiKey || !cfg.projectId) {{
         global SYNC_VERSION
         parsed = urlparse(self.path)
         p = parsed.path
+        if not is_allowed_host(self.headers.get("Host", "")):
+            self._send_json({"error": "Forbidden host"}, 403)
+            return
+        if p.startswith("/api/"):
+            if not is_authorized_api_request("POST", p, dict(self.headers), parse_qs(parsed.query)):
+                self._send_json({"error": "Unauthorized"}, 403)
+                return
         try:
             body = self._read_json()
         except Exception as e:
@@ -2250,7 +2432,18 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 rules_changed = "reminderRules" in body
                 for k, v in body.items():
                     if k in allowed:
+                        if k in ("geminiApiKey", "telegramBotToken") and not str(v or "").strip():
+                            # Write-only secret fields: empty input preserves stored secret unless explicitly cleared
+                            continue
                         DB["settings"][k] = normalize_reminder_rules(v) if k == "reminderRules" else v
+                if body.get("clearGeminiApiKey"):
+                    DB["settings"]["geminiApiKey"] = ""
+                if body.get("clearTelegramBotToken"):
+                    DB["settings"]["telegramBotToken"] = ""
+                    DB["settings"]["telegramPairingCode"] = ""
+                if str(DB["settings"].get("telegramBotToken") or "").strip() and not str(DB["settings"].get("telegramChatId") or "").strip():
+                    if not str(DB["settings"].get("telegramPairingCode") or "").strip():
+                        DB["settings"]["telegramPairingCode"] = secrets.token_hex(4).upper()
                 DB["settings"]["updatedAt"] = iso_now()
                 if rules_changed:
                     # Reset sent keys on unfinished future tasks so new custom cadence takes effect cleanly
@@ -2262,7 +2455,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 save_db(DB)
                 if wa_changed:
                     ensure_sync_token_and_extension()
-                self._send_json({"ok": True, "settings": DB["settings"], "tasks": DB["tasks"]})
+                self._send_json({"ok": True, "settings": redact_settings_for_client(DB["settings"]), "tasks": DB["tasks"]})
             return
 
         # --- Auto-Sync Extension Ingest, Token Rotation & Folder Open ---
@@ -2271,7 +2464,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
             bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
             with DB_LOCK:
                 expected = str(DB["settings"].get("syncToken") or "")
-            if not bearer or bearer != expected:
+            if not expected or not bearer or not secrets.compare_digest(bearer, expected):
                 self._send_json({"error": "رمز المزامنة غير صحيح أو قديم — أعد تحميل الإضافة من مسار."}, 401)
                 return
             try:
@@ -2346,7 +2539,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "semesterId": sem_id,
                     "name": name,
                     "code": str(body.get("code") or "").strip().upper()[:24],
-                    "color": str(body.get("color") or COURSE_COLORS[len(DB["courses"]) % len(COURSE_COLORS)]),
+                    "color": sanitize_hex_color(body.get("color") or COURSE_COLORS[len(DB["courses"]) % len(COURSE_COLORS)]),
                     "icon": str(body.get("icon") or COURSE_ICONS[len(DB["courses"]) % len(COURSE_ICONS)]),
                     "teamsChannel": str(body.get("teamsChannel") or "").strip()[:120],
                     "whatsappGroup": str(body.get("whatsappGroup") or "").strip()[:120],
@@ -2368,7 +2561,10 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 for f in ("name", "code", "color", "icon", "teamsChannel", "whatsappGroup"):
                     if f in body:
                         val = str(body[f] or "").strip()
-                        c[f] = val.upper()[:24] if f == "code" else val[:120]
+                        if f == "color":
+                            c[f] = sanitize_hex_color(val, c.get("color") or "#5b6bf0")
+                        else:
+                            c[f] = val.upper()[:24] if f == "code" else val[:120]
                 c["updatedAt"] = iso_now()
                 save_db(DB)
                 self._send_json({"ok": True, "course": c})
@@ -2595,8 +2791,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not meta:
                 self._send_json({"error": "لا يوجد ملف جدول PDF محفوظ لإعادة قراءته."}, 404)
                 return
-            fpath = FILES_DIR / str(meta.get("storedFileName") or "")
-            if not fpath.exists():
+            fpath = safe_resolve_stored_file(meta.get("storedFileName") or "")
+            if not fpath:
                 self._send_json({"error": "ملف الـ PDF المحفوظ غير موجود على الجهاز."}, 404)
                 return
             raw_bytes = fpath.read_bytes()
@@ -2744,9 +2940,14 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not raw_bytes or len(raw_bytes) > 25 * 1024 * 1024:
                 self._send_json({"error": "File must be between 1 byte and 25 MB"}, 400)
                 return
-            ext = Path(file_name).suffix[:12] or ".bin"
-            if not re.match(r"^\.[a-zA-Z0-9]+$", ext):
-                ext = ".bin"
+            ext = Path(file_name).suffix.lower()[:12]
+            if not is_allowed_upload_filename(file_name):
+                self._send_json({"error": f"نوع الملف غير مسموح به لأسباب أمنية ({ext or 'unknown'})"}, 400)
+                return
+            if ext == ".pdf" and not raw_bytes.startswith(b"%PDF"):
+                self._send_json({"error": "محتوى الملف لا يطابق صيغة PDF"}, 400)
+                return
+            mime_type = mimetypes.guess_type(f"file{ext}")[0] or "application/octet-stream"
             fid = f"f_{secrets.token_hex(10)}"
             stored = f"{fid}{ext}"
             (FILES_DIR / stored).write_bytes(raw_bytes)
@@ -2771,8 +2972,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not meta:
                 self._send_json({"error": "File not found"}, 404)
                 return
-            fpath = (FILES_DIR / meta["storedFileName"]).resolve()
-            if not fpath.exists():
+            fpath = safe_resolve_stored_file(meta.get("storedFileName") or "")
+            if not fpath:
                 self._send_json({"error": "File missing"}, 404)
                 return
             if os.name == "nt":
@@ -2814,6 +3015,23 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 return
             with DB_LOCK:
                 restored = normalize_db(incoming)
+                # Preserve existing secrets when importing a redacted backup
+                for sk in ("geminiApiKey", "telegramBotToken", "firebaseRefreshToken", "syncToken"):
+                    if not str(restored["settings"].get(sk) or "").strip():
+                        restored["settings"][sk] = DB["settings"].get(sk, "")
+                # Sanitize imported filesMeta storedFileName against path traversal
+                safe_fm = {}
+                for fk, fv in (restored.get("filesMeta") or {}).items():
+                    if isinstance(fv, dict):
+                        sn = str(fv.get("storedFileName") or "").strip()
+                        if sn and Path(sn).name == sn and "/" not in sn and "\\" not in sn:
+                            safe_fm[fk] = fv
+                restored["filesMeta"] = safe_fm
+                if not is_valid_hosting_url(restored["settings"].get("firebaseHostingUrl") or ""):
+                    restored["settings"]["firebaseHostingUrl"] = ""
+                for crs in (restored.get("courses") or []):
+                    if isinstance(crs, dict):
+                        crs["color"] = sanitize_hex_color(crs.get("color") or "#5b6bf0")
                 DB.clear()
                 DB.update(restored)
                 SYNC_VERSION += 1
@@ -2836,6 +3054,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     DB["settings"]["firebaseConfig"] = clean_cfg
                     write_mobile_firebase_config(clean_cfg)
                 if "firebaseHostingUrl" in body:
+                    if not is_valid_hosting_url(hosting_url):
+                        self._send_json({"error": "رابط استضافة الموبايل يجب أن يبدأ بـ https://"}, 400)
+                        return
                     DB["settings"]["firebaseHostingUrl"] = hosting_url
                 save_db(DB, trigger_cloud=False)
             self._send_json({"ok": True})

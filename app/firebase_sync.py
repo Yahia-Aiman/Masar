@@ -305,9 +305,12 @@ def sync_small_local_files(project_id: str, uid: str, id_token: str, db: dict, f
         meta = files_meta.get(fid)
         if not meta:
             continue
-        stored_name = meta.get("storedFileName") or meta.get("storedName") or ""
-        fpath = files_dir / stored_name
-        if not fpath.exists() or not fpath.is_file():
+        stored_name = str(meta.get("storedFileName") or meta.get("storedName") or "").strip()
+        if not stored_name or Path(stored_name).name != stored_name:
+            continue
+        files_root = files_dir.resolve()
+        fpath = (files_root / stored_name).resolve()
+        if not fpath.is_relative_to(files_root) or not fpath.exists() or not fpath.is_file():
             continue
         try:
             if fpath.stat().st_size > MAX_CLOUD_FILE_BYTES:

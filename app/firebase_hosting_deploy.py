@@ -20,18 +20,34 @@ from pathlib import Path
 HOSTING_API = "https://firebasehosting.googleapis.com/v1beta1"
 
 LOCAL_VERSION_INFO = {
-    "version": "3.9.0",
-    "build": "2026.12.22.16",
-    "releasedAt": "2026-12-22T18:35:00+02:00",
+    "version": "3.10.0",
+    "build": "2026.12.22.17",
+    "releasedAt": "2026-12-22T18:50:00+02:00",
     "changes": [
-        "تحسين الأداء والاستقرار (الباقة أ): إيقاف حلقة المزامنة وإعادة الكتابة كل 20 ثانية وحماية البيانات أثناء التزامن",
-        "إصلاح زر معاينة ملف PDF داخل نافذة جدول الفاينال + إصلاح مؤقت التركيز (15/25/45 دقيقة) على الموبايل",
-        "إصلاح تسريب الذاكرة (AudioContext و Blob URLs) وتقليل استهلاك البطارية في الخلفية",
-        "ترقية إضافة المتصفح v3.4.0: حماية OData وفحص نوع وحجم ملفات SharePoint ومنع الإرسال المتكرر",
+        "تعزيز الأمان الشامل (الباقة ب): حماية واجهة الخادم المحلي برمز جلسة ومنع هجمات DNS Rebinding وCSRF",
+        "حجب المفاتيح السرية من الواجهة والنسخ الاحتياطي وتفعيل قائمة سماح صارمة لرفع الملفات وتقييد المعاينة الآمنة",
+        "حماية الإضافة v3.5.0 وربط تليجرام برمز إقران وقواعد Firestore محكمة وتأكيد استبدال إعدادات الموبايل",
     ],
 }
 
-SKIP_DEPLOY_FILES = {"firebase.json", "firestore.rules", "desktop.ini", ".DS_Store"}
+ALLOWED_DEPLOY_FILES = {
+    "index.html",
+    "mobile-app.js",
+    "mobile-pwa.css",
+    "style.css",
+    "desktop-extras.css",
+    "sw.js",
+    "manifest.webmanifest",
+    "version.json",
+    "firebase-config.js",
+    "masar.svg",
+    "arabic.woff2",
+    "inter-bold.woff2",
+    "inter-regular.woff2",
+    "icon-192.png",
+    "icon-512.png",
+    "apple-touch-icon.png",
+}
 
 
 def write_local_version_json(mobile_dir: Path) -> Path:
@@ -133,7 +149,7 @@ def deploy_mobile_to_firebase_hosting(project_id: str, access_token: str, mobile
     for f in sorted(mobile_dir.iterdir()):
         if not f.is_file():
             continue
-        if f.name in SKIP_DEPLOY_FILES or f.suffix.lower() == ".txt":
+        if f.name not in ALLOWED_DEPLOY_FILES:
             continue
         raw = f.read_bytes()
         gz = gzip.compress(raw, compresslevel=6, mtime=0)
@@ -152,6 +168,14 @@ def deploy_mobile_to_firebase_hosting(project_id: str, access_token: str, mobile
         payload={
             "config": {
                 "headers": [
+                    {
+                        "glob": "**",
+                        "headers": {
+                            "X-Content-Type-Options": "nosniff",
+                            "X-Frame-Options": "DENY",
+                            "Referrer-Policy": "strict-origin-when-cross-origin",
+                        },
+                    },
                     {"glob": "/sw.js", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                     {"glob": "/version.json", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                     {"glob": "/index.html", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},

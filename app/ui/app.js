@@ -153,29 +153,39 @@ const MATERIAL_KINDS = [
 ];
 const materialKindLabel = (t) => (MATERIAL_KINDS.find((k) => k.key === materialKind(t))?.singular) || 'شرح';
 
+const safeHttpUrl = (u) => {
+  const s = String(u || '').trim();
+  return (s.startsWith('https://') || s.startsWith('http://')) ? s : '';
+};
+const safeHexColor = (c, fallback = '#5b6bf0') => /^#[0-9a-f]{6}$/i.test(String(c || '').trim()) ? String(c).trim() : fallback;
+
 function buildAttachmentPreview(a) {
   if (!a) return null;
   const name = String(a.name || '');
   const isImg = /\.(png|jpe?g|webp|gif|bmp)$/i.test(name);
   if (a.localFileId) {
-    const base = '/api/files/' + encodeURIComponent(a.localFileId);
+    const base = apiDirectUrl('/api/files/' + encodeURIComponent(a.localFileId));
     return { mode: isImg ? 'img' : 'iframe', url: isImg ? base : (base + '#view=FitH'), local: true, name };
   }
-  const raw = String(a.previewUrl || a.originalUrl || '').trim();
+  const raw = safeHttpUrl(a.previewUrl || a.originalUrl || '');
   if (!raw) return null;
   const gdrive = raw.match(/drive\.google\.com\/file\/d\/([^/?#]+)/i);
   if (gdrive) {
     return { mode: 'iframe', url: 'https://drive.google.com/file/d/' + gdrive[1] + '/preview', local: false, name };
   }
-  if (/sharepoint\.com/i.test(raw)) {
-    let view = raw;
-    const dlMatch = raw.match(/^(https:\/\/[^/]+).*?SourceUrl=([^&]+)/i);
-    if (dlMatch) {
-      try { view = dlMatch[1] + decodeURIComponent(dlMatch[2]); } catch {}
+  try {
+    const parsedHost = new URL(raw).hostname.toLowerCase();
+    if (parsedHost === 'sharepoint.com' || parsedHost.endsWith('.sharepoint.com')) {
+      let view = raw;
+      const dlMatch = raw.match(/^(https:\/\/[^/]+).*?SourceUrl=([^&]+)/i);
+      if (dlMatch) {
+        try { view = dlMatch[1] + decodeURIComponent(dlMatch[2]); } catch {}
+      }
+      const safeView = safeHttpUrl(view) || raw;
+      const sep = safeView.includes('?') ? '&' : '?';
+      return { mode: 'iframe', url: safeView.includes('web=1') ? safeView : (safeView + sep + 'web=1'), local: false, name, externalUrl: raw };
     }
-    const sep = view.includes('?') ? '&' : '?';
-    return { mode: 'iframe', url: view.includes('web=1') ? view : (view + sep + 'web=1'), local: false, name, externalUrl: raw };
-  }
+  } catch {}
   if (isImg) return { mode: 'img', url: raw, local: false, name };
   if (/\.pdf(\?|$)/i.test(raw)) return { mode: 'iframe', url: raw, local: false, name };
   return null;
@@ -189,7 +199,7 @@ function previewBoxHTML(t, att, fullscreen = false) {
   const media = spec.mode === 'img'
     ? '<img class="preview-img" src="' + esc(spec.url) + '" alt="' + esc(spec.name) + '">'
     : '<iframe class="preview-frame" src="' + esc(spec.url) + '" title="' + esc(spec.name) + '" loading="lazy"></iframe>';
-  const extHref = att.originalUrl || spec.url;
+  const extHref = safeHttpUrl(att.originalUrl) || spec.url;
   return '<div class="preview-box">' +
     '<div class="preview-bar"><strong style="overflow-wrap:anywhere">' + icon('eye') + ' &nbsp;معاينة: <bdi>' + esc(spec.name) + '</bdi></strong>' +
     '<div style="display:flex;gap:6px;flex-shrink:0">' +
@@ -242,7 +252,7 @@ function getCourseIdentity(courseObj) {
   const full = courseObj.code ? `${courseObj.code} — ${name}` : name;
   const known = KNOWN_COURSE_IDENTITIES.find((k) => k.match.test(name) || k.match.test(courseObj.code || ''));
   const h = hashStr(String(courseObj.id || name));
-  const color = courseObj.color || known?.color || REF_PALETTE[h % REF_PALETTE.length];
+  const color = safeHexColor(courseObj.color, known?.color || REF_PALETTE[h % REF_PALETTE.length]);
   const ic = (courseObj.icon && art[courseObj.icon]) ? courseObj.icon : (known?.icon || REF_ICONS[h % REF_ICONS.length]);
   const alias = courseObj.code || known?.alias || name.split(/\s+/).slice(0, 2).join(' ').slice(0, 12);
   return { name, full, color, icon: ic, alias };
@@ -287,8 +297,19 @@ let loadState = 'loading'; // 'loading' | 'ready' | 'error'
 let loadErrorMsg = '';
 let unreadDesktopAlerts = 0;
 
+const MASAR_SESSION_TOKEN = document.querySelector('meta[name="masar-token"]')?.content || '';
+function apiDirectUrl(path) {
+  if (!MASAR_SESSION_TOKEN) return path;
+  const hashIdx = path.indexOf('#');
+  const base = hashIdx >= 0 ? path.slice(0, hashIdx) : path;
+  const hash = hashIdx >= 0 ? path.slice(hashIdx) : '';
+  const sep = base.includes('?') ? '&' : '?';
+  return base + sep + 'token=' + encodeURIComponent(MASAR_SESSION_TOKEN) + hash;
+}
+
 async function api(path, method = 'GET', body = null) {
   const opts = { method, headers: {} };
+  if (MASAR_SESSION_TOKEN) opts.headers['X-Masar-Session'] = MASAR_SESSION_TOKEN;
   if (body !== null) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
@@ -969,7 +990,7 @@ function waCardHTML(t) {
         const pv = buildAttachmentPreview(a);
         const pvBtn = pv ? '<button type="button" class="preview-btn" data-act="previewModal" data-v="' + esc(t.id + '|' + a.id) + '">' + icon('eye') + 'معاينة</button>' : '';
         if (a.localFileId) {
-          return pvBtn + '<a class="mat-file-pill" href="/api/files/' + encodeURIComponent(a.localFileId) + '?download=1" download="' + esc(a.name) + '">' +
+          return pvBtn + '<a class="mat-file-pill" href="' + esc(apiDirectUrl('/api/files/' + encodeURIComponent(a.localFileId) + '?download=1')) + '" download="' + esc(a.name) + '">' +
             icon('download') + '<bdi>' + esc(a.name) + '</bdi></a>';
         }
         const href = a.originalUrl || '';
@@ -1320,7 +1341,7 @@ function showDetail(t) {
     btn('done', good ? 'إعادة فتح' : 'إكمال المهمة', good ? 'reset' : 'check', 'control', t.id) +
     '</div>') +
     '<div class="between">' + btn('edit', 'تعديل', 'edit', 'link', t.id) +
-    (!noDue && p.hasDate ? '<a class="link" style="text-decoration:none" href="/api/export/ics?taskId=' + encodeURIComponent(t.id) + '">تصدير .ics</a>' : '') +
+    (!noDue && p.hasDate ? '<a class="link" style="text-decoration:none" href="' + esc(apiDirectUrl('/api/export/ics?taskId=' + encodeURIComponent(t.id))) + '">تصدير .ics</a>' : '') +
     btn('delete', 'حذف', 'trash', 'link warn', t.id) + '</div>',
     true
   );
@@ -1690,8 +1711,9 @@ function autoSyncDialog() {
     '<h3>3. السحب التلقائي من الموبايل عبر بوت تليجرام (يعمل على جهازك بدون سيرفر!)</h3>' +
     '<p class="quiet">ضع توكن بوتك من <bdi dir="ltr">@BotFather</bdi> هنا، ثم أرسل <bdi dir="ltr">/start</bdi> للبوت، وبعدها أي رسالة تحوّلها من واتساب الموبايل للبوت هتتضاف تلقائيًا لجدول مسار على جهازك!</p>' +
     '<form id="quickTgForm" class="secondary">' +
-    '<label>Telegram Bot Token<input name="telegramBotToken" type="password" dir="ltr" value="' + esc(s.telegramBotToken || '') + '" placeholder="123456:ABC..."></label>' +
-    '<label>Gemini API Key (اختياري لدقة استخراج أعلى مع Teams)<input name="geminiApiKey" type="password" dir="ltr" value="' + esc(s.geminiApiKey || '') + '" placeholder="AIzaSy..."></label>' +
+    '<label>Telegram Bot Token<input name="telegramBotToken" type="password" dir="ltr" value="" placeholder="' + (s.hasTelegramBotToken ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : '123456:ABC...') + '"></label>' +
+    (s.telegramPairingCode ? '<div class="quiet" style="font-size:.82rem">رمز إقران تليجرام (أرسله للبوت): <bdi dir="ltr"><code>/start ' + esc(s.telegramPairingCode) + '</code></bdi></div>' : '') +
+    '<label>Gemini API Key (اختياري لدقة استخراج أعلى مع Teams)<input name="geminiApiKey" type="password" dir="ltr" value="" placeholder="' + (s.hasGeminiApiKey ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : 'AIzaSy...') + '"></label>' +
     '<div class="actions"><button type="submit" class="primary">حفظ وتفعيل السحب التلقائي</button>' + btn('setting', 'باقي الإعدادات', 'setting') + '</div>' +
     '</form></div>'
   );
@@ -1827,7 +1849,7 @@ function pdfScheduleDialog() {
     '<input type="file" id="schedulePdfInput" accept=".pdf,application/pdf"></label>' +
     '<div class="actions" style="flex-wrap:wrap;gap:8px">' +
     (!d.fileName && lastPdf?.fileId
-      ? btn('reparseLastSchedulePdf', 'إعادة قراءة آخر ملف مرفوع (' + lastPdf.fileName + ')', 'reset', 'primary', lastPdf.fileId)
+      ? btn('reparseLastSchedulePdf', 'إعادة قراءة آخر ملف مرفوع (' + esc(lastPdf.fileName) + ')', 'reset', 'primary', lastPdf.fileId)
       : '') +
     (d.fileId ? btn('previewLocal', 'معاينة ملف الـ PDF', 'external', 'control', d.fileId) : '') +
     '</div>' +
@@ -2041,9 +2063,10 @@ function settingsDialog() {
 
     '<details class="panel"><summary style="cursor:pointer;font-weight:650">الذكاء الاصطناعي (Gemini) وبوت تليجرام (اختياري)</summary>' +
     '<form id="integrationsForm" class="secondary" style="margin-top:14px">' +
-    '<label>Gemini API Key (اختياري للاستخراج الأذكى)<input name="geminiApiKey" type="password" dir="ltr" value="' + esc(s.geminiApiKey || '') + '" placeholder="AIzaSy..."></label>' +
-    '<label>Telegram Bot Token<input name="telegramBotToken" type="password" dir="ltr" value="' + esc(s.telegramBotToken || '') + '" placeholder="123456:ABC..."></label>' +
+    '<label>Gemini API Key (اختياري للاستخراج الأذكى)<input name="geminiApiKey" type="password" dir="ltr" value="" placeholder="' + (s.hasGeminiApiKey ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : 'AIzaSy...') + '"></label>' +
+    '<label>Telegram Bot Token<input name="telegramBotToken" type="password" dir="ltr" value="" placeholder="' + (s.hasTelegramBotToken ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : '123456:ABC...') + '"></label>' +
     '<label>Telegram Chat ID<input name="telegramChatId" dir="ltr" value="' + esc(s.telegramChatId || '') + '" placeholder="123456789"></label>' +
+    (s.telegramPairingCode ? '<div class="quiet" style="font-size:.82rem">رمز إقران تليجرام (أرسله للبوت): <bdi dir="ltr"><code>/start ' + esc(s.telegramPairingCode) + '</code></bdi></div>' : '') +
     '<div class="actions"><button type="submit" class="primary">حفظ الإعدادات</button>' + btn('testTelegram', 'اختبار تليجرام', 'bell') + '</div>' +
     '</form></details>' +
 
@@ -2462,7 +2485,7 @@ async function action(a, v) {
       } catch (err) { toast(err.message); }
       break;
     case 'downloadExtZip':
-      window.location.href = '/api/extension/download';
+      window.location.href = apiDirectUrl('/api/extension/download');
       break;
     case 'delWaGroup': {
       try {
@@ -2477,8 +2500,8 @@ async function action(a, v) {
     case 'previewLocal': {
       const fid = String(v || '').trim();
       if (!fid) return;
-      const pvUrl = '/api/files/' + encodeURIComponent(fid) + '#view=FitH';
-      show('pdfPreview', 'معاينة جدول الفاينال (PDF)', '<div class="preview-box"><div class="preview-bar"><strong>معاينة الملف المرفوع</strong><a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="/api/files/' + encodeURIComponent(fid) + '?download=1">تحميل</a></div><iframe class="preview-frame" src="' + pvUrl + '"></iframe></div>');
+      const pvUrl = apiDirectUrl('/api/files/' + encodeURIComponent(fid) + '#view=FitH');
+      show('pdfPreview', 'معاينة جدول الفاينال (PDF)', '<div class="preview-box"><div class="preview-bar"><strong>معاينة الملف المرفوع</strong><a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="' + esc(apiDirectUrl('/api/files/' + encodeURIComponent(fid) + '?download=1')) + '">تحميل</a></div><iframe class="preview-frame" src="' + esc(pvUrl) + '"></iframe></div>');
       dlg.className = 'preview-modal';
       break;
     }
@@ -2666,7 +2689,7 @@ async function action(a, v) {
       try {
         await api(`/api/files/open/${v}`, 'POST', {});
       } catch {
-        window.open(`/api/files/${v}`, '_blank');
+        window.open(apiDirectUrl(`/api/files/${encodeURIComponent(v)}`), '_blank', 'noopener,noreferrer');
       }
       break;
     case 'previewModal': {
@@ -2757,11 +2780,11 @@ async function action(a, v) {
       } catch (err) { toast('فشل اختبار تليجرام: ' + err.message); }
       break;
     case 'export':
-      window.location.href = '/api/export/ics';
+      window.location.href = apiDirectUrl('/api/export/ics');
       close();
       break;
     case 'backupExport':
-      window.location.href = '/api/backup/export';
+      window.location.href = apiDirectUrl('/api/backup/export');
       close();
       break;
     case 'close':
@@ -3009,11 +3032,12 @@ document.addEventListener('submit', async (e) => {
   } else if (f.id === 'quickTgForm') {
     const telegramBotToken = String(fd.get('telegramBotToken') || '').trim();
     const geminiApiKey = String(fd.get('geminiApiKey') || '').trim();
+    const hasTgToken = Boolean(telegramBotToken || dbState.settings.hasTelegramBotToken);
     try {
-      await api('/api/settings', 'POST', { telegramBotToken, geminiApiKey, telegramEnabled: Boolean(telegramBotToken) });
+      await api('/api/settings', 'POST', { telegramBotToken, geminiApiKey, telegramEnabled: hasTgToken });
       await syncFromServer();
       autoSyncDialog();
-      toast('تم تفعيل السحب التلقائي ✓');
+      toast('تم حفظ الإعدادات ✓');
     } catch (err) { toast('فشل الحفظ: ' + err.message); }
   } else if (f.id === 'importPdfExamsForm') {
     readPdfDraftFromDOM();
@@ -3059,12 +3083,13 @@ document.addEventListener('submit', async (e) => {
     const geminiApiKey = String(fd.get('geminiApiKey') || '').trim();
     const telegramBotToken = String(fd.get('telegramBotToken') || '').trim();
     const telegramChatId = String(fd.get('telegramChatId') || '').trim();
+    const hasTgToken = Boolean(telegramBotToken || dbState.settings.hasTelegramBotToken);
     try {
       await api('/api/settings', 'POST', {
         geminiApiKey,
         telegramBotToken,
         telegramChatId,
-        telegramEnabled: Boolean(telegramBotToken && telegramChatId)
+        telegramEnabled: Boolean(hasTgToken && telegramChatId)
       });
       await syncFromServer();
       settingsDialog();

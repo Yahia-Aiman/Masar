@@ -2,8 +2,12 @@
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
-const APP_VERSION = '3.9.0';
-const APP_BUILD = '2026.12.22.16';
+const APP_VERSION = '3.10.0';
+const APP_BUILD = '2026.12.22.17';
+const safeHttpUrl = (u) => {
+  const s = String(u || '').trim();
+  return /^https?:\/\//i.test(s) ? s : '';
+};
 
 // =========================================================
 // ICONOGRAPHY & HELPERS (EXACT MASAR-UI PARITY)
@@ -139,21 +143,26 @@ const MATERIAL_KINDS = [
 ];
 const materialKindLabel = (t) => (MATERIAL_KINDS.find((k) => k.key === materialKind(t))?.singular) || 'شرح';
 
+const safeHexColor = (c, fallback = '#5b6bf0') => /^#[0-9a-f]{6}$/i.test(String(c || '').trim()) ? String(c).trim() : fallback;
 function buildMobilePreview(a) {
   if (!a) return null;
   const name = String(a.name || '');
   const isImg = /\.(png|jpe?g|webp|gif|bmp)$/i.test(name);
   if (a.localFileId) return { mode: 'cloud', isImg, localFileId: a.localFileId, name };
-  const raw = String(a.previewUrl || a.originalUrl || '').trim();
+  const raw = safeHttpUrl(a.previewUrl || a.originalUrl || '');
   if (!raw) return null;
   const gd = raw.match(/drive\.google\.com\/file\/d\/([^/?#]+)/i);
   if (gd) return { mode: 'iframe', url: 'https://drive.google.com/file/d/' + gd[1] + '/preview', name };
-  if (/sharepoint\.com/i.test(raw)) {
-    let view = raw;
-    const dl = raw.match(/^(https:\/\/[^/]+).*?SourceUrl=([^&]+)/i);
-    if (dl) { try { view = dl[1] + decodeURIComponent(dl[2]); } catch {} }
-    return { mode: 'iframe', url: view.includes('web=1') ? view : (view + (view.includes('?') ? '&' : '?') + 'web=1'), name };
-  }
+  try {
+    const parsedHost = new URL(raw).hostname.toLowerCase();
+    if (parsedHost === 'sharepoint.com' || parsedHost.endsWith('.sharepoint.com')) {
+      let view = raw;
+      const dl = raw.match(/^(https:\/\/[^/]+).*?SourceUrl=([^&]+)/i);
+      if (dl) { try { view = dl[1] + decodeURIComponent(dl[2]); } catch {} }
+      const safeView = safeHttpUrl(view) || raw;
+      return { mode: 'iframe', url: safeView.includes('web=1') ? safeView : (safeView + (safeView.includes('?') ? '&' : '?') + 'web=1'), name };
+    }
+  } catch {}
   if (isImg) return { mode: 'img', url: raw, name };
   if (/\.pdf(\?|$)/i.test(raw)) return { mode: 'iframe', url: raw, name };
   return null;
@@ -195,7 +204,7 @@ function getCourseIdentity(courseObj) {
   const full = courseObj.code ? `${courseObj.code} — ${name}` : name;
   const known = KNOWN_COURSE_IDENTITIES.find((k) => k.match.test(name) || k.match.test(courseObj.code || ''));
   const h = hashStr(String(courseObj.id || name));
-  const color = courseObj.color || known?.color || REF_PALETTE[h % REF_PALETTE.length];
+  const color = safeHexColor(courseObj.color, known?.color || REF_PALETTE[h % REF_PALETTE.length]);
   const ic = (courseObj.icon && art[courseObj.icon]) ? courseObj.icon : (known?.icon || REF_ICONS[h % REF_ICONS.length]);
   const alias = courseObj.code || known?.alias || name.split(/\s+/).slice(0, 2).join(' ').slice(0, 12);
   return { name, full, color, icon: ic, alias };
@@ -296,9 +305,20 @@ function loadFirebaseConfig() {
       const b64 = decodeURIComponent(location.hash.slice(5));
       const parsed = JSON.parse(atob(b64));
       if (parsed && parsed.apiKey && parsed.projectId) {
-        localStorage.setItem(LS_FBCFG, JSON.stringify(parsed));
+        const cleanCfg = {};
+        for (const k of ['apiKey', 'authDomain', 'projectId', 'storageBucket', 'messagingSenderId', 'appId']) {
+          if (parsed[k]) cleanCfg[k] = String(parsed[k]).trim();
+        }
+        const existing = localStorage.getItem(LS_FBCFG);
+        let shouldApply = true;
+        if (!existing || existing !== JSON.stringify(cleanCfg)) {
+          shouldApply = confirm('هل تريد تطبيق إعدادات Firebase للمشروع: ' + cleanCfg.projectId + ' ؟');
+        }
         history.replaceState(null, '', location.pathname + location.search);
-        return parsed;
+        if (shouldApply) {
+          localStorage.setItem(LS_FBCFG, JSON.stringify(cleanCfg));
+          return cleanCfg;
+        }
       }
     }
   } catch {}
@@ -1016,7 +1036,7 @@ function materialCardHTML(t, badgeOverride = '') {
     if (a.localFileId) {
       return pvBtn + '<button type="button" class="mat-file-pill" data-act="openCloudFile" data-v="' + esc(a.localFileId + '|' + a.name) + '">' + icon('download') + '<bdi>' + esc(a.name) + '</bdi></button>';
     }
-    const href = a.originalUrl || (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
+    const href = safeHttpUrl(a.originalUrl) || (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
     const isDl = Boolean(a.originalUrl && /download\.aspx|sharepoint\.com/i.test(a.originalUrl));
     const linkPill = href
       ? '<a class="mat-file-pill" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' + icon(isDl ? 'download' : 'clip') + '<bdi>' + esc(a.name) + '</bdi></a>'
@@ -1132,7 +1152,7 @@ function whatsappView() {
       const pvBtn = pv ? '<button type="button" class="preview-btn" data-act="previewModal" data-v="' + esc(t.id + '|' + a.id) + '">' + icon('eye') + 'معاينة</button>' : '';
       return pvBtn + (a.localFileId
         ? '<button type="button" class="mat-file-pill" data-act="openCloudFile" data-v="' + esc(a.localFileId + '|' + a.name) + '">' + icon('download') + '<bdi>' + esc(a.name) + '</bdi></button>'
-        : (a.originalUrl ? '<a class="mat-file-pill" href="' + esc(a.originalUrl) + '" target="_blank">' + icon('download') + '<bdi>' + esc(a.name) + '</bdi></a>' : '<span class="mat-file-pill">' + icon('clip') + '<bdi>' + esc(a.name) + '</bdi></span>'));
+        : (safeHttpUrl(a.originalUrl) ? '<a class="mat-file-pill" href="' + esc(safeHttpUrl(a.originalUrl)) + '" target="_blank" rel="noopener noreferrer">' + icon('download') + '<bdi>' + esc(a.name) + '</bdi></a>' : '<span class="mat-file-pill">' + icon('clip') + '<bdi>' + esc(a.name) + '</bdi></span>'));
     }).join('') + '</div>' : '';
     const p = taskLocalParts(t);
     return '<article class="mat-card" data-id="' + esc(t.id) + '" style="--tint:#59daba"><span aria-hidden="true" class="tile" style="--tint:#59daba">' + icon('whatsapp') + '</span><div class="mat-body"><div class="mat-head"><button class="open-task" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(t.title) + '</bdi></button><span class="wa-badge">' + esc(waGroupName(t)) + '</span><span class="folder-pill">' + esc(waCatLabel(t)) + '</span>' + (p.hasDate ? '<span class="folder-pill">الموعد: ' + fullDate(p.day) + ' · ' + diffWords(t) + '</span>' : '') + '</div>' + pills + '</div></article>';
@@ -1199,7 +1219,7 @@ function showDetail(t) {
     (atts.length ? atts.map((a) => {
       const hasUrl = Boolean(a.originalUrl);
       const isDl = hasUrl && /download\.aspx|sharepoint\.com/i.test(a.originalUrl);
-      const openHref = hasUrl ? a.originalUrl : (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
+      const openHref = safeHttpUrl(a.originalUrl) || (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
       const canPv = Boolean(buildMobilePreview(a));
       return '<div class="file-row"><div class="file-row-left">' + icon(isDl ? 'download' : 'clip') + '<bdi>' + esc(a.name) + '</bdi></div><div class="file-row-acts">' +
         (canPv ? btn('previewModal', 'معاينة', 'eye', 'control', t.id + '|' + a.id) : '') +
@@ -1530,10 +1550,16 @@ async function action(a, v) {
           const d = snap.data(), bin = atob(d.base64Data || ''), bytes = new Uint8Array(bin.length);
           for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
           if (!dlg.open) return;
-          activePreviewBlobUrl = URL.createObjectURL(new Blob([bytes], { type: d.mimeType || 'application/pdf' }));
+          const safeBlobMime = ['application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(String(d.mimeType || '').split(';')[0].trim().toLowerCase())
+            ? String(d.mimeType).split(';')[0].trim().toLowerCase()
+            : 'application/octet-stream';
+          const canInlineBlob = safeBlobMime !== 'application/octet-stream';
+          activePreviewBlobUrl = URL.createObjectURL(new Blob([bytes], { type: safeBlobMime }));
           box.className = 'preview-box';
-          box.innerHTML = '<div class="preview-bar"><strong>' + esc(att.name) + '</strong><a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="' + activePreviewBlobUrl + '" target="_blank" rel="noopener noreferrer" download="' + esc(att.name) + '">فتح / تحميل</a></div>' +
-            (spec.isImg ? '<img class="preview-img" src="' + activePreviewBlobUrl + '">' : '<iframe class="preview-frame" src="' + activePreviewBlobUrl + '"></iframe>');
+          box.innerHTML = '<div class="preview-bar"><strong>' + esc(att.name) + '</strong><a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="' + activePreviewBlobUrl + '" download="' + esc(att.name) + '">تحميل الملف</a></div>' +
+            (canInlineBlob
+              ? (spec.isImg ? '<img class="preview-img" src="' + activePreviewBlobUrl + '">' : '<iframe class="preview-frame" sandbox="" src="' + activePreviewBlobUrl + '"></iframe>')
+              : '<div class="panel"><p class="quiet">نوع الملف غير قابل للمعاينة الآمنة داخل التطبيق — اضغط «تحميل الملف».</p></div>');
         } catch (err) {
           const box = $('#cloudPvBox');
           if (box) box.textContent = 'تعذر تحميل المعاينة: ' + (err?.message || err);
@@ -1567,7 +1593,15 @@ async function action(a, v) {
     case 'googleLogin': await signInWithGoogle(); break;
     case 'googleLogout':
       if (fbAuth && fbModules) await fbModules.signOut(fbAuth);
-      currentUser = null; updateSyncPill('offline', 'سجّل بجوجل'); close(); render(); toast('تم تسجيل الخروج');
+      currentUser = null;
+      localStorage.removeItem(LS_STATE);
+      localStorage.removeItem(LS_PENDING);
+      localStorage.removeItem(LS_SENT_NTF);
+      if (fbDb && fbModules?.terminate) { await fbModules.terminate(fbDb).catch(() => {}); }
+      if (fbDb && fbModules?.clearIndexedDbPersistence) { await fbModules.clearIndexedDbPersistence(fbDb).catch(() => {}); }
+      if ('caches' in window) { caches.delete(ALERTS_CACHE_NAME).catch(() => {}); }
+      dbState = defaultState();
+      updateSyncPill('offline', 'سجّل بجوجل'); close(); render(); toast('تم تسجيل الخروج ومسح البيانات المحلية');
       break;
     case 'syncNow': {
       const res = await pushStateToCloud();

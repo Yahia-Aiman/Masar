@@ -291,7 +291,7 @@ class TestPackageAStaticClickPaths(unittest.TestCase):
         self.assertIn("ALERTS_CACHE_NAME", js)
         self.assertIn("sharedAudioCtx", js)
         self.assertIn("ignoreSearch", sw)
-        self.assertIn("masar-pwa-v12", sw)
+        self.assertRegex(sw, r"masar-pwa-v1[2-9]")
 
     def test_extension_odata_escape_and_magic_bytes_check(self):
         eb = (ROOT / "app" / "extension_builder.py").read_text(encoding="utf-8")

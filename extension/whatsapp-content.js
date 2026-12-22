@@ -1,6 +1,7 @@
 // Automatic Safe Anti-Ban Reader for WhatsApp Web (reads ONLY selected college groups + captures schedule photos & PDFs!)
 async function waBlobToB64(blobUrl) {
   try {
+    if (!String(blobUrl || '').startsWith('blob:')) return null;
     const r = await fetch(blobUrl);
     if (!r.ok) return null;
     const blob = await r.blob();
@@ -17,8 +18,9 @@ async function waBlobToB64(blobUrl) {
 const capturedWaBlobs = new Set();
 const inFlightWaBlobs = new Set();
 window.addEventListener('message', (e) => {
-  if (e.source !== window || !e.data || !e.data.__masarWaBlob || !e.data.blobUrl) return;
+  if (e.source !== window || e.origin !== 'https://web.whatsapp.com' || !e.data || !e.data.__masarWaBlob || !e.data.blobUrl) return;
   const blobUrl = String(e.data.blobUrl);
+  if (!blobUrl.startsWith('blob:')) return;
   if (capturedWaBlobs.has(blobUrl) || inFlightWaBlobs.has(blobUrl)) return;
   inFlightWaBlobs.add(blobUrl);
   safeWaSend({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {

@@ -12,9 +12,11 @@ Masar Auto-Sync Engine v2.2:
 import datetime
 import hashlib
 import html
+import ipaddress
 import json
 import re
 import secrets
+import socket
 import urllib.parse
 import urllib.request
 
@@ -765,19 +767,39 @@ def derive_smart_attachment_name(raw_name: str, raw_url: str, context_title: str
     return f"{label} — {ctx}" if ctx else label
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Blocks redirects to non-HTTPS schemes, non-allowlisted hosts, IP literals, or non-global IPs."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            parsed = urllib.parse.urlparse(str(newurl or ""))
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme != "https" or not host or parsed.port not in (None, 443):
+                return None
+            if host not in ALLOWED_TITLE_HOSTS:
+                return None
+            for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM):
+                ip = ipaddress.ip_address(info[4][0])
+                if not ip.is_global:
+                    return None
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+        except Exception:
+            return None
+
+
 def resolve_public_link_title(raw_url: str) -> str:
     direct = extract_filename_from_url(raw_url)
     if direct:
         return direct
     try:
         parsed = urllib.parse.urlparse(raw_url)
-        if parsed.scheme != "https" or parsed.hostname.lower() not in ALLOWED_TITLE_HOSTS:
+        if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_TITLE_HOSTS:
             return ""
         req = urllib.request.Request(
             raw_url,
             headers={"User-Agent": "Mozilla/5.0 (compatible; MasarDesktop/2.0)", "Accept": "text/html"},
         )
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        opener = urllib.request.build_opener(_SafeRedirectHandler())
+        with opener.open(req, timeout=3) as resp:
             ct = (resp.headers.get("Content-Type") or "").lower()
             if "text/html" not in ct:
                 return ""
@@ -1012,13 +1034,18 @@ def gemini_extract_batch(api_key: str, combined_text: str, courses: list, active
         f"Links found:\n" + "\n".join(all_links[:30]) + "\n"
         f"--- CONTENT ---\n{combined_text[:14000]}"
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key.strip()}"
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
     body = json.dumps({
         "system_instruction": {"parts": [{"text": sys_prompt}]},
         "contents": [{"parts": [{"text": user_prompt}]}],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
     }).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key.strip()},
+        method="POST",
+    )
     with urllib.request.urlopen(req, timeout=25) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     raw_json = data["candidates"][0]["content"]["parts"][0]["text"].strip()

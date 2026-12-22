@@ -24,7 +24,7 @@ def build_extension_files(app_url: str, sync_token: str, allowed_groups: list) -
     manifest = {
         "manifest_version": 3,
         "name": "Masar Auto-Sync — Microsoft Teams & WhatsApp Web",
-        "version": "3.4.0",
+        "version": "3.5.0",
         "description": "Automatically syncs Microsoft Teams courses, deadlines, Shared lectures/labs/sections, inline PDF & grade previews & WhatsApp Web announcements straight to Masar Desktop.",
         "permissions": ["storage", "activeTab", "scripting", "tabs"],
         "host_permissions": list(dict.fromkeys([
@@ -179,9 +179,21 @@ chrome.runtime.onInstalled.addListener(() => {
   void getConfig();
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+function isAllowedLocalAppUrl(u) {
+  try {
+    const p = new URL(String(u || '').trim());
+    return p.protocol === 'http:' && (p.hostname === '127.0.0.1' || p.hostname === 'localhost') && p.port === '47821';
+  } catch {
+    return false;
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'MASAR_GET_CONFIG') {
     getConfig().then(async (cfg) => {
+      if (cfg.appUrl && !isAllowedLocalAppUrl(cfg.appUrl)) {
+        cfg.appUrl = 'http://127.0.0.1:47821';
+      }
       if (cfg.appUrl && cfg.syncToken) {
         try {
           const r = await fetch(cfg.appUrl + '/api/sync/config', {
@@ -201,7 +213,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           cfg.desktopOnline = false;
         }
       }
-      sendResponse(cfg);
+      const safeCfg = { ...cfg };
+      const popupUrl = chrome.runtime.getURL('popup.html');
+      const isPopup = Boolean(sender && typeof sender.url === 'string' && sender.url.startsWith(popupUrl));
+      if (!isPopup || (sender && sender.tab)) {
+        delete safeCfg.syncToken;
+      }
+      sendResponse(safeCfg);
     });
     return true;
   }
@@ -209,6 +227,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'MASAR_PUSH_SYNC') {
     (async () => {
       const cfg = await getConfig();
+      if (!isAllowedLocalAppUrl(cfg.appUrl)) {
+        sendResponse({ ok: false, error: 'رابط خادم مسار غير مسموح به — تحقق من إعدادات الإضافة.' });
+        return;
+      }
       const excluded = new Set((cfg.excludedCourses || []).map(normCourse).filter(Boolean));
       const isExcluded = (name) => {
         const n = normCourse(name);
@@ -844,8 +866,21 @@ chrome.runtime.sendMessage({ type: 'MASAR_GET_CONFIG' }, (cfg) => {
 
 autoSyncEl.addEventListener('change', () => chrome.storage.local.set({ autoSync: autoSyncEl.checked }));
 saveCfgBtn.addEventListener('click', () => {
+  const candidateUrl = appUrlEl.value.trim().replace(/\/+$/, '');
+  if (candidateUrl) {
+    try {
+      const pu = new URL(candidateUrl);
+      if (pu.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(pu.hostname) || pu.port !== '47821') {
+        setStatus('رابط الخادم يجب أن يكون http://127.0.0.1:47821 فقط.', 'err');
+        return;
+      }
+    } catch {
+      setStatus('رابط الخادم غير صالح.', 'err');
+      return;
+    }
+  }
   chrome.storage.local.set({
-    appUrl: appUrlEl.value.trim().replace(/\/+$/, ''),
+    appUrl: candidateUrl || 'http://127.0.0.1:47821',
     syncToken: tokenEl.value.trim(),
     waGroups: waGroupsEl.value.trim(),
     autoSync: autoSyncEl.checked,
@@ -1611,8 +1646,19 @@ async function tryGoBackAcrossFrames(tabId) {
 async function getActiveTeamsTab(allowWhatsApp = false) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || !tab.id || !tab.url) return { err: 'لم يتم العثور على تبويب نشط.' };
-  const u = tab.url.toLowerCase();
-  if (u.includes('teams') || u.includes('onenote.com') || (allowWhatsApp && u.includes('whatsapp.com'))) return { tab };
+  try {
+    const parsed = new URL(tab.url);
+    const h = parsed.hostname.toLowerCase();
+    const isTeams = parsed.protocol === 'https:' && (
+      h === 'teams.microsoft.com' || h.endsWith('.teams.microsoft.com')
+      || h === 'teams.cloud.microsoft' || h.endsWith('.cloud.microsoft')
+      || h === 'teams.live.com'
+      || h === 'assignments.onenote.com'
+      || h.endsWith('.sharepoint.com') || h.endsWith('.sharepoint-df.com')
+    );
+    const isWa = allowWhatsApp && parsed.protocol === 'https:' && h === 'web.whatsapp.com';
+    if (isTeams || isWa) return { tab };
+  } catch {}
   return { err: allowWhatsApp ? 'افتح Microsoft Teams أو WhatsApp Web أولاً.' : 'افتح Microsoft Teams أولاً.' };
 }
 
@@ -2033,7 +2079,7 @@ if (document.body) observer.observe(document.body, { childList: true, subtree: t
           blobMeta.set(url, { mime, size: obj.size, ts: Date.now() });
           if (mime === 'application/pdf' && !postedUrls.has(url)) {
             postedUrls.add(url);
-            window.postMessage({ __masarWaBlob: true, blobUrl: url, name: '', mime: 'application/pdf' }, '*');
+            window.postMessage({ __masarWaBlob: true, blobUrl: url, name: '', mime: 'application/pdf' }, 'https://web.whatsapp.com');
           }
         }
       }
@@ -2055,7 +2101,7 @@ if (document.body) observer.observe(document.body, { childList: true, subtree: t
             blobUrl: href,
             name: dlName || 'document.pdf',
             mime: meta.mime || 'application/pdf',
-          }, '*');
+          }, 'https://web.whatsapp.com');
         }
       }
     } catch {}
@@ -2067,6 +2113,7 @@ if (document.body) observer.observe(document.body, { childList: true, subtree: t
     whatsapp_content_js = r"""// Automatic Safe Anti-Ban Reader for WhatsApp Web (reads ONLY selected college groups + captures schedule photos & PDFs!)
 async function waBlobToB64(blobUrl) {
   try {
+    if (!String(blobUrl || '').startsWith('blob:')) return null;
     const r = await fetch(blobUrl);
     if (!r.ok) return null;
     const blob = await r.blob();
@@ -2083,8 +2130,9 @@ async function waBlobToB64(blobUrl) {
 const capturedWaBlobs = new Set();
 const inFlightWaBlobs = new Set();
 window.addEventListener('message', (e) => {
-  if (e.source !== window || !e.data || !e.data.__masarWaBlob || !e.data.blobUrl) return;
+  if (e.source !== window || e.origin !== 'https://web.whatsapp.com' || !e.data || !e.data.__masarWaBlob || !e.data.blobUrl) return;
   const blobUrl = String(e.data.blobUrl);
+  if (!blobUrl.startsWith('blob:')) return;
   if (capturedWaBlobs.has(blobUrl) || inFlightWaBlobs.has(blobUrl)) return;
   inFlightWaBlobs.add(blobUrl);
   safeWaSend({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {

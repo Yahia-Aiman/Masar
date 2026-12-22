@@ -945,7 +945,7 @@ def _gemini_extract_pdf(pdf_bytes: bytes, courses: list, api_key: str) -> list:
         f"Known student courses: {course_names}. Read both Arabic and English accurately. "
         "Parse ambiguous dates as DD/MM."
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key.strip()}"
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
     body = json.dumps({
         "contents": [{
             "parts": [
@@ -955,7 +955,12 @@ def _gemini_extract_pdf(pdf_bytes: bytes, courses: list, api_key: str) -> list:
         }],
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
     }).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key.strip()},
+        method="POST",
+    )
     with urllib.request.urlopen(req, timeout=35) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     raw_json = data["candidates"][0]["content"]["parts"][0]["text"].strip()

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Masar Auto-Sync — Microsoft Teams & WhatsApp Web",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "description": "Automatically syncs Microsoft Teams courses, deadlines, Shared lectures/labs/sections, inline PDF & grade previews & WhatsApp Web announcements straight to Masar Desktop.",
   "permissions": [
     "storage",

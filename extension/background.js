@@ -94,9 +94,21 @@ chrome.runtime.onInstalled.addListener(() => {
   void getConfig();
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+function isAllowedLocalAppUrl(u) {
+  try {
+    const p = new URL(String(u || '').trim());
+    return p.protocol === 'http:' && (p.hostname === '127.0.0.1' || p.hostname === 'localhost') && p.port === '47821';
+  } catch {
+    return false;
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'MASAR_GET_CONFIG') {
     getConfig().then(async (cfg) => {
+      if (cfg.appUrl && !isAllowedLocalAppUrl(cfg.appUrl)) {
+        cfg.appUrl = 'http://127.0.0.1:47821';
+      }
       if (cfg.appUrl && cfg.syncToken) {
         try {
           const r = await fetch(cfg.appUrl + '/api/sync/config', {
@@ -116,7 +128,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           cfg.desktopOnline = false;
         }
       }
-      sendResponse(cfg);
+      const safeCfg = { ...cfg };
+      const popupUrl = chrome.runtime.getURL('popup.html');
+      const isPopup = Boolean(sender && typeof sender.url === 'string' && sender.url.startsWith(popupUrl));
+      if (!isPopup || (sender && sender.tab)) {
+        delete safeCfg.syncToken;
+      }
+      sendResponse(safeCfg);
     });
     return true;
   }
@@ -124,6 +142,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'MASAR_PUSH_SYNC') {
     (async () => {
       const cfg = await getConfig();
+      if (!isAllowedLocalAppUrl(cfg.appUrl)) {
+        sendResponse({ ok: false, error: 'رابط خادم مسار غير مسموح به — تحقق من إعدادات الإضافة.' });
+        return;
+      }
       const excluded = new Set((cfg.excludedCourses || []).map(normCourse).filter(Boolean));
       const isExcluded = (name) => {
         const n = normCourse(name);

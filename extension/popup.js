@@ -233,8 +233,21 @@ chrome.runtime.sendMessage({ type: 'MASAR_GET_CONFIG' }, (cfg) => {
 
 autoSyncEl.addEventListener('change', () => chrome.storage.local.set({ autoSync: autoSyncEl.checked }));
 saveCfgBtn.addEventListener('click', () => {
+  const candidateUrl = appUrlEl.value.trim().replace(/\/+$/, '');
+  if (candidateUrl) {
+    try {
+      const pu = new URL(candidateUrl);
+      if (pu.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(pu.hostname) || pu.port !== '47821') {
+        setStatus('رابط الخادم يجب أن يكون http://127.0.0.1:47821 فقط.', 'err');
+        return;
+      }
+    } catch {
+      setStatus('رابط الخادم غير صالح.', 'err');
+      return;
+    }
+  }
   chrome.storage.local.set({
-    appUrl: appUrlEl.value.trim().replace(/\/+$/, ''),
+    appUrl: candidateUrl || 'http://127.0.0.1:47821',
     syncToken: tokenEl.value.trim(),
     waGroups: waGroupsEl.value.trim(),
     autoSync: autoSyncEl.checked,
@@ -1000,8 +1013,19 @@ async function tryGoBackAcrossFrames(tabId) {
 async function getActiveTeamsTab(allowWhatsApp = false) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || !tab.id || !tab.url) return { err: 'لم يتم العثور على تبويب نشط.' };
-  const u = tab.url.toLowerCase();
-  if (u.includes('teams') || u.includes('onenote.com') || (allowWhatsApp && u.includes('whatsapp.com'))) return { tab };
+  try {
+    const parsed = new URL(tab.url);
+    const h = parsed.hostname.toLowerCase();
+    const isTeams = parsed.protocol === 'https:' && (
+      h === 'teams.microsoft.com' || h.endsWith('.teams.microsoft.com')
+      || h === 'teams.cloud.microsoft' || h.endsWith('.cloud.microsoft')
+      || h === 'teams.live.com'
+      || h === 'assignments.onenote.com'
+      || h.endsWith('.sharepoint.com') || h.endsWith('.sharepoint-df.com')
+    );
+    const isWa = allowWhatsApp && parsed.protocol === 'https:' && h === 'web.whatsapp.com';
+    if (isTeams || isWa) return { tab };
+  } catch {}
   return { err: allowWhatsApp ? 'افتح Microsoft Teams أو WhatsApp Web أولاً.' : 'افتح Microsoft Teams أولاً.' };
 }
 

@@ -19,7 +19,7 @@
           blobMeta.set(url, { mime, size: obj.size, ts: Date.now() });
           if (mime === 'application/pdf' && !postedUrls.has(url)) {
             postedUrls.add(url);
-            window.postMessage({ __masarWaBlob: true, blobUrl: url, name: '', mime: 'application/pdf' }, '*');
+            window.postMessage({ __masarWaBlob: true, blobUrl: url, name: '', mime: 'application/pdf' }, 'https://web.whatsapp.com');
           }
         }
       }
@@ -41,7 +41,7 @@
             blobUrl: href,
             name: dlName || 'document.pdf',
             mime: meta.mime || 'application/pdf',
-          }, '*');
+          }, 'https://web.whatsapp.com');
         }
       }
     } catch {}
