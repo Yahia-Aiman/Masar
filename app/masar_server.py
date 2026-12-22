@@ -16,6 +16,7 @@ import datetime
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import mimetypes
 import os
 import re
@@ -67,7 +68,8 @@ SERVER_INSTANCE = None
 SYNC_VERSION = 1
 DB_MUTATION_SEQ = 0
 
-_LOG_HANDLER = RotatingFileHandler(DATA_DIR / "masar.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+LOG_FILE = DATA_DIR / "masar.log"
+_LOG_HANDLER = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
 _LOG_HANDLER.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
 LOGGER = logging.getLogger("masar")
 LOGGER.setLevel(logging.INFO)
@@ -289,6 +291,9 @@ def default_db() -> dict:
             "lastCloudSyncError": "",
             "autoDeployWeb": True,
             "lastWebDeployAt": "",
+            "dailyDigestEnabled": False,
+            "dailyDigestHour": 8,
+            "lastDailyDigestDate": "",
             "reminderRules": default_reminder_rules(),
             "freeSlots": [
                 {"id": f"slot_def_{d}", "dayOfWeek": d, "startTime": "18:00", "endTime": "21:00"}
@@ -308,6 +313,7 @@ def default_db() -> dict:
         ],
         "courses": [],
         "tasks": [],
+        "courseGrades": [],
         "filesMeta": {},
         "deletedIds": {},
         "cloudSyncedFileIds": [],
@@ -357,6 +363,7 @@ def normalize_db(data: dict) -> dict:
         "semesters": semesters,
         "courses": courses,
         "tasks": tasks,
+        "courseGrades": data.get("courseGrades") if isinstance(data.get("courseGrades"), list) else [],
         "filesMeta": files_meta,
         "deletedIds": data.get("deletedIds") if isinstance(data.get("deletedIds"), dict) else {},
         "cloudSyncedFileIds": data.get("cloudSyncedFileIds") if isinstance(data.get("cloudSyncedFileIds"), list) else [],
@@ -536,6 +543,7 @@ def run_cloud_sync_once() -> dict:
             DB["semesters"] = merged["semesters"]
             DB["courses"] = merged["courses"]
             DB["tasks"] = merged["tasks"]
+            DB["courseGrades"] = merged.get("courseGrades") if isinstance(merged.get("courseGrades"), list) else []
             DB["deletedIds"] = merged.get("deletedIds") or {}
             DB["cloudSyncedFileIds"] = list(dict.fromkeys([*(DB.get("cloudSyncedFileIds") or []), *(merged.get("cloudSyncedFileIds") or [])]))
             for k in firebase_sync.SYNCABLE_SETTINGS_KEYS:
@@ -1084,6 +1092,123 @@ def run_reminder_tick() -> None:
                 send_telegram_direct(tg_token, tg_chat, f"{title}\n{body}")
             except Exception:
                 pass
+    maybe_send_daily_digest()
+
+
+def compute_course_grade_summary(entries: list, final_weight: float = 50.0, total_max: float = 100.0) -> dict:
+    """Computes coursework earned/max/% and required Final exam score for A/B+/B/Pass targets."""
+    earned = 0.0
+    max_entered = 0.0
+    for e in (entries or []):
+        if not isinstance(e, dict):
+            continue
+        try:
+            er = float(e.get("earned") or 0)
+            mx = float(e.get("max") or 0)
+        except Exception:
+            continue
+        if mx > 0:
+            earned += max(0.0, er)
+            max_entered += mx
+    pct = round((earned / max_entered) * 100.0, 1) if max_entered > 0 else 0.0
+    fw = max(0.0, 50.0 if final_weight is None else float(final_weight))
+    tm = max(1.0, 100.0 if total_max is None else float(total_max))
+    thresholds = [("A", 90.0), ("B+", 85.0), ("B", 80.0), ("Pass", 60.0)]
+    targets = []
+    for label, target_pct in thresholds:
+        needed_total = (target_pct / 100.0) * tm
+        needed_final = round(max(0.0, needed_total - earned), 1)
+        targets.append({
+            "label": label,
+            "targetPercent": target_pct,
+            "needed": needed_final,
+            "possible": needed_final <= fw,
+        })
+    return {
+        "earned": round(earned, 2),
+        "maxEntered": round(max_entered, 2),
+        "percent": pct,
+        "finalWeight": fw,
+        "totalMax": tm,
+        "targets": targets,
+    }
+
+
+def build_daily_digest_text(db: dict, today_date: datetime.date = None) -> str:
+    """Formats a concise Arabic Telegram daily digest of today's deadlines, overdue count, and upcoming exams."""
+    today = today_date or datetime.datetime.now().astimezone().date()
+    cmap = {c["id"]: c.get("name", "") for c in (db.get("courses") or [])}
+    today_items = []
+    exams = []
+    overdue_count = 0
+    for t in (db.get("tasks") or []):
+        if t.get("status") == "done" or t.get("type") in ("material", "grade"):
+            continue
+        due_dt = parse_iso(t.get("dueAt") or "")
+        if not due_dt:
+            continue
+        d_local = due_dt.astimezone().date()
+        if d_local < today:
+            overdue_count += 1
+        elif d_local == today:
+            today_items.append(t)
+        if t.get("type") == "exam" and d_local >= today:
+            exams.append(((d_local - today).days, t))
+    exams.sort(key=lambda x: x[0])
+
+    lines = [f"ملخص مسار اليومي — {today.isoformat()}"]
+    if today_items:
+        lines.append(f"\nمواعيد اليوم ({len(today_items)}):")
+        for t in today_items[:6]:
+            cn = cmap.get(t.get("courseId"), "")
+            lines.append(f"• {t.get('title', '')}" + (f" ({cn})" if cn else ""))
+    else:
+        lines.append("\nلا توجد تسليمات مستحقة اليوم ✓")
+    if overdue_count:
+        lines.append(f"\nمتأخرات مفتوحة: {overdue_count}")
+    if exams:
+        lines.append("\nالامتحانات القادمة:")
+        for days_left, t in exams[:5]:
+            when = "اليوم!" if days_left == 0 else ("غداً" if days_left == 1 else f"بعد {days_left} يوم")
+            cn = cmap.get(t.get("courseId"), "")
+            lines.append(f"• {t.get('title', '')}" + (f" ({cn})" if cn else "") + f" — {when}")
+    return "\n".join(lines)
+
+
+def should_send_daily_digest(settings: dict, now_local: datetime.datetime = None) -> bool:
+    if not settings or not settings.get("dailyDigestEnabled"):
+        return False
+    now_dt = now_local or datetime.datetime.now().astimezone()
+    try:
+        raw_hr = settings.get("dailyDigestHour")
+        target_hour = max(0, min(23, int(8 if raw_hr is None or str(raw_hr).strip() == "" else raw_hr)))
+    except Exception:
+        target_hour = 8
+    if now_dt.hour < target_hour:
+        return False
+    return str(settings.get("lastDailyDigestDate") or "") != now_dt.date().isoformat()
+
+
+def maybe_send_daily_digest() -> bool:
+    now_local = datetime.datetime.now().astimezone()
+    with DB_LOCK:
+        s = DB["settings"]
+        if not should_send_daily_digest(s, now_local):
+            return False
+        token = str(s.get("telegramBotToken") or "").strip()
+        chat_id = str(s.get("telegramChatId") or "").strip()
+        if not (s.get("telegramEnabled") and token and chat_id):
+            return False
+        msg = build_daily_digest_text(DB, now_local.date())
+    try:
+        send_telegram_direct(token, chat_id, msg)
+        with DB_LOCK:
+            DB["settings"]["lastDailyDigestDate"] = now_local.date().isoformat()
+            save_db(DB, trigger_cloud=False)
+        return True
+    except Exception as exc:
+        LOGGER.warning("Daily digest failed: %s", exc)
+        return False
 
 
 def ensure_sync_token_and_extension():
@@ -1898,7 +2023,7 @@ def build_ics(tasks: list, courses: list) -> str:
     stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
 
     def esc(s: str) -> str:
-        return str(s or "").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
+        return str(s or "").replace("\r\n", "\n").replace("\r", "\n").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
 
     for t in tasks:
         if t.get("status") == "done":
@@ -1909,6 +2034,13 @@ def build_ics(tasks: list, courses: list) -> str:
         c = cmap.get(t.get("courseId"))
         c_label = f"{c.get('code', '')} {c.get('name', '')}".strip() if c else ""
         start_dt = due_dt - datetime.timedelta(minutes=30)
+        notes_txt = str(t.get("notes") or t.get("originalMessage") or "")
+        loc_parts = []
+        for pat in (r"(?:المبنى|Building)\s*[:：]\s*([^|\n]+)", r"(?:القاعة|اللجنة|Room|Hall)\s*[:：]\s*([^|\n]+)"):
+            m = re.search(pat, notes_txt, re.I)
+            if m and m.group(1).strip():
+                loc_parts.append(m.group(1).strip())
+        location_str = str(t.get("location") or " — ".join(loc_parts)).strip()
         lines.extend([
             "BEGIN:VEVENT",
             f"UID:{t['id']}@masar.desktop",
@@ -1916,14 +2048,32 @@ def build_ics(tasks: list, courses: list) -> str:
             f"DTSTART:{start_dt.strftime('%Y%m%dT%H%M%SZ')}",
             f"DTEND:{due_dt.strftime('%Y%m%dT%H%M%SZ')}",
             f"SUMMARY:{esc(('[' + c_label + '] ' if c_label else '') + t.get('title', ''))}",
-            f"DESCRIPTION:{esc(t.get('notes') or t.get('originalMessage') or '')}",
-            "BEGIN:VALARM",
-            "TRIGGER:-PT1H",
-            "ACTION:DISPLAY",
-            f"DESCRIPTION:{esc(t.get('title', ''))}",
-            "END:VALARM",
-            "END:VEVENT",
+            f"DESCRIPTION:{esc(notes_txt)}",
         ])
+        if location_str:
+            lines.append(f"LOCATION:{esc(location_str)}")
+        if t.get("type") == "exam":
+            lines.extend([
+                "BEGIN:VALARM",
+                "TRIGGER:-PT24H",
+                "ACTION:DISPLAY",
+                f"DESCRIPTION:{esc('امتحان غداً: ' + t.get('title', ''))}",
+                "END:VALARM",
+                "BEGIN:VALARM",
+                "TRIGGER:-PT2H",
+                "ACTION:DISPLAY",
+                f"DESCRIPTION:{esc('امتحان بعد ساعتين: ' + t.get('title', ''))}",
+                "END:VALARM",
+            ])
+        else:
+            lines.extend([
+                "BEGIN:VALARM",
+                "TRIGGER:-PT1H",
+                "ACTION:DISPLAY",
+                f"DESCRIPTION:{esc(t.get('title', ''))}",
+                "END:VALARM",
+            ])
+        lines.append("END:VEVENT")
 
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines) + "\r\n"
@@ -2249,6 +2399,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "semesters": DB["semesters"],
                     "courses": DB["courses"],
                     "tasks": DB["tasks"],
+                    "courseGrades": DB.get("courseGrades") or [],
                     "system": {
                         "startupEnabled": is_startup_enabled(),
                         "dataDir": str(DATA_DIR),
@@ -2262,6 +2413,60 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         "lastSchedulePdf": last_pdf,
                     },
                 })
+            return
+
+        if p == "/api/system/diagnostics":
+            with DB_LOCK:
+                db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
+                fmeta = DB.get("filesMeta") or {}
+                referenced = set()
+                for t in (DB.get("tasks") or []):
+                    for a in (t.get("attachments") or []):
+                        fid_r = str(a.get("localFileId") or "").strip()
+                        if fid_r:
+                            referenced.add(fid_r)
+                lp = str(DB["settings"].get("lastSchedulePdfId") or "").strip()
+                if lp:
+                    referenced.add(lp)
+                orphan_count = 0
+                orphan_bytes = 0
+                for fid_k, fm in fmeta.items():
+                    if fid_k in referenced:
+                        continue
+                    stored_k = str((fm or {}).get("storedFileName") or "").strip()
+                    if not stored_k:
+                        continue
+                    fp = safe_resolve_stored_file(stored_k)
+                    orphan_count += 1
+                    if fp:
+                        orphan_bytes += fp.stat().st_size
+                def _scrub_log(txt: str) -> str:
+                    s_out = re.sub(r"/bot[0-9]{6,}:[A-Za-z0-9_\-]+", "/bot[REDACTED]", str(txt or ""))
+                    s_out = re.sub(r"([?&](?:key|token)=)[A-Za-z0-9_\-\.]+", r"\1[REDACTED]", s_out, flags=re.I)
+                    s_out = re.sub(r"\bmsr_[a-f0-9]{16,}\b", "msr_[REDACTED]", s_out, flags=re.I)
+                    return s_out
+                log_tail = ""
+                if LOG_FILE.exists():
+                    try:
+                        log_tail = _scrub_log("\n".join(LOG_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()[-25:]))
+                    except Exception:
+                        pass
+                safe_s = redact_settings_for_client(DB["settings"])
+                diag = {
+                    "ok": True,
+                    "dbSizeBytes": db_size,
+                    "taskCount": len(DB.get("tasks") or []),
+                    "courseCount": len(DB.get("courses") or []),
+                    "fileCount": len(fmeta),
+                    "orphanFileCount": orphan_count,
+                    "orphanBytes": orphan_bytes,
+                    "cloudConnected": safe_s["cloudConnected"],
+                    "lastCloudSyncAt": safe_s.get("lastCloudSyncAt") or "",
+                    "lastCloudSyncError": _scrub_log(safe_s.get("lastCloudSyncError") or ""),
+                    "localVersion": firebase_hosting_deploy.LOCAL_VERSION_INFO,
+                    "logTail": log_tail,
+                }
+            self._send_json(diag)
             return
 
         if p == "/api/desktop/notifications":
@@ -2426,6 +2631,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "desktopNotificationsEnabled", "geminiApiKey",
                     "telegramBotToken", "telegramChatId", "telegramEnabled",
                     "monitoredWhatsAppGroups", "freeSlots", "reminderRules", "autoDeployWeb",
+                    "dailyDigestEnabled", "dailyDigestHour",
                 }
                 free_slots_changed = "freeSlots" in body
                 wa_changed = "monitoredWhatsAppGroups" in body
@@ -2435,7 +2641,13 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         if k in ("geminiApiKey", "telegramBotToken") and not str(v or "").strip():
                             # Write-only secret fields: empty input preserves stored secret unless explicitly cleared
                             continue
-                        DB["settings"][k] = normalize_reminder_rules(v) if k == "reminderRules" else v
+                        if k == "dailyDigestHour":
+                            try:
+                                DB["settings"][k] = max(0, min(23, int(8 if v is None or str(v).strip() == "" else v)))
+                            except Exception:
+                                DB["settings"][k] = 8
+                        else:
+                            DB["settings"][k] = normalize_reminder_rules(v) if k == "reminderRules" else v
                 if body.get("clearGeminiApiKey"):
                     DB["settings"]["geminiApiKey"] = ""
                 if body.get("clearTelegramBotToken"):
@@ -2680,6 +2892,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 for field in ("title", "author", "courseId", "type", "priority", "notes", "originalMessage", "sourceType", "sourceName", "snoozedUntil"):
                     if field in body:
                         task[field] = body[field]
+                if "reviewed" in body:
+                    task["reviewed"] = bool(body["reviewed"])
                 if task.get("type") in ("material", "grade"):
                     task["dueAt"] = ""
                     task["sentReminderKeys"] = []
@@ -3123,6 +3337,54 @@ if (!cfg.apiKey || !cfg.projectId) {{
             return
 
         # --- Windows Startup & Desktop Shortcut ---
+        if p == "/api/files/cleanup-orphans":
+            with DB_LOCK:
+                res = cleanup_orphan_files(DB, FILES_DIR, max_age_days=0)
+                if res.get("deletedCount", 0) > 0:
+                    save_db(DB, trigger_cloud=False)
+            self._send_json({"ok": True, **res})
+            return
+
+        if p == "/api/course-grades":
+            cid = str(body.get("courseId") or "").strip()
+            title = str(body.get("title") or "").strip()[:120]
+            try:
+                earned = float(body.get("earned"))
+                mx = float(body.get("max"))
+            except Exception:
+                self._send_json({"error": "أدخل أرقام درجات صحيحة"}, 400)
+                return
+            if not (math.isfinite(earned) and math.isfinite(mx)) or not title or mx <= 0 or earned < 0:
+                self._send_json({"error": "تأكد من عنوان التقييم وأن الدرجة العظمى أكبر من صفر"}, 400)
+                return
+            now = iso_now()
+            entry = {
+                "id": safe_id("cg"),
+                "courseId": cid,
+                "title": title,
+                "earned": round(earned, 2),
+                "max": round(mx, 2),
+                "createdAt": now,
+                "updatedAt": now,
+            }
+            with DB_LOCK:
+                DB.setdefault("courseGrades", []).append(entry)
+                SYNC_VERSION += 1
+                save_db(DB)
+            self._send_json({"ok": True, "entry": entry})
+            return
+
+        if p.startswith("/api/course-grades/") and p.endswith("/delete"):
+            gid = p.split("/")[3]
+            now = iso_now()
+            with DB_LOCK:
+                DB["courseGrades"] = [g for g in (DB.get("courseGrades") or []) if g.get("id") != gid]
+                DB.setdefault("deletedIds", {})[gid] = now
+                SYNC_VERSION += 1
+                save_db(DB)
+            self._send_json({"ok": True})
+            return
+
         if p == "/api/system/startup":
             enable = bool(body.get("enabled", False))
             try:

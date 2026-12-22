@@ -285,9 +285,12 @@ let dbState = {
     geminiApiKey: '',
     telegramBotToken: '',
     telegramChatId: '',
-    telegramEnabled: false
+    telegramEnabled: false,
+    dailyDigestEnabled: false,
+    dailyDigestHour: 8
   },
   semesters: [],
+  courseGrades: [],
   courses: [],
   tasks: [],
   system: { startupEnabled: false, dataDir: '', exeExists: false }
@@ -731,7 +734,7 @@ function agenda() {
 
   if (sort === 'reverse' || (tabState === 'done' && sort === 'time')) ts.reverse();
 
-  let html = toolbar();
+  let html = (tabState === 'active' ? finalsCountdownHTML() : '') + toolbar();
   if (!ts.length) {
     return html + '<div class="empty">' + icon('agenda') + '<h2>' +
       (hasFilter() ? 'لا توجد مهام مطابقة' : tabState === 'done' ? 'لا توجد مهام مكتملة بعد' : 'جاهز للسحب التلقائي من Teams وواتساب') +
@@ -814,6 +817,77 @@ function agenda() {
   return html;
 }
 
+function finalsCountdownHTML() {
+  const exams = semesterDeliverables()
+    .filter((t) => !isDone(t) && t.type === 'exam' && taskLocalParts(t).hasDate && taskLocalParts(t).day >= today())
+    .sort(byTime)
+    .slice(0, 6);
+  if (!exams.length) return '';
+  const todayMs = asDate(today()).getTime();
+  return '<section class="panel finals-countdown" aria-label="العد التنازلي للامتحانات">' +
+    '<div class="between" style="margin-bottom:8px"><strong>العد التنازلي لامتحانات الفاينال (' + exams.length + ')</strong><span class="quiet" style="font-size:.8rem">الأقرب أولاً</span></div>' +
+    '<div class="finals-grid">' + exams.map((t) => {
+      const p = taskLocalParts(t);
+      const ci = getCourseIdentity(courseById(t.courseId));
+      const daysLeft = Math.max(0, Math.round((asDate(p.day).getTime() - todayMs) / 86400000));
+      const lbl = daysLeft === 0 ? 'اليوم!' : daysLeft === 1 ? 'غداً' : 'بعد ' + daysLeft + ' ي';
+      return '<button type="button" class="finals-chip" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '">' +
+        '<span class="finals-days">' + esc(lbl) + '</span>' +
+        '<bdi>' + esc(ci.alias) + '</bdi>' +
+        '<small>' + fullDate(p.day) + '</small>' +
+        '</button>';
+    }).join('') + '</div></section>';
+}
+
+function computeClientGradeTargets(entries, finalWeight = 50, totalMax = 100) {
+  let earned = 0, maxEntered = 0;
+  for (const e of (entries || [])) {
+    const er = Number(e?.earned || 0), mx = Number(e?.max || 0);
+    if (mx > 0) { earned += Math.max(0, er); maxEntered += mx; }
+  }
+  const pct = maxEntered > 0 ? Math.round((earned / maxEntered) * 1000) / 10 : 0;
+  const targets = [['A', 90], ['B+', 85], ['B', 80], ['نجاح', 60]].map(([label, tp]) => {
+    const needed = Math.round(Math.max(0, (tp / 100) * totalMax - earned) * 10) / 10;
+    return { label, needed, possible: needed <= finalWeight };
+  });
+  return { earned: Math.round(earned * 100) / 100, maxEntered: Math.round(maxEntered * 100) / 100, pct, targets };
+}
+
+function courseworkTrackerHTML() {
+  const courses = semesterCourses();
+  const entries = Array.isArray(dbState.courseGrades) ? dbState.courseGrades : [];
+  const filtered = courseFilter ? entries.filter((e) => e.courseId === courseFilter) : entries;
+  const rowsByCourse = new Map();
+  for (const e of filtered) {
+    const k = e.courseId || '_general';
+    if (!rowsByCourse.has(k)) rowsByCourse.set(k, []);
+    rowsByCourse.get(k).push(e);
+  }
+  const summaryHTML = [...rowsByCourse.entries()].map(([cid, list]) => {
+    const ci = getCourseIdentity(courseById(cid));
+    const sm = computeClientGradeTargets(list);
+    return '<div class="cg-course" style="--tint:' + ci.color + '">' +
+      '<div class="between"><strong><bdi>' + esc(ci.name) + '</bdi></strong><span>' + sm.earned + ' / ' + sm.maxEntered + ' (' + sm.pct + '%)</span></div>' +
+      '<div class="cg-targets">' + sm.targets.map((t) =>
+        '<span class="cg-pill ' + (t.possible ? 'ok' : 'no') + '">' + esc(t.label) + ': ' + (t.possible ? 'محتاج ' + t.needed + ' من 50' : 'صعب (' + t.needed + ')') + '</span>'
+      ).join('') + '</div>' +
+      '<div class="cg-items">' + list.map((g) =>
+        '<span class="cg-item"><bdi>' + esc(g.title) + ': ' + esc(g.earned) + '/' + esc(g.max) + '</bdi>' + ib('delCourseGrade', 'close', 'حذف', g.id) + '</span>'
+      ).join('') + '</div></div>';
+  }).join('');
+
+  return '<section class="panel secondary cg-panel" style="margin-bottom:16px">' +
+    '<div class="between"><strong>حاسبة أعمال السنة والفاينال</strong><span class="quiet" style="font-size:.78rem">الفاينال من 50 / المجموع 100</span></div>' +
+    (summaryHTML || '<p class="quiet" style="font-size:.82rem">أضف درجات الكويزات والميدتيرم لتعرف كم تحتاج في الفاينال.</p>') +
+    '<form id="addCourseGradeForm" class="cg-form">' +
+    '<select name="courseId">' + courses.map((c) => '<option value="' + esc(c.id) + '"' + (c.id === courseFilter ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('') + '</select>' +
+    '<input name="title" dir="auto" required placeholder="مثال: Quiz 1">' +
+    '<input name="earned" type="number" step="0.5" min="0" required placeholder="درجتك">' +
+    '<input name="max" type="number" step="0.5" min="1" required placeholder="من">' +
+    '<button type="submit" class="primary">' + icon('plus') + 'إضافة</button>' +
+    '</form></section>';
+}
+
 function materialCardHTML(t, badgeOverride = '') {
   const cObj = courseById(t.courseId);
   const ci = getCourseIdentity(cObj);
@@ -842,11 +916,17 @@ function materialCardHTML(t, badgeOverride = '') {
       }).join('') + '</div>'
     : '';
 
-  return '<article class="mat-card" data-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' +
+  const isMat = isMaterial(t);
+  const revDone = Boolean(t.reviewed);
+  const revBtn = isMat
+    ? '<button type="button" class="rev-toggle ' + (revDone ? 'done' : '') + '" data-act="toggleReviewed" data-v="' + esc(t.id) + '" title="' + (revDone ? 'تمت المراجعة' : 'تعليم كمُراجَعة') + '">' + icon(revDone ? 'check' : 'eye') + (revDone ? 'تمت' : 'مراجعة') + '</button>'
+    : '';
+  return '<article class="mat-card' + (revDone && isMat ? ' is-reviewed' : '') + '" data-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' +
     tile(cObj) +
     '<div class="mat-body">' +
     '<div class="mat-head">' +
     '<button class="open-task" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(t.title) + '</bdi></button>' +
+    revBtn +
     '<span class="mat-badge">' + esc(badge) + '</span>' +
     (folder && folder !== 'General' ? '<span class="folder-pill">مجلد: ' + esc(folder) + '</span>' : '') +
     '</div>' +
@@ -863,7 +943,12 @@ function materialsView() {
     return '<div class="empty">' + icon('clock') + '<h2>جاري تحميل المحاضرات...</h2></div>';
   }
   const allMats = semesterMaterials().filter((t) => (!courseFilter || t.courseId === courseFilter) && (!search || matches(t)));
-  const tabsBar = '<div class="tabbar"><div class="tabs">' +
+  const revCount = allMats.filter((t) => t.reviewed).length;
+  const revPct = allMats.length ? Math.round((revCount / allMats.length) * 100) : 0;
+  const revBar = allMats.length
+    ? '<div class="panel rev-progress"><div class="between"><span>تقدّم المراجعة للفاينال</span><strong>' + revCount + ' / ' + allMats.length + ' (' + revPct + '%)</strong></div><div class="bar-bg"><div class="bar-fill" style="width:' + revPct + '%"></div></div></div>'
+    : '';
+  const tabsBar = revBar + '<div class="tabbar"><div class="tabs">' +
     MATERIAL_KINDS.map((mk) => {
       const cnt = mk.key === 'all' ? allMats.length : allMats.filter((t) => materialKind(t) === mk.key).length;
       return '<button data-act="matKind" data-v="' + mk.key + '" class="tab ' + (matKindFilter === mk.key ? 'active' : '') + '" aria-pressed="' + (matKindFilter === mk.key) + '">' +
@@ -924,7 +1009,7 @@ function gradesView() {
     return '<div class="empty">' + icon('clock') + '<h2>جاري تحميل الدرجات...</h2></div>';
   }
   const allGrades = semesterGrades().filter((t) => (!courseFilter || t.courseId === courseFilter) && (!search || matches(t)));
-  const tabsBar = '<div class="tabbar"><div class="tabs">' +
+  const tabsBar = courseworkTrackerHTML() + '<div class="tabbar"><div class="tabs">' +
     GRADE_KINDS.map((gk) => {
       const cnt = gk.key === 'all' ? allGrades.length : allGrades.filter((t) => gradeKind(t) === gk.key).length;
       return '<button data-act="gradeKind" data-v="' + gk.key + '" class="tab ' + (gradeKindFilter === gk.key ? 'active' : '') + '" aria-pressed="' + (gradeKindFilter === gk.key) + '">' +
@@ -2068,7 +2153,14 @@ function settingsDialog() {
     '<label>Telegram Chat ID<input name="telegramChatId" dir="ltr" value="' + esc(s.telegramChatId || '') + '" placeholder="123456789"></label>' +
     (s.telegramPairingCode ? '<div class="quiet" style="font-size:.82rem">رمز إقران تليجرام (أرسله للبوت): <bdi dir="ltr"><code>/start ' + esc(s.telegramPairingCode) + '</code></bdi></div>' : '') +
     '<div class="actions"><button type="submit" class="primary">حفظ الإعدادات</button>' + btn('testTelegram', 'اختبار تليجرام', 'bell') + '</div>' +
+    '<label style="flex-direction:row;align-items:center;gap:8px;margin-top:8px"><input type="checkbox" name="dailyDigestEnabled"' + (s.dailyDigestEnabled ? ' checked' : '') + '> تفعيل ملخص تليجرام اليومي</label>' +
+    '<label>ساعة الملخص اليومي (0-23)<input name="dailyDigestHour" type="number" min="0" max="23" value="' + esc(s.dailyDigestHour ?? 8) + '"></label>' +
     '</form></details>' +
+
+    '<div class="secondary"><h3>تشخيص النظام وصيانة الملفات</h3><div class="actions">' +
+    btn('systemDiagnostics', 'تشخيص النظام', 'chart') +
+    btn('cleanupOrphans', 'تنظيف الملفات اليتيمة', 'trash') +
+    '</div></div>' +
 
     '<div class="secondary"><h3>التصدير والنسخ الاحتياطي</h3>' +
     '<div class="actions">' +
@@ -2787,6 +2879,52 @@ async function action(a, v) {
       window.location.href = apiDirectUrl('/api/backup/export');
       close();
       break;
+    case 'toggleReviewed': {
+      const target = byId(v);
+      if (!target) return;
+      try {
+        const nextRev = !Boolean(target.reviewed);
+        const res = await api(`/api/tasks/${encodeURIComponent(target.id)}/update`, 'POST', { reviewed: nextRev });
+        Object.assign(target, res.task);
+        render();
+        toast(nextRev ? 'تم تعليم المحاضرة كمُراجَعة ✓' : 'تم إلغاء علامة المراجعة');
+      } catch (err) { toast(err.message); }
+      break;
+    }
+    case 'delCourseGrade': {
+      try {
+        await api(`/api/course-grades/${encodeURIComponent(v)}/delete`, 'POST', {});
+        dbState.courseGrades = (dbState.courseGrades || []).filter((g) => g.id !== v);
+        render();
+        toast('تم حذف التقييم');
+      } catch (err) { toast(err.message); }
+      break;
+    }
+    case 'systemDiagnostics': {
+      try {
+        const d = await api('/api/system/diagnostics');
+        const fmtKb = (b) => Math.round((Number(b || 0) / 1024) * 10) / 10 + ' KB';
+        show('systemDiagnostics', 'تشخيص نظام مسار',
+          '<div class="panel secondary" style="font-size:.86rem;line-height:1.75">' +
+          '<div>الإصدار: <b dir="ltr">v' + esc(d.localVersion?.version || '') + '</b> (' + esc(d.localVersion?.build || '') + ')</div>' +
+          '<div>قاعدة البيانات: <b>' + fmtKb(d.dbSizeBytes) + '</b> · ' + (d.taskCount || 0) + ' عنصر · ' + (d.courseCount || 0) + ' مادة</div>' +
+          '<div>الملفات المحفوظة: <b>' + (d.fileCount || 0) + '</b> · اليتيمة: <b>' + (d.orphanFileCount || 0) + '</b> (' + fmtKb(d.orphanBytes) + ')</div>' +
+          '<div>السحابة: <b>' + (d.cloudConnected ? 'متصل ✓' : 'غير متصل') + '</b>' + (d.lastCloudSyncError ? '<br><span class="warn">' + esc(d.lastCloudSyncError) + '</span>' : '') + '</div>' +
+          '</div>' +
+          (d.logTail ? '<details class="panel"><summary>آخر سطور السجل (masar.log)</summary><pre dir="ltr" style="font-size:.72rem;overflow:auto;max-height:220px;margin-top:8px">' + esc(d.logTail) + '</pre></details>' : '')
+        );
+      } catch (err) { toast('تعذر قراءة التشخيص: ' + err.message); }
+      break;
+    }
+    case 'cleanupOrphans': {
+      if (!confirm('هل تريد حذف الملفات اليتيمة غير المرتبطة بأي مهمة لتوفير المساحة؟')) break;
+      try {
+        const res = await api('/api/files/cleanup-orphans', 'POST', {});
+        const mb = Math.round(((Number(res.freedBytes || 0)) / 1048576) * 100) / 100;
+        toast('تم حذف ' + (res.deletedCount || 0) + ' ملف يتيم وتوفير ' + mb + ' MB ✓');
+      } catch (err) { toast('تعذر التنظيف: ' + err.message); }
+      break;
+    }
     case 'close':
       close();
       break;
@@ -3084,16 +3222,36 @@ document.addEventListener('submit', async (e) => {
     const telegramBotToken = String(fd.get('telegramBotToken') || '').trim();
     const telegramChatId = String(fd.get('telegramChatId') || '').trim();
     const hasTgToken = Boolean(telegramBotToken || dbState.settings.hasTelegramBotToken);
+    const dailyDigestEnabled = f.querySelector('[name="dailyDigestEnabled"]')?.checked || false;
+    const rawDigestHour = String(fd.get('dailyDigestHour') ?? '').trim();
+    const dailyDigestHour = rawDigestHour === '' ? 8 : Math.max(0, Math.min(23, Number(rawDigestHour) || 8));
     try {
       await api('/api/settings', 'POST', {
         geminiApiKey,
         telegramBotToken,
         telegramChatId,
-        telegramEnabled: Boolean(hasTgToken && telegramChatId)
+        telegramEnabled: Boolean(hasTgToken && telegramChatId),
+        dailyDigestEnabled,
+        dailyDigestHour
       });
       await syncFromServer();
       settingsDialog();
       toast('تم حفظ إعدادات الربط');
+    } catch (err) { toast(err.message); }
+  } else if (f.id === 'addCourseGradeForm') {
+    const courseId = String(fd.get('courseId') || '').trim();
+    const title = String(fd.get('title') || '').trim();
+    const earned = Number(fd.get('earned'));
+    const max = Number(fd.get('max'));
+    if (!title || !Number.isFinite(earned) || !Number.isFinite(max) || max <= 0) {
+      toast('تأكد من إدخال بيانات الدرجة بشكل صحيح');
+      return;
+    }
+    try {
+      const res = await api('/api/course-grades', 'POST', { courseId, title, earned, max });
+      dbState.courseGrades = [...(dbState.courseGrades || []), res.entry];
+      render();
+      toast('تمت إضافة الدرجة وحساب الفاينال المطلوب ✓');
     } catch (err) { toast(err.message); }
   }
 });

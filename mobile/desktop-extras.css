@@ -150,3 +150,17 @@ html.light .move-pill.active{background:#eef1ff;border-color:#5965dd;color:#2e3a
   .navitem .ic{width:18px!important;height:18px!important}
   .rule-row{grid-template-columns:auto 1fr auto;row-gap:8px}
 }
+
+/* Package C: Finals Countdown, Lecture Reviewed Checklist & Coursework Grade Tracker */
+.finals-countdown{padding:11px 12px}
+.finals-grid{display:flex;gap:8px;overflow-x:auto;padding-bottom:2px}
+.finals-chip{display:flex;flex-direction:column;gap:2px;min-width:110px;padding:8px 10px;border-radius:12px;border:1px solid color-mix(in srgb,var(--tint) 40%,var(--edge));background:color-mix(in srgb,var(--tint) 10%,var(--surface));color:var(--text);text-align:right;cursor:pointer}
+.finals-chip .finals-days{font-weight:750;font-size:.8rem;color:var(--tint)}
+.finals-chip bdi{font-weight:650;font-size:.82rem}
+.finals-chip small{font-size:.7rem;color:var(--sub)}
+.rev-progress{margin-bottom:10px;padding:9px 12px;font-size:.82rem}
+.rev-toggle{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:99px;border:1px solid var(--edge);background:var(--bg);color:var(--sub);font-size:.73rem;cursor:pointer}
+.rev-toggle.done{border-color:#1f5241;background:#10251e;color:#7de6c3}
+.mat-card.is-reviewed{opacity:.72}
+.cg-items{display:flex;flex-wrap:wrap;gap:6px}
+.cg-item{display:inline-flex;align-items:center;gap:4px;font-size:.75rem;padding:2px 8px;border-radius:8px;background:var(--bg);border:1px solid var(--edge)}

@@ -1,5 +1,5 @@
 // Masar Mobile PWA Service Worker — Offline App Shell + Android Notifications
-const CACHE_NAME = 'masar-pwa-v13';
+const CACHE_NAME = 'masar-pwa-v14';
 const ALERTS_CACHE_NAME = 'masar-alerts-v1';
 const ALERTS_STATE_KEY = '/__masar_alerts_state.json';
 const ALERTS_SENT_KEY = '/__masar_alerts_sent.json';

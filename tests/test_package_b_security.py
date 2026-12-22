@@ -163,7 +163,7 @@ class TestPackageBExternalAndClientSecurity(unittest.TestCase):
         js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
         fbj = (ROOT / "mobile" / "firebase.json").read_text(encoding="utf-8")
-        self.assertIn("masar-pwa-v13", sw)
+        self.assertRegex(sw, r"masar-pwa-v1[3-9]")
         self.assertIn("confirm(", js)
         self.assertIn("localStorage.removeItem(LS_STATE)", js)
         self.assertIn("safeHttpUrl", js)

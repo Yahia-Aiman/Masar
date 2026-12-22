@@ -2,8 +2,8 @@
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
-const APP_VERSION = '3.10.0';
-const APP_BUILD = '2026.12.22.17';
+const APP_VERSION = '4.0.0';
+const APP_BUILD = '2026.12.22.18';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   return /^https?:\/\//i.test(s) ? s : '';
@@ -242,6 +242,7 @@ function defaultState() {
     semesters: [{ id: 'sem_current', name: 'الفصل الدراسي الحالي', status: 'active', createdAt: now, updatedAt: now }],
     courses: [],
     tasks: [],
+    courseGrades: [],
     deletedIds: {}
   };
 }
@@ -389,6 +390,7 @@ function mergeCloudSnapshot(cloudSnap) {
   const sRes = mergeListById(dbState.semesters, cloudSnap.semesters, mergedDel);
   const cRes = mergeListById(dbState.courses, cloudSnap.courses, mergedDel);
   const tRes = mergeListById(dbState.tasks, cloudSnap.tasks, mergedDel);
+  const gRes = mergeListById(dbState.courseGrades || [], cloudSnap.courseGrades || [], mergedDel);
 
   const newlyArrived = [];
   if (firstSnapshotDone) {
@@ -401,6 +403,7 @@ function mergeCloudSnapshot(cloudSnap) {
   dbState.semesters = sRes.list.length ? sRes.list : dbState.semesters;
   dbState.courses = cRes.list;
   dbState.tasks = tRes.list;
+  dbState.courseGrades = gRes.list;
   dbState.deletedIds = mergedDel;
   if (parseTs(cloudSnap.settings?.updatedAt) > parseTs(dbState.settings?.updatedAt) + 500) {
     dbState.settings = { ...dbState.settings, ...cloudSnap.settings };
@@ -413,7 +416,7 @@ function mergeCloudSnapshot(cloudSnap) {
   saveLocalState(false);
   const delChanged = JSON.stringify(mergedDel) !== JSON.stringify(cloudSnap.deletedIds || {});
   const settingsNewer = parseTs(dbState.settings?.updatedAt) > parseTs(cloudSnap.settings?.updatedAt) + 500;
-  return { needPush: sRes.needPush || cRes.needPush || tRes.needPush || delChanged || settingsNewer || localStorage.getItem(LS_PENDING) === '1', newlyArrived };
+  return { needPush: sRes.needPush || cRes.needPush || tRes.needPush || gRes.needPush || delChanged || settingsNewer || localStorage.getItem(LS_PENDING) === '1', newlyArrived };
 }
 
 let pushTimer = null;
@@ -440,6 +443,7 @@ async function pushStateToCloud() {
       semesters: dbState.semesters,
       courses: dbState.courses,
       tasks: dbState.tasks,
+      courseGrades: dbState.courseGrades || [],
       deletedIds: dbState.deletedIds || {}
     };
     await fbModules.setDoc(ref, {
@@ -954,7 +958,24 @@ function topBanners() {
       '<p>' + (fbConfig ? 'كل مهامك ومحاضراتك ودرجاتك على الكمبيوتر هتظهر هنا فوراً وتتزامن في الاتجاهين.' : 'افتح مسار على الكمبيوتر ← الإعدادات ← تطبيق الموبايل والمزامنة السحابية.') + '</p></div>' +
       (fbConfig ? btn('googleLogin', 'تسجيل الدخول بجوجل', 'bolt', 'primary') : btn('cloudSync', 'إعداد الربط', 'setting', 'primary')) + '</div>';
   }
+  out += finalsCountdownHTML();
   return out;
+}
+
+function finalsCountdownHTML() {
+  const finalsExams = semesterDeliverables()
+    .filter((t) => !isDone(t) && t.type === 'exam' && taskLocalParts(t).hasDate && taskLocalParts(t).day >= today())
+    .sort(byTime)
+    .slice(0, 5);
+  if (!finalsExams.length) return '';
+  const todayMs = asDate(today()).getTime();
+  return '<div class="panel finals-countdown" style="margin-bottom:10px"><strong style="font-size:.86rem">العد التنازلي للفاينال (' + finalsExams.length + ')</strong>' +
+    '<div class="finals-grid">' + finalsExams.map((t) => {
+      const p = taskLocalParts(t), ci = getCourseIdentity(courseById(t.courseId));
+      const dLeft = Math.max(0, Math.round((asDate(p.day).getTime() - todayMs) / 86400000));
+      const lbl = dLeft === 0 ? 'اليوم!' : dLeft === 1 ? 'غداً' : 'بعد ' + dLeft + ' ي';
+      return '<button type="button" class="finals-chip" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '"><span class="finals-days">' + esc(lbl) + '</span><bdi>' + esc(ci.alias) + '</bdi><small>' + fullDate(p.day) + '</small></button>';
+    }).join('') + '</div></div>';
 }
 
 function cal(big = false) {
@@ -1043,8 +1064,12 @@ function materialCardHTML(t, badgeOverride = '') {
       : '<span class="mat-file-pill">' + icon('clip') + '<bdi>' + esc(a.name) + '</bdi></span>';
     return pvBtn + linkPill;
   }).join('') + '</div>' : '';
-  return '<article class="mat-card" data-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' + tile(cObj) +
-    '<div class="mat-body"><div class="mat-head"><button class="open-task" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(t.title) + '</bdi></button><span class="mat-badge">' + esc(badge) + '</span>' +
+  const isMat = isMaterial(t), revDone = Boolean(t.reviewed);
+  const revBtn = isMat
+    ? '<button type="button" class="rev-toggle ' + (revDone ? 'done' : '') + '" data-act="toggleReviewed" data-v="' + esc(t.id) + '">' + icon(revDone ? 'check' : 'eye') + (revDone ? 'تمت' : 'مراجعة') + '</button>'
+    : '';
+  return '<article class="mat-card' + (revDone && isMat ? ' is-reviewed' : '') + '" data-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' + tile(cObj) +
+    '<div class="mat-body"><div class="mat-head"><button class="open-task" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(t.title) + '</bdi></button>' + revBtn + '<span class="mat-badge">' + esc(badge) + '</span>' +
     (folder && folder !== 'General' ? '<span class="folder-pill">مجلد: ' + esc(folder) + '</span>' : '') + '</div>' +
     '<div class="metadata">' + (sender ? '<bdi class="subname">' + esc(sender) + '</bdi>' : '') +
     (!courseFilter ? (sender ? '<i class="sep"></i>' : '') + '<span class="mat-course-tag"><bdi>' + esc(ci.name) + '</bdi></span>' : '') + '</div>' + filePills + '</div></article>';
@@ -1107,7 +1132,17 @@ function specialListView(kind) {
   const actName = isGrd ? 'gradeKind' : 'matKind';
   const kindFn = isGrd ? gradeKind : materialKind;
   const badgeFn = isGrd ? gradeKindLabel : materialKindLabel;
-  const tabsBar = topBanners() + mobileCourseBar() + '<div class="tabbar"><div class="tabs">' +
+  const cgEntries = Array.isArray(dbState.courseGrades) ? dbState.courseGrades : [];
+  const cgShown = cgEntries.filter((g) => !courseFilter || g.courseId === courseFilter);
+  const cgSummary = isGrd && cgShown.length
+    ? '<div class="panel" style="margin-bottom:10px;font-size:.82rem"><strong>ملخص درجات أعمال السنة (' + cgShown.length + ')</strong><div class="cg-items" style="margin-top:6px">' +
+      cgShown.slice(0, 12).map((g) => '<span class="cg-item"><bdi>' + esc(g.title) + ': ' + esc(g.earned) + '/' + esc(g.max) + '</bdi></span>').join('') +
+      '</div></div>'
+    : '';
+  const revBar = !isGrd && pool.length
+    ? '<div class="panel rev-progress"><div class="between"><span>تقدّم المراجعة</span><strong>' + pool.filter((x) => x.reviewed).length + ' / ' + pool.length + '</strong></div></div>'
+    : '';
+  const tabsBar = topBanners() + mobileCourseBar() + cgSummary + revBar + '<div class="tabbar"><div class="tabs">' +
     tabsMeta.map((mk) => {
       const cnt = mk.key === 'all' ? pool.length : pool.filter((t) => kindFn(t) === mk.key).length;
       return '<button data-act="' + actName + '" data-v="' + mk.key + '" class="tab ' + (activeFilter === mk.key ? 'active' : '') + '">' + mk.label + '<span class="count">' + cnt + '</span></button>';
@@ -1363,7 +1398,8 @@ function settingsDialog() {
     '<div class="panel secondary"><div class="between"><strong>إصدار تطبيق الموبايل</strong><span class="good" dir="ltr" style="font-size:.82rem">v' + APP_VERSION + '</span></div>' +
     '<p class="quiet" style="font-size:.82rem">رقم البناء: <bdi dir="ltr">' + APP_BUILD + '</bdi> — يطابق إصدار الكمبيوتر عند النشر.</p>' +
     btn('checkMobileUpdate', 'التحقق من تحديث جديد الآن', 'reset', 'control') + '</div>' +
-    '<div class="secondary"><h3>النسخ الاحتياطي</h3><div class="actions">' +
+    '<div class="secondary"><h3>النسخ الاحتياطي وتصدير التقويم</h3><div class="actions">' +
+    btn('exportMobileIcs', 'تصدير التقويم .ics', 'calendar') +
     btn('backupExport', 'تنزيل نسخة JSON', 'download') + '</div>' +
     '<label class="upload-label" style="width:100%;min-height:43px">' + icon('reset') + 'استيراد نسخة احتياطية (.json)<input type="file" id="backupImportInput" accept=".json"></label></div>'
   );
@@ -1670,6 +1706,50 @@ async function action(a, v) {
       break;
     case 'theme': dbState.settings.theme = v; dbState.settings.updatedAt = isoNow(); saveLocalState(true); nav(); settingsDialog(); break;
     case 'density': compact = v === '1'; dbState.settings.compact = compact; dbState.settings.updatedAt = isoNow(); saveLocalState(true); render(); settingsDialog(); break;
+    case 'toggleReviewed':
+      if (!t) return;
+      t.reviewed = !Boolean(t.reviewed);
+      t.updatedAt = isoNow();
+      saveLocalState(true);
+      render();
+      toast(t.reviewed ? 'تم تعليم المحاضرة كمُراجَعة ✓' : 'تم إلغاء علامة المراجعة');
+      break;
+    case 'exportMobileIcs': {
+      const escIcs = (s) => String(s || '').replace(/\r\n?/g, '\n').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\n/g, '\\n');
+      const toIcsDt = (d) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+      const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Masar Mobile//Academic Tracker//EN', 'CALSCALE:GREGORIAN'];
+      const stamp = toIcsDt(new Date());
+      for (const x of semesterDeliverables()) {
+        if (isDone(x) || !x.dueAt) continue;
+        const due = new Date(x.dueAt);
+        if (Number.isNaN(due.getTime())) continue;
+        const st = new Date(due.getTime() - 30 * 60000);
+        const cn = courseById(x.courseId)?.name || '';
+        const notesTxt = String(x.notes || '');
+        const locParts = [];
+        for (const rx of [/(?:المبنى|Building)\s*[:：]\s*([^|\n]+)/i, /(?:القاعة|اللجنة|Room|Hall)\s*[:：]\s*([^|\n]+)/i]) {
+          const lm = notesTxt.match(rx);
+          if (lm && lm[1].trim()) locParts.push(lm[1].trim());
+        }
+        const locStr = String(x.location || locParts.join(' — ')).trim();
+        lines.push('BEGIN:VEVENT', 'UID:' + x.id + '@masar.mobile', 'DTSTAMP:' + stamp, 'DTSTART:' + toIcsDt(st), 'DTEND:' + toIcsDt(due),
+          'SUMMARY:' + escIcs((cn ? '[' + cn + '] ' : '') + (x.title || '')),
+          'DESCRIPTION:' + escIcs(notesTxt),
+          ...(locStr ? ['LOCATION:' + escIcs(locStr)] : []),
+          ...(x.type === 'exam'
+            ? ['BEGIN:VALARM', 'TRIGGER:-PT24H', 'ACTION:DISPLAY', 'DESCRIPTION:' + escIcs(x.title || ''), 'END:VALARM',
+               'BEGIN:VALARM', 'TRIGGER:-PT2H', 'ACTION:DISPLAY', 'DESCRIPTION:' + escIcs(x.title || ''), 'END:VALARM']
+            : ['BEGIN:VALARM', 'TRIGGER:-PT1H', 'ACTION:DISPLAY', 'DESCRIPTION:' + escIcs(x.title || ''), 'END:VALARM']),
+          'END:VEVENT');
+      }
+      lines.push('END:VCALENDAR');
+      const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/calendar;charset=utf-8' });
+      const u = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = u; a.download = 'masar-schedule.ics'; a.click();
+      setTimeout(() => URL.revokeObjectURL(u), 30000);
+      toast('تم تصدير ملف التقويم .ics ✓');
+      break;
+    }
     case 'backupExport': {
       const blob = new Blob([JSON.stringify(dbState, null, 2)], { type: 'application/json' });
       const u = URL.createObjectURL(blob);

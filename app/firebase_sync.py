@@ -176,6 +176,7 @@ def build_cloud_snapshot(db: dict) -> dict:
         "semesters": list(db.get("semesters") or []),
         "courses": list(db.get("courses") or []),
         "tasks": compact_tasks,
+        "courseGrades": list(db.get("courseGrades") or []),
         "deletedIds": dict(db.get("deletedIds") or {}),
     }
 
@@ -255,6 +256,7 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     sems, p1, n1 = _merge_collection_by_id(local_db.get("semesters") or [], cloud_snap.get("semesters") or [], merged_del)
     courses, p2, n2 = _merge_collection_by_id(local_db.get("courses") or [], cloud_snap.get("courses") or [], merged_del)
     tasks, p3, n3 = _merge_collection_by_id(local_db.get("tasks") or [], cloud_snap.get("tasks") or [], merged_del)
+    course_grades, p4, n4 = _merge_collection_by_id(local_db.get("courseGrades") or [], cloud_snap.get("courseGrades") or [], merged_del)
 
     # Ensure at least 1 semester exists
     if not sems:
@@ -280,10 +282,11 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     merged_db["semesters"] = sems
     merged_db["courses"] = courses
     merged_db["tasks"] = tasks
+    merged_db["courseGrades"] = course_grades
     merged_db["deletedIds"] = merged_del
 
-    pulled_total = p1 + p2 + p3 + pulled_settings
-    need_push = bool(n1 or n2 or n3 or (merged_del != (cloud_snap.get("deletedIds") or {})) or (loc_set_ts > cld_set_ts + 0.5))
+    pulled_total = p1 + p2 + p3 + p4 + pulled_settings
+    need_push = bool(n1 or n2 or n3 or n4 or (merged_del != (cloud_snap.get("deletedIds") or {})) or (loc_set_ts > cld_set_ts + 0.5))
     return merged_db, pulled_total, need_push
 
 
