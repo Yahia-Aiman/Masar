@@ -40,7 +40,8 @@ const art = {
   reset: '<path d="M3 4v6h6m-6-1a9 9 0 1 1 .6 8"/>',
   pause: '<path d="M8 5v14m8-14v14" stroke-width="3"/>',
   external: '<path d="M14 4h6v6M10 14 20 4M18 14v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/>',
-  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>'
+  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+  more: '<circle cx="6" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.7" fill="currentColor" stroke="none"/>'
 };
 
 const icon = (k, cls = '') => '<svg aria-hidden="true" class="ic ' + cls + '" viewBox="0 0 24 24">' + (art[k] || art.file) + '</svg>';
@@ -526,27 +527,74 @@ const tile = (courseObj) => {
   return '<span aria-hidden="true" class="tile" style="--tint:' + ci.color + '">' + icon(ci.icon) + '</span>';
 };
 
+const viewTitles = { agenda: 'نظرة عامة', calendar: 'التقويم الشهري', materials: 'المحاضرات والشرح', grades: 'الدرجات والنتائج', whatsapp: 'جروبات واتساب' };
+const mobileNav = new Set(['agenda', 'calendar', 'materials']);
+
+const plannerArt = `<svg class="planner-art" viewBox="0 0 405 242" fill="none" aria-hidden="true">
+  <defs><linearGradient id="page-fill" x1="109" y1="29" x2="281" y2="203" gradientUnits="userSpaceOnUse"><stop stop-color="#f7f1ff"/><stop offset="1" stop-color="#c0a9fc"/></linearGradient>
+  <pattern id="planner-grid" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0v22" stroke="#b5a3ee" stroke-opacity=".19"/></pattern></defs>
+  <path d="M0 0h405v242H0z" fill="url(#planner-grid)"/>
+  <g stroke="#ad92f5" stroke-opacity=".48"><ellipse cx="191" cy="135" rx="176" ry="58" transform="rotate(-21 191 135)"/><ellipse cx="191" cy="135" rx="187" ry="77" transform="rotate(-21 191 135)" stroke-dasharray="4 6"/><path d="M30 181c63 33 167-9 214-53 39-37 62-68 133-75"/></g>
+  <g transform="translate(107 52) rotate(-10 75 64)">
+    <rect x="10" y="12" width="150" height="130" rx="19" fill="#1d123d" fill-opacity=".52"/>
+    <rect width="150" height="130" rx="19" fill="url(#page-fill)" stroke="#e7dcff" stroke-width="2"/>
+    <path d="M1 19A18 18 0 0 1 19 1h112a18 18 0 0 1 18 18v15H1z" fill="#ab8cf4"/>
+    <path d="M36-6v20m77-20v20" stroke="#eee4ff" stroke-width="7" stroke-linecap="round"/>
+    <g fill="#784ec8" fill-opacity=".35"><rect x="23" y="48" width="18" height="14" rx="4"/><rect x="65" y="48" width="18" height="14" rx="4"/><rect x="107" y="48" width="18" height="14" rx="4"/><rect x="23" y="77" width="18" height="14" rx="4"/><rect x="107" y="77" width="18" height="14" rx="4"/><rect x="23" y="105" width="18" height="10" rx="4"/><rect x="65" y="105" width="18" height="10" rx="4"/></g>
+    <rect x="60" y="72" width="28" height="24" rx="7" fill="#6744be"/><path d="m68 84 4 4 8-9" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g transform="translate(233 132) rotate(12 47 31)"><rect width="94" height="63" rx="16" fill="#59428a" stroke="#bba5f7"/><circle cx="24" cy="31" r="12" fill="#baf0db"/><path d="m19 31 4 4 6-8" stroke="#23483d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M44 26h32m-32 11h22" stroke="#dfd0ff" stroke-width="3" stroke-linecap="round"/></g>
+  <circle cx="54" cy="161" r="5" fill="#baf0db"/><circle cx="346" cy="91" r="3" fill="#d5bdff"/><circle cx="91" cy="54" r="3" fill="#c9b4ff"/><path d="M294 42v22m-11-11h22M72 109v14m-7-7h14" stroke="#e0ceff" stroke-width="2" stroke-linecap="round"/>
+</svg>`;
+
+function dashboard() {
+  const tasks = semesterDeliverables();
+  const metrics = [
+    ['agenda', 'المهام النشطة', tasks.filter((t) => !isDone(t)).length, 'violet'],
+    ['clock', 'المواعيد المتأخرة', tasks.filter(late).length, 'amber'],
+    ['check', 'المهام المكتملة', tasks.filter(isDone).length, 'mint'],
+    ['courses', 'المواد الدراسية', semesterCourses().length, 'blue']
+  ];
+  return '<div class="planner-hero">' + plannerArt +
+    '<div class="hero-copy"><button type="button" class="hero-tag" data-act="semesters" aria-label="تبديل الفصل الدراسي"><i></i><bdi>' + esc(activeSemester()?.name || 'الفصل الدراسي الحالي') + '</bdi></button>' +
+    '<h2>كل دراستك، في مسار واحد</h2><p>رتّب مهامك، تابع مواعيدك، وخليك شايف تقدّمك خطوة بخطوة.</p>' +
+    '<div class="hero-actions">' +
+    btn('new', 'إضافة مهمة', 'plus', 'hero-primary') +
+    btn('calendar', 'عرض التقويم', 'calendar', 'hero-secondary') +
+    btn('autosync', 'السحب التلقائي', 'bolt', 'hero-secondary') +
+    '</div></div></div>' +
+    '<div class="metrics">' + metrics.map(([symbol, label, value, tone]) =>
+      '<article class="metric"><div><p>' + label + '</p><strong dir="ltr">' + value + '</strong></div><span class="metric-icon ' + tone + '">' + icon(symbol) + '</span></article>'
+    ).join('') + '</div>';
+}
+
 function nav() {
   const sem = activeSemester();
   const semInitial = (sem?.name || 'م').trim().charAt(0) || 'م';
-  const semLabel = sem ? `الفصل الدراسي: ${sem.name}` : 'الفصول الدراسية';
+  const connected = Boolean(dbState.settings?.cloudConnected);
   $('#rail').innerHTML =
-    '<button class="brand" data-act="home" aria-label="مسار، الرئيسية"><img src="masar.svg" alt="">مسار</button>' +
+    '<button class="brand" data-act="home" aria-label="مسار، الرئيسية"><span class="brand-mark"><img src="masar.svg" alt=""></span><span>مسار<small>منظّم الدراسة</small></span></button>' +
+    '<span class="rail-label">مساحة العمل</span>' +
     navItems.map(([k, s], i) =>
-      (i === 7 ? '<div class="railspace"></div>' : '') +
-      '<button data-act="' + k + '" class="navitem ' + (screen === k ? 'active' : '') + '" ' + (screen === k ? 'aria-current="page"' : '') + '>' +
+      (i === 5 ? '<span class="rail-label rail-divider">أدوات الدراسة</span>' : '') +
+      '<button data-act="' + k + '" class="navitem ' + (mobileNav.has(k) ? 'nav-mobile ' : '') + (screen === k ? 'active' : '') + '" aria-label="' + s + '"' + (screen === k ? ' aria-current="page"' : '') + (!viewTitles[k] ? ' aria-haspopup="dialog"' : '') + '>' +
       icon(k) +
       '<span>' + (k === 'timer' && focusSession ? '<bdi id="ticknav" dir="ltr">' + fmt(remaining()) + '</bdi>' : s) + '</span></button>'
     ).join('') +
-    '<button aria-label="' + esc(semLabel) + '" title="' + esc(semLabel) + '" class="avatar" data-act="semesters">' + esc(semInitial) + '</button>';
+    '<button class="navitem nav-mobile nav-more ' + (!mobileNav.has(screen) ? 'active' : '') + '" data-act="more" aria-haspopup="dialog">' + icon('more') + '<span>المزيد</span></button>' +
+    '<div class="railspace"></div>' +
+    '<button class="rail-account" data-act="cloudSync" aria-label="حالة المزامنة" aria-haspopup="dialog"><span class="avatar">' + esc(semInitial) + '</span><span><strong><bdi>' + esc(sem?.name || 'الفصل الدراسي الحالي') + '</bdi></strong><small>' + (connected ? 'متصل بالسحابة ✓' : 'العمل على هذا الجهاز') + '</small></span></button>';
 
-  $('#heading').textContent = screen === 'calendar' ? 'التقويم الشهري' : screen === 'materials' ? 'المحاضرات والشرح' : screen === 'grades' ? 'الدرجات والنتائج' : screen === 'whatsapp' ? 'جروبات واتساب' : 'الجدول الزمني';
+  $('#heading').textContent = viewTitles[screen] || viewTitles.agenda;
   const addSpan = $('#add span');
-  if (addSpan) addSpan.textContent = screen === 'materials' ? 'إضافة شرح' : screen === 'grades' ? 'إضافة درجات' : screen === 'whatsapp' ? 'إضافة تنبيه' : 'إضافة مهمة';
+  if (addSpan) {
+    addSpan.textContent = screen === 'materials' ? 'إضافة شرح' : screen === 'grades' ? 'إضافة درجات' : screen === 'whatsapp' ? 'إضافة تنبيه' : 'إضافة مهمة';
+    $('#add').setAttribute('aria-label', addSpan.textContent);
+  }
   $('#today').innerHTML = icon('calendar') + fullDate(today(), true);
   const vp = $('#desktopVerPill');
   if (vp) {
-    const locV = dbState.system?.localVersion?.version || '3.7.1';
+    const locV = dbState.system?.localVersion?.version || '4.0.0';
     const out = dbState.system?.webVersionCheck?.status === 'outdated';
     vp.textContent = out ? ('v' + locV + ' • تحديث ويب') : ('v' + locV);
     vp.classList.toggle('outdated', out);
@@ -558,6 +606,8 @@ function nav() {
   $('#notifs').classList.toggle('unread', unreadDesktopAlerts > 0 || (seen !== today() && hasDueTodayOrLate));
   document.body.classList.toggle('compact', compact);
   document.documentElement.classList.toggle('light', dbState.settings.theme === 'light');
+  const metaTheme = $('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.content = dbState.settings.theme === 'light' ? '#f7f7fc' : '#141321';
 }
 
 function cal(big = false) {
@@ -615,12 +665,12 @@ function aside() {
   const pct = tasks.length ? Math.round((100 * done) / tasks.length) : 0;
   const hideCalAndProgress = screen === 'materials' || screen === 'grades' || screen === 'whatsapp';
   $('#mini').hidden = screen === 'calendar' || hideCalAndProgress;
-  if (!$('#mini').hidden) $('#mini').innerHTML = cal();
+  if (!$('#mini').hidden) $('#mini').innerHTML = '<div class="side-caption">' + icon('calendar') + '<span>التقويم</span></div>' + cal();
   $('#progress').hidden = hideCalAndProgress;
   if (!$('#progress').hidden) {
     $('#progress').innerHTML =
-      '<div class="ring">' + circle(pct, 'var(--good)') + '<bdi dir="ltr">' + pct + '%</bdi></div>' +
-      '<div><h2>إنجاز الفصل الدراسي</h2><p>أنجزت ' + done + ' من ' + tasks.length + ' مهمة</p></div>';
+      '<div class="ring">' + circle(pct, 'var(--accent)') + '<bdi dir="ltr">' + pct + '%</bdi></div>' +
+      '<div><h2>تقدّمك الدراسي</h2><p>' + (tasks.length ? 'أنجزت ' + done + ' من ' + tasks.length + ' مهمة' : 'تابع تقدّمك بعد إضافة المهام.') + '</p></div>';
   }
   if (screen === 'whatsapp') {
     const waItems = semesterWhatsApp();
@@ -647,7 +697,8 @@ function aside() {
 
 function toolbar() {
   const tasks = semesterDeliverables();
-  return '<div class="tabbar"><div class="tabs">' +
+  return '<div class="agenda-heading"><h2>جدول المهام</h2><p>تابع تسليماتك ومواعيدك وسحبك التلقائي في مكان واحد.</p></div>' +
+    '<div class="tabbar"><div class="tabs">' +
     [['active', 'المهام النشطة'], ['done', 'المكتملة']].map(([key, title]) =>
       '<button data-act="tab" data-v="' + key + '" class="tab ' + (tabState === key ? 'active' : '') + '" aria-pressed="' + (tabState === key) + '">' +
       title + '<span class="count">' + tasks.filter((t) => (key === 'done') === isDone(t)).length + '</span></button>'
@@ -736,12 +787,18 @@ function agenda() {
 
   let html = (tabState === 'active' ? finalsCountdownHTML() : '') + toolbar();
   if (!ts.length) {
-    return html + '<div class="empty">' + icon('agenda') + '<h2>' +
-      (hasFilter() ? 'لا توجد مهام مطابقة' : tabState === 'done' ? 'لا توجد مهام مكتملة بعد' : 'جاهز للسحب التلقائي من Teams وواتساب') +
-      '</h2>' +
-      (hasFilter()
+    const filtered = hasFilter();
+    const completed = tabState === 'done';
+    return html + '<div class="empty agenda-empty"><span class="empty-emblem">' + icon(filtered ? 'search' : completed ? 'check' : 'agenda') + '</span><div><h3>' +
+      (filtered ? 'لا توجد مهام مطابقة' : completed ? 'لا توجد مهام مكتملة بعد' : 'جاهز للسحب التلقائي من Teams وواتساب') +
+      '</h3><p>' +
+      (filtered ? 'جرّب إزالة الفلاتر لعرض مهام أخرى.' : completed ? 'لما تكمّل مهمة، هتظهر هنا.' : 'اربط إضافة المتصفح أو أضف أول مهمة عشان تبدأ ترتّب أسبوعك.') +
+      '</p></div>' +
+      (filtered
         ? btn('clear', 'عرض كل المهام', '', 'control', 'all')
-        : '<div class="actions" style="width:min(420px,100%)">' + btn('autosync', 'ربط السحب التلقائي (Teams / واتساب)', 'bolt', 'primary') + btn('new', 'إضافة يدوية', 'plus', 'control') + '</div>') +
+        : completed
+          ? btn('tab', 'عرض المهام النشطة', '', 'control', 'active')
+          : '<div class="actions" style="width:min(420px,100%)">' + btn('autosync', 'ربط السحب التلقائي (Teams / واتساب)', 'bolt', 'primary') + btn('new', 'إضافة يدوية', 'plus', 'control') + '</div>') +
       '</div>';
   }
 
@@ -1134,6 +1191,7 @@ function whatsappView() {
 }
 
 function webUpdateBannerHTML() {
+  if (dbState.system?.isFriendDistribution) return '';
   const chk = dbState.system?.webVersionCheck;
   if (!chk || chk.status !== 'outdated') return '';
   const locV = chk.local?.version || dbState.system?.localVersion?.version || '3.5.0';
@@ -1147,8 +1205,17 @@ function webUpdateBannerHTML() {
 }
 
 function render(top = false) {
+  const before = document.activeElement;
+  const actionName = before?.dataset?.act;
+  const actionValue = before?.dataset?.v;
   nav();
   aside();
+  const overview = $('#overview');
+  if (overview) {
+    overview.hidden = screen !== 'agenda';
+    overview.innerHTML = overview.hidden ? '' : dashboard();
+  }
+  $('#main').classList.toggle('agenda-board', screen === 'agenda');
   const courses = semesterCourses();
   const banner = webUpdateBannerHTML();
   $('#main').innerHTML = banner + (screen === 'calendar'
@@ -1164,6 +1231,9 @@ function render(top = false) {
         : screen === 'whatsapp'
           ? whatsappView()
           : agenda());
+  if (before && actionName && !before.isConnected && ['tab', 'prev', 'next', 'now', 'fold', 'course', 'done', 'matKind', 'gradeKind', 'waCat', 'waGroup'].includes(actionName)) {
+    $$('[data-act]').find((node) => node.dataset.act === actionName && node.dataset.v === actionValue && node.getClientRects().length)?.focus({ preventScroll: true });
+  }
   if (top) window.scrollTo({ top: 0 });
 }
 
@@ -2153,25 +2223,44 @@ function readDraftRulesFromDOM() {
   return draftReminderRules;
 }
 
-function settingsDialog() {
+let settingsTab = 'account';
+const SETTINGS_CATEGORIES = [
+  ['account', 'الحساب والمشاركة', 'bolt'],
+  ['sync', 'السحب والربط', 'whatsapp'],
+  ['appearance', 'المظهر والمواد', 'courses'],
+  ['alerts', 'التنبيهات والتشغيل', 'bell'],
+  ['data', 'البيانات والصيانة', 'file']
+];
+
+function settingsDialog(tabOverride) {
+  if (tabOverride && SETTINGS_CATEGORIES.some(([id]) => id === tabOverride)) {
+    settingsTab = tabOverride;
+  }
   const s = dbState.settings;
   const sys = dbState.system || {};
   const isFriend = Boolean(sys.isFriendDistribution);
   const isLight = s.theme === 'light';
 
-  show(
-    'setting',
-    'الإعدادات',
-    (isFriend
+  const tabsHtml =
+    '<div class="settings-cats" role="tablist" aria-label="أقسام الإعدادات">' +
+    SETTINGS_CATEGORIES.map(([id, label, ic]) =>
+      '<button type="button" role="tab" id="stab-' + id + '" aria-controls="spane-' + id + '" aria-selected="' + (settingsTab === id) + '" tabindex="' + (settingsTab === id ? '0' : '-1') + '" class="settings-cat' + (settingsTab === id ? ' active' : '') + '" data-act="setSettingsTab" data-v="' + id + '">' +
+      icon(ic) + '<span>' + label + '</span></button>'
+    ).join('') +
+    '</div>';
+
+  let paneHtml = '';
+  if (settingsTab === 'account') {
+    paneHtml = isFriend
       ? '<div class="panel secondary">' +
         '<div class="between"><strong>حسابك والمزامنة مع الموبايل</strong><span class="' + (s.cloudConnected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.cloudConnected ? 'متصل ✓' : 'غير متصل') + '</span></div>' +
-        '<p class="quiet">اربط حساب جوجل الخاص بك لمزامنة جدولك وموادك مع الموبايل تلقائياً.</p>' +
+        '<p class="quiet">اربط حساب Google الخاص بك لمزامنة جدولك وموادك مع الموبايل تلقائياً — بياناتك خاصة بك ومعزولة تماماً.</p>' +
         '<div class="actions">' +
         btn('cloudSync', 'إدارة الحساب ورابط الموبايل', 'bolt', 'primary') +
         btn('openOnboarding', 'معالج البدء السريع', 'reset', 'control') +
         '</div></div>'
       : '<div class="panel secondary">' +
-        '<div class="between"><strong>تطبيق الموبايل والمزامنة السحابية (Google / Firebase)</strong><span class="' + (s.cloudConnected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.cloudConnected ? 'متصل ✓' : 'جاهز للإعداد') + '</span></div>' +
+        '<div class="between"><strong>تطبيق الموبايل والمزامنة السحابية (Google)</strong><span class="' + (s.cloudConnected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.cloudConnected ? 'متصل ✓' : 'جاهز للإعداد') + '</span></div>' +
         '<p class="quiet">إصدار الكمبيوتر: <bdi dir="ltr">v' + esc(sys.localVersion?.version || '4.0.0') + '</bdi> · إصدار الويب: <bdi dir="ltr">' + esc(sys.webVersionCheck?.web?.version ? (/^\d/.test(sys.webVersionCheck.web.version) ? 'v' + sys.webVersionCheck.web.version : sys.webVersionCheck.web.version) : 'اضغط للفحص') + '</bdi>' +
         (sys.webVersionCheck?.status === 'outdated' ? ' <span class="ver-badge-old">يحتاج نشر ⚠️</span>' : (sys.webVersionCheck?.status === 'up_to_date' ? ' <span class="ver-badge-ok">مطابق ✓</span>' : '')) + '</p>' +
         '<div class="actions">' +
@@ -2181,70 +2270,80 @@ function settingsDialog() {
 
         '<div class="panel secondary">' +
         '<div class="between"><strong>مشاركة مسار مع أصدقائك</strong><span class="good" style="font-size:.82rem">آمن بدون أسرار ✓</span></div>' +
-        '<p class="quiet">يبني نسخة نظيفة تماماً (بدون بياناتك أو توكناتك) مربوطة مسبقاً بنفس مشروع Firebase بحيث يدخل كل صديق بحسابه فقط.</p>' +
+        '<p class="quiet">يبني نسخة نظيفة تماماً (بدون بياناتك أو توكناتك) مربوطة مسبقاً بحيث يدخل كل صديق بحسابه فقط.</p>' +
         '<div class="actions">' +
         btn('buildFriendsRelease', 'نسخة Windows للأصدقاء (.zip)', 'download', 'primary') +
         btn('buildUbuntuRelease', 'نسخة Ubuntu / Linux (.tar.gz)', 'download', 'control') +
         btn('copyFirestoreRules', 'نسخ قواعد Firestore المحصّنة', 'file', 'control') +
         btn('openOnboarding', 'معاينة معالج البداية', 'eye', 'control') +
-        '</div></div>') +
+        '</div></div>';
+  } else if (settingsTab === 'sync') {
+    paneHtml =
+      '<div class="panel secondary">' +
+      '<div class="between"><strong>السحب التلقائي (Teams · واتساب)</strong><span class="good" style="font-size:.82rem">جاهز</span></div>' +
+      '<p class="quiet">اربط إضافة المتصفح لسحب موادك ومواعيدك وملفاتك تلقائياً بدون كتابة يدوية.</p>' +
+      btn('autosync', 'إعداد السحب التلقائي وفتح مجلد الإضافة', 'bolt', 'primary') +
+      '</div>' +
 
-    '<div class="panel secondary">' +
-    '<div class="between"><strong>السحب التلقائي (Teams · واتساب · تليجرام)</strong><span class="good" style="font-size:.82rem">جاهز</span></div>' +
-    '<p class="quiet">اربط إضافة المتصفح أو بوت تليجرام لسحب موادك ومواعيدك وملفاتك تلقائيًا بدون كتابة يدوية.</p>' +
-    btn('autosync', 'إعداد السحب التلقائي وفتح مجلد الإضافة', 'bolt', 'control') +
-    '</div>' +
+      '<div class="panel secondary">' +
+      '<h3 class="settings-section-head">الذكاء الاصطناعي (Gemini) وبوت تليجرام (اختياري)</h3>' +
+      '<form id="integrationsForm" class="secondary">' +
+      '<label>Gemini API Key (اختياري للاستخراج الأذكى)<input name="geminiApiKey" type="password" dir="ltr" value="" placeholder="' + (s.hasGeminiApiKey ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : 'AIzaSy...') + '"></label>' +
+      '<label>Telegram Bot Token<input name="telegramBotToken" type="password" dir="ltr" value="" placeholder="' + (s.hasTelegramBotToken ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : '123456:ABC...') + '"></label>' +
+      '<label>Telegram Chat ID<input name="telegramChatId" dir="ltr" value="' + esc(s.telegramChatId || '') + '" placeholder="123456789"></label>' +
+      (s.telegramPairingCode ? '<div class="quiet" style="font-size:.82rem">رمز إقران تليجرام (أرسله للبوت): <bdi dir="ltr"><code>/start ' + esc(s.telegramPairingCode) + '</code></bdi></div>' : '') +
+      '<label style="flex-direction:row;align-items:center;gap:8px;margin-top:4px"><input type="checkbox" name="dailyDigestEnabled"' + (s.dailyDigestEnabled ? ' checked' : '') + '> تفعيل ملخص تليجرام اليومي</label>' +
+      '<label>ساعة الملخص اليومي (0-23)<input name="dailyDigestHour" type="number" min="0" max="23" value="' + esc(s.dailyDigestHour ?? 8) + '"></label>' +
+      '<div class="actions"><button type="submit" class="primary">' + icon('check') + 'حفظ الإعدادات</button>' + btn('testTelegram', 'اختبار تليجرام', 'bell') + '</div>' +
+      '</form></div>';
+  } else if (settingsTab === 'appearance') {
+    paneHtml =
+      '<div class="panel secondary"><h3 class="settings-section-head">المظهر العام</h3><div class="actions">' +
+      btn('theme', 'داكن', !isLight ? 'check' : '', !isLight ? 'primary' : 'control', 'dark') +
+      btn('theme', 'فاتح', isLight ? 'check' : '', isLight ? 'primary' : 'control', 'light') +
+      '</div></div>' +
 
-    '<div class="secondary"><h3>كثافة الجدول</h3><div class="actions">' +
-    btn('density', 'مريحة', !compact ? 'check' : '', !compact ? 'primary' : 'control', '0') +
-    btn('density', 'مضغوطة', compact ? 'check' : '', compact ? 'primary' : 'control', '1') +
-    '</div></div>' +
+      '<div class="panel secondary"><h3 class="settings-section-head">كثافة الجدول</h3><div class="actions">' +
+      btn('density', 'مريحة', !compact ? 'check' : '', !compact ? 'primary' : 'control', '0') +
+      btn('density', 'مضغوطة', compact ? 'check' : '', compact ? 'primary' : 'control', '1') +
+      '</div></div>' +
 
-    '<div class="secondary"><h3>المظهر</h3><div class="actions">' +
-    btn('theme', 'داكن', !isLight ? 'check' : '', !isLight ? 'primary' : 'control', 'dark') +
-    btn('theme', 'فاتح', isLight ? 'check' : '', isLight ? 'primary' : 'control', 'light') +
-    '</div></div>' +
+      '<div class="panel secondary"><h3 class="settings-section-head">الفصول الدراسية والمواد</h3><div class="actions">' +
+      btn('semesters', 'إدارة الفصول', 'calendar', 'control') +
+      btn('courses', 'إدارة المواد', 'courses', 'control') +
+      '</div></div>';
+  } else if (settingsTab === 'alerts') {
+    paneHtml =
+      '<div class="panel secondary"><h3 class="settings-section-head">البرنامج والتنبيهات على الجهاز</h3>' +
+      '<div class="setting-row"><div><strong>إشعارات النظام في الخلفية</strong><small>تعمل حتى عند تصغير أو إغلاق النافذة</small></div>' +
+      btn('toggleSetting', s.desktopNotificationsEnabled ? 'مفعّلة' : 'متوقفة', '', 'control pill-toggle ' + (s.desktopNotificationsEnabled ? 'on' : ''), 'desktopNotificationsEnabled') + '</div>' +
+      '<div class="setting-row"><div><strong>صوت التنبيه داخل البرنامج</strong><small>نغمة خفيفة عند التذكير وانتهاء التركيز</small></div>' +
+      btn('toggleSetting', s.soundEnabled ? 'مفعّل' : 'صامت', '', 'control pill-toggle ' + (s.soundEnabled ? 'on' : ''), 'soundEnabled') + '</div>' +
+      '<div class="setting-row"><div><strong>تشغيل تلقائي مع الجهاز</strong><small>يبدأ مسار في الخلفية تلقائياً عند فتح النظام</small></div>' +
+      btn('toggleStartup', sys.startupEnabled ? 'مفعّل' : 'إيقاف', '', 'control pill-toggle ' + (sys.startupEnabled ? 'on' : '')) + '</div>' +
+      '<div class="setting-row"><div><strong>جدول تكرار التنبيهات المخصص</strong><small>' + esc(summarizeReminderRules(getReminderRules())) + '</small></div>' +
+      btn('reminderRules', 'تخصيص', 'clock', 'control pill-toggle on') + '</div>' +
+      '<div class="actions">' + btn('testAlert', 'اختبار تنبيه الآن', 'bell') + btn('createShortcut', 'اختصار على سطح المكتب', 'plus') + '</div>' +
+      '</div>';
+  } else {
+    paneHtml =
+      '<div class="panel secondary"><h3 class="settings-section-head">تشخيص النظام وصيانة الملفات</h3><div class="actions">' +
+      btn('systemDiagnostics', 'تشخيص النظام', 'chart', 'control') +
+      btn('cleanupOrphans', 'تنظيف الملفات اليتيمة', 'trash', 'control') +
+      '</div></div>' +
 
-    '<div class="secondary"><h3>البرنامج والتنبيهات على الجهاز</h3>' +
-    '<div class="setting-row"><div><strong>إشعارات الويندوز (System Tray)</strong><small>تعمل في الخلفية حتى عند إغلاق النافذة</small></div>' +
-    btn('toggleSetting', s.desktopNotificationsEnabled ? 'مفعّلة' : 'متوقفة', '', 'control pill-toggle ' + (s.desktopNotificationsEnabled ? 'on' : ''), 'desktopNotificationsEnabled') + '</div>' +
-    '<div class="setting-row"><div><strong>صوت التنبيه داخل البرنامج</strong><small>نغمة خفيفة عند التذكير وانتهاء التركيز</small></div>' +
-    btn('toggleSetting', s.soundEnabled ? 'مفعّل' : 'صامت', '', 'control pill-toggle ' + (s.soundEnabled ? 'on' : ''), 'soundEnabled') + '</div>' +
-    '<div class="setting-row"><div><strong>تشغيل تلقائي مع الويندوز</strong><small>يبدأ مسار بجانب الساعة تلقائيًا عند فتح الجهاز</small></div>' +
-    btn('toggleStartup', sys.startupEnabled ? 'مفعّل' : 'إيقاف', '', 'control pill-toggle ' + (sys.startupEnabled ? 'on' : '')) + '</div>' +
-    '<div class="setting-row"><div><strong>جدول تكرار التنبيهات المخصص</strong><small>' + esc(summarizeReminderRules(getReminderRules())) + '</small></div>' +
-    btn('reminderRules', 'تخصيص', 'clock', 'control pill-toggle on') + '</div>' +
-    '<div class="actions">' + btn('testAlert', 'اختبار تنبيه الآن', 'bell') + btn('createShortcut', 'اختصار على سطح المكتب', 'plus') + '</div>' +
-    '</div>' +
+      '<div class="panel secondary"><h3 class="settings-section-head">التصدير والنسخ الاحتياطي</h3>' +
+      '<div class="actions">' +
+      btn('export', 'تصدير التقويم .ics', 'download', 'control') +
+      btn('backupExport', 'نسخة احتياطية JSON', 'file', 'control') +
+      '</div>' +
+      '<label class="upload-label" style="width:100%;min-height:43px">' + icon('reset') + 'استعادة نسخة احتياطية (.json)<input type="file" id="backupImportInput" accept=".json"></label>' +
+      '</div>';
+  }
 
-    '<div class="secondary"><h3>الفصول الدراسية والمواد</h3><div class="actions">' +
-    btn('semesters', 'إدارة الفصول', 'calendar') + btn('courses', 'إدارة المواد', 'courses') +
-    '</div></div>' +
-
-    '<details class="panel"><summary style="cursor:pointer;font-weight:650">الذكاء الاصطناعي (Gemini) وبوت تليجرام (اختياري)</summary>' +
-    '<form id="integrationsForm" class="secondary" style="margin-top:14px">' +
-    '<label>Gemini API Key (اختياري للاستخراج الأذكى)<input name="geminiApiKey" type="password" dir="ltr" value="" placeholder="' + (s.hasGeminiApiKey ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : 'AIzaSy...') + '"></label>' +
-    '<label>Telegram Bot Token<input name="telegramBotToken" type="password" dir="ltr" value="" placeholder="' + (s.hasTelegramBotToken ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : '123456:ABC...') + '"></label>' +
-    '<label>Telegram Chat ID<input name="telegramChatId" dir="ltr" value="' + esc(s.telegramChatId || '') + '" placeholder="123456789"></label>' +
-    (s.telegramPairingCode ? '<div class="quiet" style="font-size:.82rem">رمز إقران تليجرام (أرسله للبوت): <bdi dir="ltr"><code>/start ' + esc(s.telegramPairingCode) + '</code></bdi></div>' : '') +
-    '<div class="actions"><button type="submit" class="primary">حفظ الإعدادات</button>' + btn('testTelegram', 'اختبار تليجرام', 'bell') + '</div>' +
-    '<label style="flex-direction:row;align-items:center;gap:8px;margin-top:8px"><input type="checkbox" name="dailyDigestEnabled"' + (s.dailyDigestEnabled ? ' checked' : '') + '> تفعيل ملخص تليجرام اليومي</label>' +
-    '<label>ساعة الملخص اليومي (0-23)<input name="dailyDigestHour" type="number" min="0" max="23" value="' + esc(s.dailyDigestHour ?? 8) + '"></label>' +
-    '</form></details>' +
-
-    '<div class="secondary"><h3>تشخيص النظام وصيانة الملفات</h3><div class="actions">' +
-    btn('systemDiagnostics', 'تشخيص النظام', 'chart') +
-    btn('cleanupOrphans', 'تنظيف الملفات اليتيمة', 'trash') +
-    '</div></div>' +
-
-    '<div class="secondary"><h3>التصدير والنسخ الاحتياطي</h3>' +
-    '<div class="actions">' +
-    btn('export', 'تصدير التقويم .ics', 'download') +
-    btn('backupExport', 'نسخة احتياطية JSON', 'file') +
-    '</div>' +
-    '<label class="upload-label" style="width:100%;min-height:43px">' + icon('reset') + 'استعادة نسخة احتياطية (.json)<input type="file" id="backupImportInput" accept=".json"></label>' +
-    '</div>'
-  );
+  show('setting', 'الإعدادات', tabsHtml + '<div class="settings-pane" id="spane-' + settingsTab + '" role="tabpanel" aria-labelledby="stab-' + settingsTab + '" tabindex="0">' + paneHtml + '</div>');
+  dlg.className = 'settings-dlg';
+  if (tabOverride) $('#stab-' + settingsTab)?.focus({ preventScroll: true });
 }
 
 // =========================================================
@@ -2590,19 +2689,30 @@ async function action(a, v) {
       } catch (err) { toast(err.message); }
       break;
     case 'cloudGoogleLogin': {
-      window.open(location.origin + '/cloud-login', '_blank', 'width=520,height=660');
-      toast('أكمل تسجيل الدخول بحساب جوجل في النافذة المفتوحة...');
+      const portPart = location.port ? ':' + location.port : '';
+      const loginUrl = 'http://localhost' + portPart + '/cloud-login';
+      const wasConnected = Boolean(dbState.settings?.cloudConnected);
+      const prevEmail = String(dbState.settings?.firebaseEmail || '');
+      window.open(loginUrl, '_blank', 'width=520,height=660,noopener,noreferrer');
+      toast('أكمل تسجيل الدخول بحساب Google في النافذة المفتوحة...');
       if (cloudLoginIv) clearInterval(cloudLoginIv);
       let loginPoll = 0;
       cloudLoginIv = setInterval(async () => {
         loginPoll++;
         try {
           await syncFromServer();
-          if (dbState.settings?.cloudConnected || loginPoll >= 20) {
+          const nowConnected = Boolean(dbState.settings?.cloudConnected);
+          const nextEmail = String(dbState.settings?.firebaseEmail || '');
+          const accountChanged = nowConnected && (!wasConnected || (prevEmail && nextEmail && prevEmail !== nextEmail));
+          if (accountChanged || (nowConnected && !wasConnected) || loginPoll >= 20) {
             clearInterval(cloudLoginIv);
             cloudLoginIv = null;
-            if (popup === 'cloud') cloudSyncDialog();
-            render();
+            if (accountChanged) {
+              if (popup === 'cloud') cloudSyncDialog();
+              if (popup === 'onboarding') onboardingDialog();
+              if (popup === 'setting' && settingsTab === 'account') settingsDialog();
+              render();
+            }
           }
         } catch {
           if (loginPoll >= 20) {
@@ -2613,9 +2723,12 @@ async function action(a, v) {
       }, 2500);
       break;
     }
+    case 'setSettingsTab':
+      settingsDialog(v);
+      break;
     case 'cloudSyncNow':
       try {
-        toast('جاري المزامنة مع Firebase...');
+        toast(dbState.system?.isFriendDistribution ? 'جاري مزامنة بياناتك السحابية...' : 'جاري المزامنة مع Firebase...');
         const r = await api('/api/cloud/sync-now', 'POST', {});
         await syncFromServer();
         render();
@@ -3085,6 +3198,22 @@ async function action(a, v) {
       } catch (err) { toast('تعذر التنظيف: ' + err.message); }
       break;
     }
+    case 'more': {
+      const moreItems = [
+        ['grades', 'الدرجات والنتائج', 'الدرجات المرصودة وأعمال السنة'],
+        ['whatsapp', 'جروبات واتساب', 'تنبيهات وملفات الجروبات'],
+        ['courses', 'المواد الدراسية', 'إضافة وتعديل مواد الفصل'],
+        ['timer', 'جلسات التركيز', 'مؤقّت بومودورو للمذاكرة'],
+        ['semesters', 'الفصول الدراسية', 'تبديل أو إضافة فصل دراسي'],
+        ['cloudSync', 'المزامنة السحابية', 'حالة الربط ونسخة الويب'],
+        ['setting', 'الإعدادات', 'المظهر والسحب والتنبيهات']
+      ];
+      show('more', 'المزيد', '<div class="choices">' + moreItems.map(([k, title, sub]) =>
+        '<button type="button" class="choice" data-act="' + k + '">' + icon(k === 'semesters' ? 'calendar' : k === 'cloudSync' ? 'bolt' : k) +
+        '<span><strong>' + title + '</strong><small class="quiet" style="display:block">' + sub + '</small></span></button>'
+      ).join('') + '</div>');
+      break;
+    }
     case 'close':
       close();
       break;
@@ -3191,6 +3320,25 @@ document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !dlg.open) {
     e.preventDefault();
     searchDialog();
+    return;
+  }
+  if (dlg.open && popup === 'setting') {
+    const activeTab = e.target?.closest?.('.settings-cats [role="tab"]');
+    if (activeTab && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+      const len = SETTINGS_CATEGORIES.length;
+      const curIdx = SETTINGS_CATEGORIES.findIndex(([id]) => id === settingsTab);
+      if (curIdx >= 0 && len > 0) {
+        let nextIdx = curIdx;
+        // RTL: visual left moves forward to next tab, visual right moves back to previous tab
+        if (e.key === 'ArrowLeft') nextIdx = (curIdx + 1) % len;
+        else if (e.key === 'ArrowRight') nextIdx = (curIdx - 1 + len) % len;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = len - 1;
+        e.preventDefault();
+        const nextId = SETTINGS_CATEGORIES[nextIdx][0];
+        settingsDialog(nextId);
+      }
+    }
   }
 });
 

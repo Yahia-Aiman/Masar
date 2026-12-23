@@ -1,4 +1,4 @@
-Copyright 2015-2020 Google LLC. All Rights Reserved.
+Copyright © 2017 IBM Corp. with Reserved Font Name 'IBM' and 'Plex'.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

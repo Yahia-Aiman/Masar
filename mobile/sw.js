@@ -1,5 +1,5 @@
 // Masar Mobile PWA Service Worker — Offline App Shell + Android Notifications
-const CACHE_NAME = 'masar-pwa-v14';
+const CACHE_NAME = 'masar-pwa-v16';
 const ALERTS_CACHE_NAME = 'masar-alerts-v1';
 const ALERTS_STATE_KEY = '/__masar_alerts_state.json';
 const ALERTS_SENT_KEY = '/__masar_alerts_sent.json';
@@ -15,7 +15,10 @@ const APP_SHELL = [
   './masar.svg',
   './icon-192.png',
   './icon-512.png',
-  './arabic.woff2',
+  './ibm-plex-arabic-400.woff2',
+  './ibm-plex-arabic-500.woff2',
+  './ibm-plex-arabic-600.woff2',
+  './ibm-plex-arabic-700.woff2',
   './inter-regular.woff2',
   './inter-bold.woff2'
 ];

@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.22.18';
+const APP_BUILD = '2026.12.23.17';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   return /^https?:\/\//i.test(s) ? s : '';
@@ -938,7 +938,8 @@ function nav() {
   $('#notifs').classList.toggle('unread', semesterTasks().filter((x) => !isDone(x) && !isMaterial(x) && !isGrade(x)).some((t) => { const p = taskLocalParts(t); return p.hasDate && p.day <= today(); }));
   document.body.classList.toggle('compact', compact);
   document.documentElement.classList.toggle('light', dbState.settings.theme === 'light');
-  $('meta[name="theme-color"]').content = dbState.settings.theme === 'light' ? '#f7f7fc' : '#141321';
+  const metaTheme = $('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.content = dbState.settings.theme === 'light' ? '#f7f7fc' : '#141321';
 }
 
 const plannerArt = `<svg class="planner-art" viewBox="0 0 405 242" fill="none" aria-hidden="true">
@@ -1282,7 +1283,7 @@ function show(title, html, drawer = false) {
   else (dlg.querySelector('[autofocus]') || dlg.querySelector('.dhead button'))?.focus();
   dlg.scrollTop = 0;
 }
-dlg.addEventListener('close', revokePreviewBlob);
+dlg.addEventListener('close', () => { lastDialogKind = ''; revokePreviewBlob(); });
 dlg.addEventListener('click', (e) => {
   if (e.target === dlg) {
     const b = dlg.getBoundingClientRect();
@@ -1516,7 +1517,16 @@ async function action(a, v) {
     case 'fold': folded.has(v) ? folded.delete(v) : folded.add(v); render(); break;
     case 'expandLate': showAllLate = !showAllLate; render(); break;
     case 'day': chosen = v === chosen ? '' : v; screen = 'agenda'; close(); render(true); break;
-    case 'prev': case 'next': case 'now': month = a === 'now' ? mon() : new Date(month.getFullYear(), month.getMonth() + (a === 'next' ? 1 : -1), 1, 12); render(); break;
+    case 'pick':
+      lastDialogKind = 'pick';
+      month = mon(chosen || today());
+      show('اختر يومًا', cal());
+      break;
+    case 'prev': case 'next': case 'now':
+      month = a === 'now' ? mon() : new Date(month.getFullYear(), month.getMonth() + (a === 'next' ? 1 : -1), 1, 12);
+      if (dlg.open && lastDialogKind === 'pick') show('اختر يومًا', cal());
+      else render();
+      break;
     case 'sort':
       show('ترتيب المهام', '<div class="choices">' + [['time', 'حسب الوقت'], ['subject', 'حسب المادة'], ['reverse', 'الأبعد أولًا']].map(([k, n]) => btn('order', n, sort === k ? 'check' : '', 'choice ' + (sort === k ? 'selected' : ''), k)).join('') + '</div>');
       break;

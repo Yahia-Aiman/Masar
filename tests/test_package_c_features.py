@@ -148,7 +148,7 @@ class TestPackageCFrontendAndVersion(unittest.TestCase):
         self.assertIn("finalsCountdown", js)
         self.assertIn("toggleReviewed", js)
         self.assertIn("courseGrades", js)
-        self.assertIn("masar-pwa-v14", sw)
+        self.assertRegex(sw, r"masar-pwa-v1[4-9]")
 
     def test_version_bumped_to_4_0_0(self):
         self.assertEqual(firebase_hosting_deploy.LOCAL_VERSION_INFO["version"], "4.0.0")

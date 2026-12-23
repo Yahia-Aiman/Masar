@@ -2458,65 +2458,86 @@ class MasarHandler(BaseHTTPRequestHandler):
             mode = (qs.get("mode") or ["login"])[0]
             friend_mode = is_friend_distribution()
             is_deploy_mode = (mode == "deploy") and (not friend_mode)
+            bound_port = getattr(self.server, "server_port", PORT) or PORT
+            host_hdr = str(self.headers.get("Host") or "").strip().lower()
+            if host_hdr == "127.0.0.1" or host_hdr.startswith("127.0.0.1:"):
+                redir_qs = "?mode=deploy" if is_deploy_mode else ""
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{bound_port}/cloud-login{redir_qs}")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             with DB_LOCK:
-                cfg = DB["settings"].get("firebaseConfig") or {}
+                cfg = dict(DB["settings"].get("firebaseConfig") or {})
+                hosting_url = str(DB["settings"].get("firebaseHostingUrl") or "").strip()
             cfg_json = json.dumps(cfg, ensure_ascii=False).replace("<", "\\u003c")
             ver_str = firebase_hosting_deploy.LOCAL_VERSION_INFO["version"]
-            page_title = "مسار — نشر تحديث الموبايل على الويب" if is_deploy_mode else "مسار — ربط حساب جوجل والموبايل"
-            heading = f"نشر تحديث مسار (v{ver_str}) على الويب" if is_deploy_mode else "ربط مسار بحساب جوجل (Firebase)"
-            desc = (
-                "اختر حساب جوجل الخاص بمشروع Firebase لرفع ملفات الموبايل المحدّثة مباشرة على موقعك في ثانيتين (بدون Cloud Shell)."
-                if is_deploy_mode
-                else "سجّل الدخول بحساب جوجل نفسه الذي ستستخدمه على الموبايل لبدء المزامنة الفورية والنشر التلقائي لتحديثات الويب."
+            csp_nonce = secrets.token_urlsafe(16)
+
+            extra_origins = []
+            proj_id = str(cfg.get("projectId") or "").strip()
+            if re.match(r"^[a-z0-9][a-z0-9\-]{4,62}$", proj_id):
+                extra_origins.append(f"https://{proj_id}.web.app")
+                extra_origins.append(f"https://{proj_id}.firebaseapp.com")
+            auth_dom = str(cfg.get("authDomain") or "").strip().lower()
+            if re.match(r"^[a-z0-9][a-z0-9.\-]{2,120}$", auth_dom):
+                extra_origins.append(f"https://{auth_dom}")
+            if hosting_url:
+                try:
+                    hp = urlparse(hosting_url)
+                    if hp.scheme == "https" and hp.hostname and re.match(r"^[a-z0-9][a-z0-9.\-]{2,120}$", hp.hostname.lower()):
+                        extra_origins.append(f"https://{hp.hostname.lower()}")
+                except Exception:
+                    pass
+            extra_origin_str = " ".join(dict.fromkeys(extra_origins))
+            if extra_origin_str:
+                extra_origin_str = " " + extra_origin_str
+
+            if is_deploy_mode:
+                page_title = "مسار — نشر تحديث الموبايل على الويب"
+                heading = f"نشر تحديث مسار (v{ver_str}) على الويب"
+                desc = "اختر حساب جوجل الخاص بمشروع Firebase لرفع ملفات الموبايل المحدّثة مباشرة على موقعك في ثانيتين (بدون Cloud Shell)."
+                btn_label = "تأكيد بحساب Google ونشر التحديث الآن"
+            elif friend_mode:
+                page_title = "مسار — تسجيل الدخول بحساب Google"
+                heading = "تسجيل الدخول إلى مسار"
+                desc = "سجّل الدخول بحساب Google الخاص بك لمزامنة جدولك وموادك مع الموبايل — بياناتك معزولة وخاصة بك تماماً."
+                btn_label = "المتابعة بحساب Google"
+            else:
+                page_title = "مسار — ربط حساب جوجل والموبايل"
+                heading = "ربط مسار بحساب جوجل (Firebase)"
+                desc = "سجّل الدخول بحساب جوجل نفسه الذي ستستخدمه على الموبايل لبدء المزامنة الفورية والنشر التلقائي لتحديثات الويب."
+                btn_label = "تسجيل الدخول بحساب Google"
+
+            missing_cfg_msg = (
+                "تعذّر تحميل إعدادات المزامنة السحابية — أعد فتح برنامج مسار."
+                if friend_mode
+                else "يرجى حفظ إعدادات Firebase Config من برنامج مسار أولاً."
             )
-            btn_label = "تأكيد بحساب Google ونشر التحديث الآن" if is_deploy_mode else "تسجيل الدخول بحساب Google"
-            mode_js = "true" if is_deploy_mode else "false"
-            html_doc = f"""<!doctype html>
-<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{page_title}</title>
-<style>
-body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0e1017;color:#f3f5fd;font-family:'Segoe UI',Tahoma,sans-serif;padding:20px}}
-.card{{width:min(450px,100%);background:#151822;border:1px solid #272b39;border-radius:18px;padding:28px;text-align:center}}
-h1{{margin:0 0 8px;font-size:1.25rem}}p{{color:#9aa3b9;font-size:.9rem;line-height:1.65}}
-button{{margin-top:16px;width:100%;min-height:46px;border:0;border-radius:11px;background:#5965dd;color:#fff;font-size:1rem;font-weight:600;cursor:pointer}}
-button:hover{{background:#6774ec}}button:disabled{{opacity:.6;cursor:wait}}
-.status{{margin-top:14px;padding:12px;border-radius:10px;background:#1b1f2b;font-size:.88rem;line-height:1.55;white-space:pre-line}}
-.ok{{background:#132922;color:#65dfb0}}.err{{background:#281922;color:#ff858e}}
-</style></head><body><div class="card">
-<h1>{heading}</h1>
-<p>{desc}</p>
-<button id="loginBtn">{btn_label}</button>
-<div id="st" class="status">جاهز...</div>
-</div>
-<script type="module">
-import {{ initializeApp }} from 'https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js';
-import {{ getAuth, GoogleAuthProvider, signInWithPopup }} from 'https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js';
-const cfg = {cfg_json};
-const isDeployMode = {mode_js};
-const st = document.getElementById('st');
-const btn = document.getElementById('loginBtn');
-if (!cfg.apiKey || !cfg.projectId) {{
-  st.className = 'status err';
-  st.textContent = 'يرجى حفظ إعدادات Firebase Config من برنامج مسار أولاً.';
-  btn.disabled = true;
-}} else {{
-  const app = initializeApp(cfg);
-  const auth = getAuth(app);
-  const provider = new GoogleAuthProvider();
-  if (isDeployMode) {{
-    provider.addScope('https://www.googleapis.com/auth/firebase.hosting');
-  }}
-  btn.addEventListener('click', async () => {{
-    btn.disabled = true;
-    st.className = 'status';
-    st.textContent = 'جاري فتح نافذة اختيار حساب Google...';
-    try {{
-      const cred = await signInWithPopup(auth, provider);
-      const user = cred.user;
-      const rtok = user.refreshToken || (user.stsTokenManager && user.stsTokenManager.refreshToken) || '';
-      const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
-      const hostingToken = (oauthCred && oauthCred.accessToken) ? oauthCred.accessToken : '';
-      if (isDeployMode) {{
+            if friend_mode:
+                auth_action_js = f"""      const resp = await fetch('/api/cloud/auth', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json', 'X-Masar-Session': '{SESSION_TOKEN}' }},
+        body: JSON.stringify({{ uid: user.uid, email: user.email || '', refreshToken: rtok }})
+      }});
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || 'فشل الحفظ');
+      st.className = 'status ok';
+      st.textContent = 'تم تسجيل الدخول والمزامنة بنجاح بحساب: ' + (user.email || user.uid) + ' ✓\\nيمكنك إغلاق هذه النافذة والعودة لمسار.';
+      setTimeout(() => {{ try {{ window.close(); }} catch {{}} }}, 2400);"""
+                scope_js = ""
+                err_msg_js = """      const code = (err && err.code) || '';
+      const friendly = {
+        'auth/popup-closed-by-user': 'تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية.',
+        'auth/popup-blocked': 'المتصفح منع النافذة المنبثقة — اسمح بالـ Popups وأعد المحاولة.',
+        'auth/unauthorized-domain': 'يرجى فتح تسجيل الدخول من http://localhost وإعادة المحاولة.',
+        'auth/network-request-failed': 'تحقق من اتصال الإنترنت ثم أعد المحاولة.'
+      }[code];
+      st.textContent = friendly || 'تعذّر إتمام تسجيل الدخول — أعد المحاولة بعد لحظات.';"""
+            else:
+                scope_js = "  if (isDeployMode) {\n    provider.addScope('https://www.googleapis.com/auth/firebase.hosting');\n  }\n"
+                auth_action_js = f"""      if (isDeployMode) {{
         if (!hostingToken) throw new Error('لم يتم منح صلاحية النشر (Firebase Hosting) من جوجل.');
         st.textContent = 'تم التأكيد ✓ جاري رفع ملفات الإصدار الجديد على Firebase Hosting...';
         await fetch('/api/cloud/auth', {{
@@ -2545,10 +2566,59 @@ if (!cfg.apiKey || !cfg.projectId) {{
         st.className = 'status ok';
         st.textContent = 'تم الربط والمزامنة بنجاح بحساب: ' + (user.email || user.uid) + ' ✓' + (data.autoDeployStarted ? '\\nوجاري رفع تحديث الويب تلقائياً في الخلفية...' : '') + '\\nيمكنك إغلاق هذه النافذة والعودة لمسار.';
         setTimeout(() => {{ try {{ window.close(); }} catch {{}} }}, 2400);
-      }}
+      }}"""
+                err_msg_js = "      st.textContent = 'تعذر إتمام العملية: ' + (err.message || err);"
+
+            mode_js = "true" if is_deploy_mode else "false"
+            html_doc = f"""<!doctype html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{page_title}</title>
+<style>
+@font-face{{font-family:'IBM Plex Sans Arabic';src:url('/ibm-plex-arabic-400.woff2') format('woff2');font-weight:400;font-display:swap}}
+@font-face{{font-family:'IBM Plex Sans Arabic';src:url('/ibm-plex-arabic-600.woff2') format('woff2');font-weight:600;font-display:swap}}
+@font-face{{font-family:'IBM Plex Sans Arabic';src:url('/ibm-plex-arabic-700.woff2') format('woff2');font-weight:700;font-display:swap}}
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#141321;color:#f9f6ff;font-family:'IBM Plex Sans Arabic',system-ui,'Segoe UI',Tahoma,sans-serif;padding:20px;-webkit-font-smoothing:antialiased}}
+.card{{width:min(450px,100%);background:#1d1b2d;border:1px solid #37334e;border-radius:18px;padding:28px;text-align:center;overflow-wrap:break-word}}
+h1{{margin:0 0 8px;font-size:1.25rem;line-height:1.45}}p{{color:#c1bad5;font-size:.9rem;line-height:1.7}}
+button{{margin-top:16px;width:100%;min-height:46px;padding:10px 16px;border:0;border-radius:11px;background:#6746bf;color:#fff;font-family:inherit;font-size:1rem;font-weight:600;cursor:pointer;line-height:1.45;white-space:normal}}
+button:hover{{background:#523399}}button:disabled{{opacity:.6;cursor:wait}}
+.status{{margin-top:14px;padding:12px;border-radius:10px;background:#232137;font-size:.88rem;line-height:1.65;white-space:pre-line;overflow-wrap:anywhere}}
+.ok{{background:#122b22;color:#7de6c3}}.err{{background:#2d1924;color:#ff94a2}}
+</style></head><body><div class="card">
+<h1>{heading}</h1>
+<p>{desc}</p>
+<button id="loginBtn">{btn_label}</button>
+<div id="st" class="status">جاهز...</div>
+</div>
+<script type="module" nonce="{csp_nonce}">
+import {{ initializeApp }} from 'https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js';
+import {{ getAuth, GoogleAuthProvider, signInWithPopup }} from 'https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js';
+const cfg = {cfg_json};
+const isDeployMode = {mode_js};
+const st = document.getElementById('st');
+const btn = document.getElementById('loginBtn');
+if (!cfg.apiKey || !cfg.projectId) {{
+  st.className = 'status err';
+  st.textContent = '{missing_cfg_msg}';
+  btn.disabled = true;
+}} else {{
+  const app = initializeApp(cfg);
+  const auth = getAuth(app);
+  const provider = new GoogleAuthProvider();
+{scope_js}  btn.addEventListener('click', async () => {{
+    btn.disabled = true;
+    st.className = 'status';
+    st.textContent = 'جاري فتح نافذة اختيار حساب Google...';
+    try {{
+      const cred = await signInWithPopup(auth, provider);
+      const user = cred.user;
+      const rtok = user.refreshToken || (user.stsTokenManager && user.stsTokenManager.refreshToken) || '';
+      const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
+      const hostingToken = (oauthCred && oauthCred.accessToken) ? oauthCred.accessToken : '';
+{auth_action_js}
     }} catch (err) {{
       st.className = 'status err';
-      st.textContent = 'تعذر إتمام العملية: ' + (err.message || err);
+{err_msg_js}
       btn.disabled = false;
     }}
   }});
@@ -2564,10 +2634,14 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "Cache-Control": "no-store",
                     "Content-Security-Policy": (
                         "default-src 'self'; "
-                        "script-src 'self' 'unsafe-inline' https://www.gstatic.com; "
+                        f"script-src 'self' 'nonce-{csp_nonce}' https://www.gstatic.com https://apis.google.com; "
                         "style-src 'self' 'unsafe-inline'; "
-                        "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com; "
-                        "frame-src https://*.firebaseapp.com https://accounts.google.com; "
+                        "img-src 'self' data: https://*.googleusercontent.com; "
+                        f"connect-src 'self' https://*.googleapis.com https://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://apis.google.com{extra_origin_str}; "
+                        f"frame-src https://*.firebaseapp.com https://accounts.google.com https://apis.google.com{extra_origin_str}; "
+                        "object-src 'none'; "
+                        "base-uri 'none'; "
+                        "form-action 'none'; "
                         "frame-ancestors 'none'"
                     ),
                 },
