@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+
+# The PWA is already built. Stage its public files outside the live Vite root.
+output=.make-static-preview
+rm -rf -- "$output"
+mkdir -- "$output"
+cp mobile/index.html mobile/mobile-app.js mobile/*.css mobile/*.woff2 \
+  mobile/LICENSE-*.txt mobile/masar.svg mobile/icon-*.png \
+  mobile/sw.js mobile/manifest.webmanifest mobile/version.json "$output/"
+exec figma make deploy-preview --build-dir "$output"
