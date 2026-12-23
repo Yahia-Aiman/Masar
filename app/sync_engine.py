@@ -45,7 +45,8 @@ KNOWN_EXT_RE = re.compile(
 ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670]")
 ACADEMIC_SIGNAL_RE = re.compile(
     r"(due|deadline|assign|hw|homework|project|report|lab|sheet|task|presentation|exam|quiz|midterm|final|schedule|timetable|important|urgent|notice|submit|submission|upload|turned in|handed in|marks|grades|scores|results|video|section|lecture|slides|recording|material|notes|pdf|docx|pptx|"
-    r"موعد|مواعيد|تسليم|واجب|تكليف|اسايمنت|أساينمنت|ريبورت|تقرير|بروجكت|مشروع|لاب|برزنتيشن|امتحان|امتحانات|كويز|ميدتيرم|ميدترم|فاينال|فاينل|جدول|جداول|مهم|هام|عاجل|تنبيه|إعلان|اعلان|تأجيل|إلغاء|الغاء|قاعة|لجنة|لجان|شيت|تم التسليم|مطلوب|محاضرة|محاضرات|شابتر|سكشن|سلايدز|درجات|درجة|نتائج|نتيجة|فيديو|ريكورد|ماتيريال|ملخص|ملف)",
+    r"موعد|مواعيد|تسليم|واجب|تكليف|اسايمنت|أساينمنت|ريبورت|تقرير|بروجكت|مشروع|لاب|برزنتيشن|امتحان|امتحانات|كويز|ميدتيرم|ميدترم|فاينال|فاينل|جدول|جداول|مهم|هام|عاجل|تنبيه|إعلان|اعلان|تأجيل|إلغاء|الغاء|قاعة|لجنة|لجان|شيت|تم التسليم|مطلوب|محاضرة|محاضرات|شابتر|سكشن|سلايدز|درجات|درجة|نتائج|نتيجة|فيديو|ريكورد|ماتيريال|ملخص|ملف|"
+    r"مفيش\s*محاضرة|مفيش\s*سكشن|اتلغت|اتلغى|ملغية|ملغي|اتأجل|اتأجلت|اتاجل|اتاجلت|اللي\s*مسلّ?مش|اللي\s*ما\s*سلمش|مدرج|معمل)",
     re.IGNORECASE,
 )
 CASUAL_CHATTER_RE = re.compile(
@@ -128,34 +129,132 @@ def clean_unicode_spaces(s: str) -> str:
     return re.sub(r"[\u00a0\u200b-\u200f\u202a-\u202e\ufeff]", " ", str(s or ""))
 
 
+def _parse_clock_hm(hour_str: str, min_str: str, ampm_str: str):
+    h, mi = int(hour_str), int(min_str or 0)
+    ap = clean_unicode_spaces(ampm_str).strip().lower()
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        return None
+    if ap in ("pm", "p.m.", "م", "مساء", "مساءً", "ظهرا", "ظهراً", "عصرا", "عصراً", "بالليل") and 1 <= h <= 11:
+        h += 12
+    elif ap in ("am", "a.m.", "ص", "صباحا", "صباحاً") and h == 12:
+        h = 0
+    return h, mi
+
+
 def parse_posted_header(raw_text: str):
     """Extracts the [Posted: ...] datetime anchor from Teams/WhatsApp scraped posts."""
-    m = re.match(r"^\s*\[Posted:\s*([^\]]+)\]\s*", raw_text)
+    m = re.match(r"^\s*\[Posted:\s*(\[[^\]]+\][^]]*|[^\]]+)\]\s*", raw_text)
     if not m:
         return None, raw_text
     stamp_str = clean_unicode_spaces(m.group(1)).strip()
     rest = raw_text[m.end():]
+    now_local = datetime.datetime.now().astimezone()
+    local_tz = now_local.tzinfo
 
-    # Try common Teams formats: "Thursday, December 10, 2026 9:28 PM", ISO, WhatsApp "[9:28 PM, 12/10/2026]"
+    # 1. ISO 8601 (with fractional seconds, Z, or ±HH:MM)
+    m_iso = re.search(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)", stamp_str, re.I)
+    if m_iso:
+        iso_cand = m_iso.group(1)
+        if iso_cand.endswith(("Z", "z")):
+            iso_cand = iso_cand[:-1] + "+00:00"
+        try:
+            dt = datetime.datetime.fromisoformat(iso_cand)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=local_tz)
+            return dt.astimezone(local_tz), rest
+        except ValueError:
+            pass
+
+    # 2. WhatsApp bracketed data-pre-plain-text: "[9:28 PM, 12/20/2026] Dr. Ali:" or "[21:28, 20/12/2026]"
+    m_wa = re.search(
+        r"(\d{1,2}):(\d{2})\s*(AM|PM|ص|م)?\s*,\s*(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})",
+        stamp_str,
+        re.I,
+    )
+    if m_wa:
+        hm = _parse_clock_hm(m_wa.group(1), m_wa.group(2), m_wa.group(3) or "")
+        a_val, b_val, y_val = int(m_wa.group(4)), int(m_wa.group(5)), int(m_wa.group(6))
+        if y_val < 100:
+            y_val += 2000
+        if a_val > 12 and 1 <= b_val <= 12:
+            d_val, mo_val = a_val, b_val
+        elif b_val > 12 and 1 <= a_val <= 12:
+            mo_val, d_val = a_val, b_val
+        elif (m_wa.group(3) or "").upper() in ("AM", "PM"):
+            mo_val, d_val = a_val, b_val
+        else:
+            d_val, mo_val = a_val, b_val
+        if hm:
+            try:
+                return datetime.datetime(y_val, mo_val, d_val, hm[0], hm[1], tzinfo=local_tz), rest
+            except ValueError:
+                pass
+
+    # 3. Common Teams English formats
     for fmt in (
         "%A, %B %d, %Y %I:%M %p",
         "%B %d, %Y %I:%M %p",
         "%A, %B %d, %Y %H:%M",
         "%b %d, %Y %I:%M %p",
-        "%Y-%m-%dT%H:%M:%S",
         "%Y-%m-%d %H:%M",
     ):
         try:
             dt = datetime.datetime.strptime(stamp_str, fmt)
-            return dt.replace(tzinfo=datetime.datetime.now().astimezone().tzinfo), rest
+            return dt.replace(tzinfo=local_tz), rest
         except ValueError:
             pass
 
-    # Fallback: look for Month DD, YYYY inside stamp_str
+    # 4. Arabic month header: e.g. "20 ديسمبر 2026 9:28 م"
+    ar_months_pat = "|".join(sorted(ARABIC_MONTHS.keys(), key=len, reverse=True))
+    m_ar = re.search(
+        rf"(\d{{1,2}})\s+({ar_months_pat})(?:\s+(20\d{{2}}))?(?:[\s,،]+(\d{{1,2}}):(\d{{2}})\s*(AM|PM|ص|م)?)?",
+        stamp_str,
+        re.I,
+    )
+    if m_ar:
+        d_val = int(m_ar.group(1))
+        mo_val = ARABIC_MONTHS[m_ar.group(2)]
+        y_val = int(m_ar.group(3)) if m_ar.group(3) else now_local.year
+        hm = _parse_clock_hm(m_ar.group(4), m_ar.group(5), m_ar.group(6) or "") if m_ar.group(4) else (12, 0)
+        if hm:
+            try:
+                return datetime.datetime(y_val, mo_val, d_val, hm[0], hm[1], tzinfo=local_tz), rest
+            except ValueError:
+                pass
+
+    # 5. Relative headers: "أمس 5:12 م", "Yesterday 5:12 PM", "اليوم 9:00 ص", "Today 9:00 AM"
+    stamp_low = stamp_str.lower()
+    m_time_any = re.search(r"(\d{1,2}):(\d{2})\s*(AM|PM|ص|م)?", stamp_str, re.I)
+    hm_any = _parse_clock_hm(m_time_any.group(1), m_time_any.group(2), m_time_any.group(3) or "") if m_time_any else (12, 0)
+    if hm_any:
+        if any(k in stamp_low for k in ("أمس", "امس", "yesterday")):
+            d_rel = now_local.date() - datetime.timedelta(days=1)
+            return datetime.datetime(d_rel.year, d_rel.month, d_rel.day, hm_any[0], hm_any[1], tzinfo=local_tz), rest
+        if any(k in stamp_low for k in ("اليوم", "today")):
+            d_rel = now_local.date()
+            return datetime.datetime(d_rel.year, d_rel.month, d_rel.day, hm_any[0], hm_any[1], tzinfo=local_tz), rest
+
+        # 6. Past weekday + time: e.g. "الأربعاء 9:28 م" or "Wednesday 9:28 PM" -> most recent <= today
+        wd_map = [
+            (("الإثنين", "الاثنين", "monday"), 0),
+            (("الثلاثاء", "التلات", "tuesday"), 1),
+            (("الأربعاء", "الاربعاء", "الاربع", "wednesday"), 2),
+            (("الخميس", "thursday"), 3),
+            (("الجمعة", "الجمعه", "friday"), 4),
+            (("السبت", "saturday"), 5),
+            (("الأحد", "الاحد", "sunday"), 6),
+        ]
+        for words, wd in wd_map:
+            if any(w in stamp_low for w in words):
+                days_ago = (now_local.weekday() - wd) % 7
+                d_rel = now_local.date() - datetime.timedelta(days=days_ago)
+                return datetime.datetime(d_rel.year, d_rel.month, d_rel.day, hm_any[0], hm_any[1], tzinfo=local_tz), rest
+
+    # 7. Fallback: English Month DD, YYYY inside stamp_str
     m2 = re.search(r"([A-Za-z]+)\s+(\d{1,2}),?\s+(20\d{2})", stamp_str)
     if m2 and m2.group(1).lower() in ENGLISH_MONTHS:
         try:
-            d = datetime.datetime(int(m2.group(3)), ENGLISH_MONTHS[m2.group(1).lower()], int(m2.group(2)), 12, 0, tzinfo=datetime.datetime.now().astimezone().tzinfo)
+            d = datetime.datetime(int(m2.group(3)), ENGLISH_MONTHS[m2.group(1).lower()], int(m2.group(2)), 12, 0, tzinfo=local_tz)
             return d, rest
         except ValueError:
             pass
@@ -411,13 +510,16 @@ def extract_explicit_date_and_time(clean_body: str, task_type: str, anchor_dt=No
 
     # 5. Relative dates anchored strictly to ref_date (posted date if available!)
     if not target_date:
-        if any(k in lower for k in ["بعد بكرة", "بعد بكره", "بعد غد", "day after tomorrow"]):
+        m_days = re.search(r"(?:بعد|خلال|in)\s+(\d{1,2})\s*(?:يوم|أيام|ايام|days?)", lower)
+        if m_days and 1 <= int(m_days.group(1)) <= 30:
+            target_date = ref_date + datetime.timedelta(days=int(m_days.group(1)))
+        elif any(k in lower for k in ["بعد بكرة", "بعد بكره", "بعد غد", "بعد يومين", "day after tomorrow"]):
             target_date = ref_date + datetime.timedelta(days=2)
         elif any(k in lower for k in ["بكرة", "بكره", "غدا", "غداً", "tomorrow"]):
             target_date = ref_date + datetime.timedelta(days=1)
         elif any(k in lower for k in ["النهاردة", "النهارده", "اليوم", "today"]) and re.search(r"(تسليم|موعد|امتحان|كويز|deadline|due|exam|quiz)", lower):
             target_date = ref_date
-        elif any(k in lower for k in ["الأسبوع القادم", "الاسبوع القادم", "الاسبوع الجاي", "الأسبوع الجاي", "next week"]):
+        elif any(k in lower for k in ["الأسبوع القادم", "الاسبوع القادم", "الاسبوع الجاي", "الأسبوع الجاي", "اتأجل أسبوع", "اتأجل اسبوع", "اتاجل اسبوع", "تأجيل أسبوع", "تاجيل اسبوع", "بعد أسبوع", "بعد اسبوع", "next week"]):
             target_date = ref_date + datetime.timedelta(days=7)
         else:
             wd_map = [
@@ -830,7 +932,170 @@ def compute_post_fingerprint(course_name: str, author: str, clean_body: str, tit
     return hashlib.sha256(base.encode("utf-8")).hexdigest()[:20]
 
 
-def find_duplicate_task(existing_tasks: list, semester_id: str, course_id: str, task_type: str, title: str, content_hash: str = "", exact_match_only: bool = False):
+COURSE_SYNONYM_GROUPS = [
+    {"programming", "prog", "coding", "برمجه", "برمجة", "بروجرامنج"},
+    {"linear", "خطي", "الخطي"},
+    {"algebra", "جبر", "الجبر"},
+    {"discrete", "متقطعه", "متقطعة", "ديسكريت"},
+    {"data", "بيانات", "البيانات"},
+    {"science", "علوم", "العلوم"},
+    {"computer", "حاسب", "الحاسب", "كمبيوتر"},
+    {"system", "systems", "نظم", "انظمه", "أنظمة"},
+    {"technical", "تقنيه", "تقنية"},
+    {"writing", "كتابه", "كتابة"},
+    {"database", "databases", "dbms", "قواعد"},
+    {"network", "networks", "شبكات", "الشبكات"},
+    {"operating", "os", "تشغيل", "التشغيل"},
+    {"artificial", "intelligence", "ai", "ذكاء", "اصطناعي"},
+]
+
+COURSE_STOPWORDS = {
+    "the", "and", "of", "in", "to", "for", "with", "fall", "spring", "summer",
+    "anu", "fcds", "intro", "introduction", "course", "2025", "2026", "2027",
+}
+
+
+def _strip_ar_al(tok: str) -> str:
+    if len(tok) > 4 and tok.startswith("ال"):
+        return tok[2:]
+    return tok
+
+
+def _expand_course_tokens(text: str) -> set:
+    norm = normalize_academic_title(text)
+    base = {_strip_ar_al(t) for t in norm.split() if len(t) >= 2 and t not in COURSE_STOPWORDS}
+    expanded = set(base)
+    for grp in COURSE_SYNONYM_GROUPS:
+        norm_grp = {_strip_ar_al(normalize_academic_title(w)) for w in grp}
+        if base & norm_grp:
+            expanded.update(norm_grp)
+    return expanded
+
+
+def match_course_from_text(text: str, courses: list):
+    """Matches message/filename text to an existing course by code, exact name, or AR/EN synonym overlap."""
+    raw = str(text or "").strip()
+    if not raw or not courses:
+        return None
+    low = raw.lower()
+    norm_txt = normalize_academic_title(raw)
+
+    # 1. Exact course code word-boundary match
+    for c in courses:
+        code = str(c.get("code") or "").strip().lower()
+        if code and len(code) >= 3 and re.search(rf"(?<![a-z0-9]){re.escape(code)}(?![a-z0-9])", low):
+            return c
+
+    # 2. Exact course name / Teams channel substring
+    for c in courses:
+        for field in ("name", "teamsChannel"):
+            val = normalize_academic_title(c.get(field) or "")
+            if val and len(val) >= 3 and val in norm_txt:
+                return c
+
+    # 3. Synonym-expanded token overlap
+    txt_toks = _expand_course_tokens(raw)
+    if not txt_toks:
+        return None
+    best_c = None
+    best_tuple = (0.0, 0, 0)
+    for c in courses:
+        c_norm = normalize_academic_title(c.get("name") or "")
+        c_base = {_strip_ar_al(t) for t in c_norm.split() if len(t) >= 2 and t not in COURSE_STOPWORDS and not t.isdigit()}
+        if not c_base:
+            continue
+        c_exp = _expand_course_tokens(c.get("name") or "")
+        hits = len(c_base & txt_toks)
+        if hits == 0:
+            group_hits = 0
+            for cw in c_base:
+                for grp in COURSE_SYNONYM_GROUPS:
+                    ng = {_strip_ar_al(normalize_academic_title(w)) for w in grp}
+                    if cw in ng and (txt_toks & ng):
+                        group_hits += 1
+                        break
+            hits = group_hits
+        if hits == 0:
+            continue
+        ratio = hits / len(c_base)
+        if ratio >= 0.5 or hits >= 2:
+            cand_tuple = (round(ratio, 4), hits, len(c_exp & txt_toks))
+            if cand_tuple > best_tuple:
+                best_tuple = cand_tuple
+                best_c = c
+    return best_c
+
+
+def compute_item_confidence(item: dict, source_type: str = "teams", structured: bool = False) -> dict:
+    """Scores synced items as high/medium/low for automatic acceptance vs Review Inbox."""
+    title = str((item or {}).get("title") or "").strip()
+    t_type = str((item or {}).get("type") or "announcement")
+    due_at = str((item or {}).get("dueAt") or "").strip()
+    has_course = bool(str((item or {}).get("courseId") or (item or {}).get("courseGuess") or "").strip())
+    has_att = bool((item or {}).get("attachments") or (item or {}).get("attachmentMeta") or (item or {}).get("mediaFiles"))
+    manual_clip = bool((item or {}).get("manualClip"))
+    notes = str((item or {}).get("notes") or "")
+
+    reasons = []
+    if len(title) < 4 or CASUAL_CHATTER_RE.match(title):
+        return {"score": 0.2, "level": "low", "reasons": ["too_short_or_chatter"]}
+
+    if structured:
+        reasons.append("structured_source")
+        return {"score": 0.96, "level": "high", "reasons": reasons}
+    if manual_clip:
+        reasons.append("manual_clip")
+        return {"score": 0.95, "level": "high", "reasons": reasons}
+
+    score = 0.45
+    if ACADEMIC_SIGNAL_RE.search(f"{title} {notes[:400]}"):
+        score += 0.20
+        reasons.append("academic_signal")
+    if due_at:
+        score += 0.25
+        reasons.append("has_due_date")
+    if t_type in ("exam", "quiz", "assignment", "project", "grade", "material"):
+        score += 0.12
+        reasons.append("typed_item")
+    if has_course and source_type != "whatsapp":
+        score += 0.10
+        reasons.append("course_matched")
+    elif has_course and source_type == "whatsapp" and (item or {}).get("courseId"):
+        score += 0.12
+        reasons.append("wa_course_matched")
+    if has_att:
+        score += 0.10
+        reasons.append("has_attachment")
+    if source_type == "whatsapp" and not due_at and not has_att:
+        is_uncertain = bool(re.search(r"احتمال|ممكن|في كلام|مش متأكد|مش متاكد|تقريباً|تقريبا|لسه مش|maybe|probably|might|rumor", f"{title} {notes[:300]}", re.I))
+        if t_type in ("wa_notice", "announcement") or not (item or {}).get("courseId") or is_uncertain:
+            score = min(score, 0.65)
+            reasons.append("wa_undated_or_uncertain")
+
+    score = round(min(1.0, max(0.0, score)), 2)
+    level = "high" if score >= 0.72 else ("medium" if score >= 0.40 else "low")
+    return {"score": score, "level": level, "reasons": reasons}
+
+
+def find_duplicate_task(
+    existing_tasks: list,
+    semester_id: str,
+    course_id: str,
+    task_type: str,
+    title: str,
+    content_hash: str = "",
+    exact_match_only: bool = False,
+    external_message_id: str = "",
+):
+    # 0. Exact externalMessageId match (survives title edits & deadline extensions!)
+    ext_id = str(external_message_id or "").strip()
+    if ext_id:
+        for t in existing_tasks:
+            if t.get("semesterId") != semester_id:
+                continue
+            if t.get("externalMessageId") and str(t.get("externalMessageId")).strip() == ext_id:
+                return t
+
     # 1. Exact fingerprint match (even if the user manually renamed the task title in Masar!)
     if content_hash:
         for t in existing_tasks:
@@ -881,6 +1146,8 @@ def merge_or_create_task(
     orig_msg = str(incoming.get("originalMessage") or "")[:6000]
     notes = str(incoming.get("notes") or "")[:4000]
     author = str(incoming.get("author") or "").strip()[:120]
+    external_msg_id = str(incoming.get("externalMessageId") or "").strip()[:240]
+    last_modified_at = str(incoming.get("lastModifiedAt") or "").strip()[:60]
     content_hash = str(incoming.get("contentHash") or compute_post_fingerprint(source_name, author, notes or orig_msg, title))
 
     raw_reqs = incoming.get("requirements") or []
@@ -888,12 +1155,28 @@ def merge_or_create_task(
     in_atts = incoming.get("attachments") or []
 
     exact_only = bool(incoming.get("exactMatchOnly", False))
-    match = find_duplicate_task(db["tasks"], semester_id, course_id, t_type, title, content_hash, exact_match_only=exact_only)
+    match = find_duplicate_task(
+        db["tasks"],
+        semester_id,
+        course_id,
+        t_type,
+        title,
+        content_hash,
+        exact_match_only=exact_only,
+        external_message_id=external_msg_id,
+    )
     if match:
         changed = False
         prev_due = str(match.get("dueAt") or "")
         deadline_changed = bool(prev_due and due_at and prev_due != due_at)
         deadline_assigned = bool((not prev_due) and due_at)
+
+        if external_msg_id and not match.get("externalMessageId"):
+            match["externalMessageId"] = external_msg_id
+            changed = True
+        if last_modified_at and last_modified_at != str(match.get("lastModifiedAt") or ""):
+            match["lastModifiedAt"] = last_modified_at
+            changed = True
 
         # Ensure fingerprint is recorded on legacy tasks so future scans match instantly
         if content_hash:
@@ -982,6 +1265,8 @@ def merge_or_create_task(
         "semesterId": semester_id,
         "courseId": course_id,
         "author": author,
+        "externalMessageId": external_msg_id,
+        "lastModifiedAt": last_modified_at,
         "contentHash": content_hash,
         "seenHashes": [content_hash] if content_hash else [],
         "title": title,
@@ -1069,6 +1354,9 @@ def offline_extract_batch(raw_items: list, page_text: str, courses: list, active
             "attachmentMeta": list(it.get("attachmentMeta") or []),
             "mediaFiles": list(it.get("mediaFiles") or []),
             "completedHint": bool(it.get("completedHint", False)),
+            "externalMessageId": str(it.get("externalMessageId") or "").strip()[:240],
+            "lastModifiedAt": str(it.get("lastModifiedAt") or "").strip()[:60],
+            "manualClip": bool(it.get("manualClip", False)),
         })
 
     # NEVER fall back to raw Teams sidebar pageText when it looks like the All-Teams chrome!
@@ -1094,6 +1382,9 @@ def offline_extract_batch(raw_items: list, page_text: str, courses: list, active
             "attachmentMeta": ch.get("attachmentMeta") or [],
             "mediaFiles": ch.get("mediaFiles") or [],
             "completedHint": bool(ch["completedHint"] or parsed.get("completedHint")),
+            "externalMessageId": ch.get("externalMessageId") or "",
+            "lastModifiedAt": ch.get("lastModifiedAt") or "",
+            "manualClip": bool(ch.get("manualClip", False)),
             "originalMessage": ch["text"][:3000],
         })
 

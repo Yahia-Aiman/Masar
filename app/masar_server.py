@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import extension_builder  # noqa: E402
 import firebase_hosting_deploy  # noqa: E402
 import firebase_sync  # noqa: E402
+import pdf_library  # noqa: E402
 import pdf_schedule_parser  # noqa: E402
 import release_builder  # noqa: E402
 import sync_engine  # noqa: E402
@@ -52,12 +53,17 @@ EXTENSION_DIR = ROOT_DIR / "extension"
 MOBILE_DIR = ROOT_DIR / "mobile"
 DATA_DIR = ROOT_DIR / "data"
 FILES_DIR = DATA_DIR / "files"
+PDFS_DIR = DATA_DIR / "pdfs"
+PDF_TEXT_DIR = DATA_DIR / "pdf_text"
 DB_PATH = DATA_DIR / "masar_db.json"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 FILES_DIR.mkdir(parents=True, exist_ok=True)
+PDFS_DIR.mkdir(parents=True, exist_ok=True)
+PDF_TEXT_DIR.mkdir(parents=True, exist_ok=True)
 
 DB_LOCK = threading.RLock()
+PDF_UPLOAD_LOCK = threading.Lock()
 NOTIF_LOCK = threading.Lock()
 CLOUD_SYNC_LOCK = threading.Lock()
 CLOUD_SYNC_EVENT = threading.Event()
@@ -179,7 +185,13 @@ def is_authorized_api_request(method: str, path: str, headers: dict, query_param
             return True
     if path == "/api/system/shutdown" and method == "POST" and is_native_no_browser:
         return True
-    if path in ("/api/sync/config", "/api/sync/ingest"):
+    if path in (
+        "/api/sync/config",
+        "/api/sync/ingest",
+        "/api/sync/files/missing",
+        "/api/sync/files/upload",
+        "/api/sync/review-summary",
+    ):
         return True
     if origin and origin not in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"):
         if not (
@@ -378,6 +390,10 @@ def default_db() -> dict:
             "dailyDigestEnabled": False,
             "dailyDigestHour": 8,
             "lastDailyDigestDate": "",
+            "pdfLibraryDir": "",
+            "autoDownloadPdfs": True,
+            "maxAutoPdfMb": 25,
+            "reviewInboxThreshold": "medium",
             "reminderRules": default_reminder_rules(),
             "freeSlots": [
                 {"id": f"slot_def_{d}", "dayOfWeek": d, "startTime": "18:00", "endTime": "21:00"}
@@ -398,6 +414,7 @@ def default_db() -> dict:
         "courses": [],
         "tasks": [],
         "courseGrades": [],
+        "reviewInbox": [],
         "filesMeta": {},
         "deletedIds": {},
         "cloudSyncedFileIds": [],
@@ -460,6 +477,7 @@ def normalize_db(data: dict) -> dict:
         "courses": courses,
         "tasks": tasks,
         "courseGrades": data.get("courseGrades") if isinstance(data.get("courseGrades"), list) else [],
+        "reviewInbox": data.get("reviewInbox") if isinstance(data.get("reviewInbox"), list) else [],
         "filesMeta": files_meta,
         "deletedIds": data.get("deletedIds") if isinstance(data.get("deletedIds"), dict) else {},
         "cloudSyncedFileIds": data.get("cloudSyncedFileIds") if isinstance(data.get("cloudSyncedFileIds"), list) else [],
@@ -537,6 +555,13 @@ def cleanup_orphan_files(db: dict, files_dir: Path, max_age_days: int = 7) -> di
     last_pdf_id = str((db.get("settings") or {}).get("lastSchedulePdfId") or "").strip()
     if last_pdf_id:
         referenced.add(last_pdf_id)
+    for rev in (db.get("reviewInbox") or []):
+        rfid = str((rev or {}).get("fileId") or "").strip()
+        if rfid:
+            referenced.add(rfid)
+    for fid_m, fm in (db.get("filesMeta") or {}).items():
+        if isinstance(fm, dict) and str(fm.get("mirrorPath") or "").strip():
+            referenced.add(fid_m)
 
     cutoff = time.time() - max(0, int(max_age_days)) * 86400
     files_meta = db.get("filesMeta") or {}
@@ -1370,6 +1395,444 @@ def classify_academic_badge(title: str, t_type: str, notes: str = "") -> tuple:
     return "إعلان", "نزل إعلان جديد"
 
 
+def get_effective_pdf_library_dir() -> Path:
+    with DB_LOCK:
+        raw_dir = str((DB.get("settings") or {}).get("pdfLibraryDir") or "").strip()
+    return pdf_library.resolve_library_dir(raw_dir, PDFS_DIR)
+
+
+def build_pdf_stats(files_meta: dict) -> dict:
+    out = {}
+    for fid, fm in (files_meta or {}).items():
+        if not isinstance(fm, dict):
+            continue
+        mime = str(fm.get("mimeType") or "").lower()
+        nm = str(fm.get("originalName") or "").lower()
+        if "pdf" in mime or nm.endswith(".pdf"):
+            out[fid] = {
+                "pageCount": int(fm.get("pageCount") or 0),
+                "sizeBytes": int(fm.get("sizeBytes") or 0),
+                "mirrorPath": str(fm.get("mirrorPath") or ""),
+                "hasText": bool(fm.get("hasText")),
+                "isExamSchedule": bool(fm.get("isExamSchedule")),
+                "courseName": str(fm.get("courseName") or ""),
+                "extractedDueAt": str(fm.get("extractedDueAt") or ""),
+            }
+    return out
+
+
+def queue_review_item(db: dict, item_dict: dict, now_iso: str) -> bool:
+    """Queues an ambiguous item or detected exam schedule into db['reviewInbox'] with dedup & cap."""
+    inbox = db.setdefault("reviewInbox", [])
+    ext_id = str(item_dict.get("externalMessageId") or "").strip()
+    c_hash = str(item_dict.get("contentHash") or "").strip()
+    fid = str(item_dict.get("fileId") or "").strip()
+    kind = str(item_dict.get("kind") or "task")
+
+    for ex in inbox:
+        if ex.get("status", "pending") != "pending":
+            continue
+        if kind == "exam_schedule" and fid and ex.get("fileId") == fid and ex.get("kind") == "exam_schedule":
+            return False
+        if ext_id and ex.get("externalMessageId") == ext_id:
+            return False
+        if c_hash and ex.get("contentHash") == c_hash:
+            return False
+
+    entry = {
+        "id": safe_id("rev"),
+        "kind": kind,
+        "status": "pending",
+        "createdAt": now_iso,
+        **item_dict,
+    }
+    inbox.insert(0, entry)
+    if len(inbox) > 100:
+        del inbox[100:]
+    return True
+
+
+def import_exams_into_db(raw_exams: list, fid: str, file_name: str) -> tuple:
+    """Shared exam schedule importer used by /api/schedule/import-exams and Review Inbox approve."""
+    now = iso_now()
+    added_count = 0
+    updated_count = 0
+    with DB_LOCK:
+        sem_id = DB["settings"]["activeSemesterId"]
+        valid_fid = fid if (fid and fid in DB["filesMeta"]) else ""
+        free_slots = DB["settings"].get("freeSlots") or []
+        for ex in (raw_exams or [])[:60]:
+            if not isinstance(ex, dict):
+                continue
+            title = str(ex.get("title") or "").strip()[:180]
+            date_s = str(ex.get("date") or "").strip()
+            start_t = str(ex.get("startTime") or "09:00").strip() or "09:00"
+            end_t = str(ex.get("endTime") or "").strip()
+            building = str(ex.get("building") or "").strip()[:100]
+            room = str(ex.get("room") or "").strip()[:120]
+            cid = str(ex.get("courseId") or ex.get("matchedCourseId") or "").strip()
+            extra_note = str(ex.get("notes") or "").strip()[:400]
+            if not title or not re.match(r"^\d{4}-\d{2}-\d{2}$", date_s):
+                continue
+            if not re.match(r"^\d{2}:\d{2}$", start_t):
+                start_t = "09:00"
+            due_dt = parse_iso(f"{date_s}T{start_t}:00")
+            due_iso = due_dt.isoformat().replace("+00:00", "Z") if due_dt else ""
+            note_lines = []
+            if building or room:
+                note_lines.append("المبنى / القاعة: " + " — ".join(x for x in (building, room) if x))
+            if start_t:
+                time_ln = f"الوقت: من {start_t}" + (f" إلى {end_t}" if end_t else "")
+                note_lines.append(time_ln)
+            if extra_note:
+                note_lines.append(extra_note)
+            notes_str = "\n".join(note_lines)
+            atts = [{"id": safe_id("att"), "name": file_name, "originalUrl": "", "localFileId": valid_fid}] if valid_fid else []
+
+            existing = None
+            for t in DB["tasks"]:
+                if t.get("semesterId") != sem_id or t.get("type") != "exam":
+                    continue
+                if cid and t.get("courseId") == cid and due_iso and str(t.get("dueAt") or "")[:10] == due_iso[:10]:
+                    existing = t
+                    break
+                if str(t.get("title") or "").strip().lower() == title.lower() and str(t.get("dueAt") or "")[:10] == due_iso[:10]:
+                    existing = t
+                    break
+
+            if existing is not None:
+                existing["title"] = title
+                if cid:
+                    existing["courseId"] = cid
+                existing["dueAt"] = due_iso
+                existing["notes"] = notes_str
+                existing["sentReminderKeys"] = []
+                if valid_fid and not any(a.get("localFileId") == valid_fid for a in (existing.get("attachments") or [])):
+                    existing.setdefault("attachments", []).append(atts[0])
+                existing["studyBlocks"] = generate_task_study_blocks(existing, free_slots)
+                existing["updatedAt"] = now
+                updated_count += 1
+            else:
+                new_task = {
+                    "id": safe_id("task"),
+                    "semesterId": sem_id,
+                    "courseId": cid,
+                    "author": "جدول الامتحانات PDF",
+                    "title": title,
+                    "type": "exam",
+                    "priority": "high",
+                    "status": "todo",
+                    "dueAt": due_iso,
+                    "deadlineHistory": [],
+                    "originalMessage": notes_str,
+                    "notes": notes_str,
+                    "sourceType": "pdf_schedule",
+                    "sourceName": file_name,
+                    "sources": [{"sourceType": "pdf_schedule", "sourceName": file_name, "capturedAt": now}],
+                    "requirements": [],
+                    "attachments": atts,
+                    "studyBlocks": [],
+                    "estimatedMinutes": 240,
+                    "snoozedUntil": "",
+                    "sentReminderKeys": [],
+                    "completedAt": "",
+                    "createdAt": now,
+                    "updatedAt": now,
+                }
+                new_task["studyBlocks"] = generate_task_study_blocks(new_task, free_slots)
+                DB["tasks"].append(new_task)
+                added_count += 1
+    return added_count, updated_count
+
+
+def _sanitize_attachments(raw_atts) -> list:
+    if not isinstance(raw_atts, list):
+        return []
+    out = []
+    for a in raw_atts[:25]:
+        if not isinstance(a, dict):
+            continue
+        clean = dict(a)
+        if "originalUrl" in clean:
+            clean["originalUrl"] = sanitize_url(str(clean.get("originalUrl") or ""))
+        if "previewUrl" in clean:
+            clean["previewUrl"] = sanitize_url(str(clean.get("previewUrl") or ""))
+        out.append(clean)
+    return out
+
+
+def _is_forbidden_library_dir(cand: Path) -> bool:
+    try:
+        res = cand.resolve()
+        for protected in (FILES_DIR.resolve(), PDF_TEXT_DIR.resolve(), APP_DIR.resolve()):
+            if res == protected or res.is_relative_to(protected) or protected.is_relative_to(res):
+                return True
+        if os.name == "nt":
+            for env_k in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"):
+                ev = os.environ.get(env_k, "")
+                if ev:
+                    ep = Path(ev).resolve()
+                    if res == ep or res.is_relative_to(ep):
+                        return True
+    except Exception:
+        return True
+    return False
+
+
+def _norm_file_key(name: str) -> str:
+    return re.sub(r"[\s_\-]+", "", str(name or "").strip().lower())
+
+
+GENERIC_PDF_NAMES = {"document.pdf", "saved.pdf", "file.pdf", "attachment.pdf"}
+
+
+def find_missing_pdfs(candidates: list) -> list:
+    """Returns candidate PDFs that are not yet saved locally and fit within maxAutoPdfMb."""
+    with DB_LOCK:
+        settings = DB.get("settings") or {}
+        if not settings.get("autoDownloadPdfs", True):
+            return []
+        max_mb = max(1, min(pdf_library.MAX_ALLOWED_PDF_MB, int(settings.get("maxAutoPdfMb") or pdf_library.DEFAULT_MAX_PDF_MB)))
+        cap_bytes = max_mb * 1024 * 1024
+        files_meta = DB.get("filesMeta") or {}
+        existing_urls = set()
+        existing_course_names = set()
+        existing_shas = set()
+        for fm in files_meta.values():
+            if not isinstance(fm, dict):
+                continue
+            su = str(fm.get("sourceUrl") or "").rstrip("/").lower()
+            if su:
+                existing_urls.add(su)
+            onm = _norm_file_key(fm.get("originalName") or "")
+            cnm = _norm_file_key(fm.get("courseName") or "general")
+            if onm and not su:
+                existing_course_names.add((cnm, onm))
+            sha = str(fm.get("sha256") or "").lower().strip()
+            if sha:
+                existing_shas.add(sha)
+
+    missing = []
+    seen = set()
+    for c in (candidates or [])[:200]:
+        if not isinstance(c, dict):
+            continue
+        nm = str(c.get("name") or "").strip()[:160]
+        url = sanitize_url(str(c.get("url") or c.get("downloadUrl") or ""))
+        size_b = int(c.get("sizeBytes") or 0)
+        sha = str(c.get("sha256") or "").lower().strip()
+        course_val = str(c.get("course") or c.get("courseGuess") or "").strip()[:120]
+        if not nm and not url:
+            continue
+        if size_b > cap_bytes:
+            continue
+        if sha and sha in existing_shas:
+            continue
+        url_key = url.rstrip("/").lower() if url else ""
+        nm_key = _norm_file_key(nm)
+        c_key = _norm_file_key(course_val or "general")
+        if url_key and url_key in existing_urls:
+            continue
+        if not url_key and nm_key and (c_key, nm_key) in existing_course_names:
+            continue
+        dedup_k = url_key or f"{c_key}|{nm_key}"
+        if dedup_k in seen:
+            continue
+        seen.add(dedup_k)
+        missing.append({
+            "name": nm or "document.pdf",
+            "url": url,
+            "course": course_val,
+            "taskId": str(c.get("taskId") or "").strip()[:80],
+            "sizeBytes": size_b,
+        })
+    return missing
+
+
+def process_synced_pdf_upload(payload: dict) -> dict:
+    """Saves a single uploaded PDF into FILES_DIR + mirror library, extracts intelligence, links task & reviewInbox."""
+    global SYNC_VERSION
+    file_name = str(payload.get("fileName") or "document.pdf").strip()[:160]
+    course_name = str(payload.get("courseName") or payload.get("course") or "General").strip()[:120]
+    task_id = str(payload.get("taskId") or "").strip()[:80]
+    source_url = sanitize_url(str(payload.get("sourceUrl") or ""))
+    source_type = str(payload.get("sourceType") or "teams").strip()[:40]
+    caption = str(payload.get("caption") or "").strip()[:1000]
+    b64 = str(payload.get("base64Data") or "").strip()
+
+    with DB_LOCK:
+        settings = DB.get("settings") or {}
+        max_cfg_mb = int(settings.get("maxAutoPdfMb") or pdf_library.DEFAULT_MAX_PDF_MB)
+        upload_cap_mb = max(1, min(pdf_library.MAX_ALLOWED_PDF_MB, max_cfg_mb))
+        sem_id = settings.get("activeSemesterId")
+        sem_courses = [dict(c) for c in DB["courses"] if c.get("semesterId") == sem_id]
+        api_key = str(settings.get("geminiApiKey") or "").strip()
+
+    # Check encoded base64 length BEFORE decoding (4/3 expansion + padding margin)
+    max_b64_len = int(upload_cap_mb * 1024 * 1024 * 4 / 3) + 1024
+    if not b64 or len(b64) > max_b64_len:
+        return {"ok": False, "error": f"حجم الملف يجب أن يكون أقل من {upload_cap_mb} MB", "status": 400}
+
+    try:
+        raw_bytes = base64.b64decode(b64, validate=True)
+    except Exception:
+        return {"ok": False, "error": "بيانات ملف الـ PDF غير صالحة", "status": 400}
+
+    if not raw_bytes or len(raw_bytes) > upload_cap_mb * 1024 * 1024:
+        return {"ok": False, "error": f"حجم الملف يجب أن يكون أقل من {upload_cap_mb} MB", "status": 400}
+    if not raw_bytes.startswith(pdf_library.PDF_MAGIC):
+        return {"ok": False, "error": "محتوى الملف ليس PDF صالحاً", "status": 400}
+
+    # For WhatsApp PDFs, attempt to mirror under the matched course instead of the group name
+    matched_wa_course = None
+    if source_type == "whatsapp" and sem_courses:
+        matched_wa_course = sync_engine.match_course_from_text(f"{file_name}\n{caption}", sem_courses)
+        if matched_wa_course:
+            course_name = str(matched_wa_course.get("name") or course_name)
+
+    now = iso_now()
+    lib_dir = get_effective_pdf_library_dir()
+    intel = pdf_library.extract_pdf_intelligence(raw_bytes, file_name, sem_courses, api_key=api_key)
+
+    with PDF_UPLOAD_LOCK:
+        with DB_LOCK:
+            files_meta_snapshot = dict(DB["filesMeta"])
+        saved = pdf_library.save_pdf_to_library(
+            raw_bytes,
+            file_name,
+            course_name,
+            FILES_DIR,
+            lib_dir,
+            PDF_TEXT_DIR,
+            files_meta_snapshot,
+            now,
+            source_url=source_url,
+            source_type=source_type,
+            intel=intel,
+            max_mb=upload_cap_mb,
+        )
+        if not saved.get("ok"):
+            return {"ok": False, "error": saved.get("error") or "تعذّر حفظ الملف", "status": 400}
+
+        fid = saved["fileId"]
+        linked_task_id = ""
+        due_backfilled = False
+        schedule_queued = False
+
+        with DB_LOCK:
+            DB["filesMeta"][fid] = saved["meta"]
+            norm_fn = _norm_file_key(file_name)
+            is_generic_name = file_name.strip().lower() in GENERIC_PDF_NAMES
+            src_low = source_url.rstrip("/").lower() if source_url else ""
+            course_low = _norm_file_key(course_name)
+            course_ids_matching = {
+                c.get("id") for c in DB["courses"]
+                if c.get("semesterId") == sem_id and course_low and _norm_file_key(c.get("name") or "") == course_low
+            }
+            free_slots = DB["settings"].get("freeSlots") or []
+
+            target_task = None
+            if task_id:
+                target_task = next((t for t in DB["tasks"] if t.get("id") == task_id), None)
+
+            if target_task is not None:
+                atts = target_task.setdefault("attachments", [])
+                matched_att = next(
+                    (a for a in atts if (src_low and str(a.get("originalUrl") or "").rstrip("/").lower() == src_low) or (not is_generic_name and _norm_file_key(a.get("name") or "") == norm_fn)),
+                    None,
+                )
+                if matched_att is not None:
+                    matched_att["localFileId"] = fid
+                else:
+                    atts.append({"id": safe_id("att"), "name": saved["meta"]["originalName"], "originalUrl": source_url, "localFileId": fid})
+                linked_task_id = target_task["id"]
+            else:
+                # Pass 1: exact sourceUrl match across semester
+                if src_low:
+                    for t in DB["tasks"]:
+                        if t.get("semesterId") != sem_id:
+                            continue
+                        for a in (t.get("attachments") or []):
+                            if str(a.get("originalUrl") or "").rstrip("/").lower() == src_low:
+                                a["localFileId"] = fid
+                                target_task = t
+                                linked_task_id = t["id"]
+                                break
+                        if target_task is not None:
+                            break
+                # Pass 2: same-course normalized filename match (skip generic fallback names)
+                if target_task is None and norm_fn and not is_generic_name and course_ids_matching:
+                    for t in DB["tasks"]:
+                        if t.get("semesterId") != sem_id or t.get("courseId") not in course_ids_matching:
+                            continue
+                        for a in (t.get("attachments") or []):
+                            if _norm_file_key(a.get("name") or "") == norm_fn:
+                                a["localFileId"] = fid
+                                target_task = t
+                                linked_task_id = t["id"]
+                                break
+                        if target_task is not None:
+                            break
+
+            if target_task is not None:
+                if intel.get("extractedDueAt") and not str(target_task.get("dueAt") or "").strip() and target_task.get("type") not in ("material", "grade"):
+                    target_task["dueAt"] = intel["extractedDueAt"]
+                    target_task["sentReminderKeys"] = []
+                    if target_task.get("status") != "done":
+                        target_task["studyBlocks"] = generate_task_study_blocks(target_task, free_slots)
+                    due_backfilled = True
+                target_task["updatedAt"] = now
+
+            if intel.get("isExamSchedule") and intel.get("detectedExams"):
+                queued = queue_review_item(
+                    DB,
+                    {
+                        "kind": "exam_schedule",
+                        "title": f"جدول امتحانات مكتشف: {saved['meta']['originalName']}",
+                        "fileId": fid,
+                        "fileName": saved["meta"]["originalName"],
+                        "courseName": course_name,
+                        "sourceType": source_type,
+                        "sourceName": course_name or source_type,
+                        "confidence": 0.92,
+                        "exams": intel["detectedExams"][:60],
+                        "tracks": intel.get("tracks") or [],
+                        "notes": caption[:500],
+                    },
+                    now,
+                )
+                schedule_queued = bool(queued)
+                if queued:
+                    DB["settings"]["lastSchedulePdfId"] = fid
+                    DB["settings"]["lastSchedulePdfName"] = saved["meta"]["originalName"]
+
+            SYNC_VERSION += 1
+            save_db(DB)
+
+    if schedule_queued:
+        enqueue_desktop_notification(
+            "مسار • تم اكتشاف جدول امتحانات PDF",
+            f"«{saved['meta']['originalName']}» جاهز في صندوق المراجعة لاعتماد {len(intel['detectedExams'])} امتحان بضغطة واحدة.",
+            "",
+            True,
+        )
+
+    return {
+        "ok": True,
+        "fileId": fid,
+        "deduplicated": bool(saved.get("deduplicated")),
+        "mirrorPath": saved["mirrorPath"],
+        "pageCount": int(intel.get("pageCount") or 0),
+        "hasText": bool(intel.get("hasText")),
+        "extractedDueAt": str(intel.get("extractedDueAt") or ""),
+        "dueBackfilled": due_backfilled,
+        "linkedTaskId": linked_task_id,
+        "isExamSchedule": bool(intel.get("isExamSchedule")),
+        "detectedExamCount": len(intel.get("detectedExams") or []),
+        "scheduleQueued": schedule_queued,
+    }
+
+
 def ingest_synced_payload(payload: dict) -> dict:
     """Core Auto-Sync ingest pipeline (used by Teams/WhatsApp Extension AND Telegram Polling)."""
     global SYNC_VERSION
@@ -1380,7 +1843,9 @@ def ingest_synced_payload(payload: dict) -> dict:
     confirmed_only = bool(payload.get("confirmedCoursesOnly", False))
     raw_courses = [str(c).strip()[:120] for c in (payload.get("courses") or []) if str(c).strip()][:40]
     raw_items = list(payload.get("items") or [])[:35]
+    raw_structured = list(payload.get("structuredItems") or [])[:40]
     raw_shared_files = list(payload.get("sharedFiles") or [])[:300]
+    skip_review = bool(payload.get("skipReview", False))
     page_text = str(payload.get("pageText") or "").strip()
     page_links = [sanitize_url(str(u)) for u in (payload.get("pageLinks") or []) if sanitize_url(str(u))][:35]
 
@@ -1440,6 +1905,20 @@ def ingest_synced_payload(payload: dict) -> dict:
         )
         extracted_items = off_batch.get("items") or []
 
+    # Merge structured JSON items (Teams Net-Hook / Assignments / Calendar / Context Clipper) directly
+    for sit in raw_structured:
+        if not isinstance(sit, dict):
+            continue
+        s_title = str(sit.get("title") or "").strip()[:200]
+        if not s_title:
+            continue
+        extracted_items.append({
+            **sit,
+            "title": s_title,
+            "isAcademicRelevant": True,
+            "_structured": bool(sit.get("structured", True)),
+        })
+
     # Resolve public link titles for Drive/Forms/YouTube URLs
     resolved_titles = {}
     urls_to_check = set()
@@ -1459,6 +1938,8 @@ def ingest_synced_payload(payload: dict) -> dict:
     added_count = 0
     updated_count = 0
     duplicate_count = 0
+    review_queued_count = 0
+    deadline_changed_notices = []
     duplicate_titles = []
     newly_added_items = []
     tg_notify_cfg = (False, "", "")
@@ -1591,12 +2072,10 @@ def ingest_synced_payload(payload: dict) -> dict:
             guess = str(it.get("courseGuess") or active_course or (raw_courses[0] if raw_courses else "")).strip()
             wa_group = active_course or source_name if source_type == "whatsapp" else ""
             matched_c = None if source_type == "whatsapp" else (find_or_create_course(guess) if guess else None)
-            if source_type == "whatsapp" and guess:
-                # Match existing course if mentioned in WhatsApp text, without creating fake course for group name
-                for c in DB["courses"]:
-                    if c.get("semesterId") == sem_id and c.get("name", "").lower() in (str(it.get("title") or "") + " " + str(it.get("notes") or "")).lower():
-                        matched_c = c
-                        break
+            if source_type == "whatsapp":
+                sem_courses_now = [c for c in DB["courses"] if c.get("semesterId") == sem_id]
+                match_hay = f"{it.get('title') or ''}\n{it.get('notes') or ''}\n{guess}"
+                matched_c = sync_engine.match_course_from_text(match_hay, sem_courses_now)
             cid = matched_c["id"] if matched_c else ""
 
             in_type = str(it.get("type") or "assignment")
@@ -1722,14 +2201,82 @@ def ingest_synced_payload(payload: dict) -> dict:
                 seen_att_names.add(fl)
 
             atts = atts[:15]
+            ext_msg_id = str(it.get("externalMessageId") or "").strip()[:240]
+            last_mod = str(it.get("lastModifiedAt") or "").strip()[:60]
+            is_manual_clip = bool(it.get("manualClip", False))
+            is_structured = bool(it.get("_structured", False))
+            review_threshold = str(DB["settings"].get("reviewInboxThreshold") or "medium").lower()
+            conf = sync_engine.compute_item_confidence(
+                {
+                    **it,
+                    "type": in_type,
+                    "dueAt": clean_due,
+                    "courseId": cid,
+                    "attachments": atts,
+                    "manualClip": is_manual_clip,
+                },
+                source_type=source_type,
+                structured=is_structured,
+            )
 
-            task_obj, outcome, _ = sync_engine.merge_or_create_task(
+            if (
+                review_threshold != "off"
+                and not skip_review
+                and not is_manual_clip
+                and not is_structured
+                and conf["level"] == "medium"
+            ):
+                c_hash = sync_engine.compute_post_fingerprint(source_name, str(it.get("author") or ""), str(it.get("notes") or ""), str(it.get("title") or ""))
+                # Skip if already present as a task
+                existing_t = sync_engine.find_duplicate_task(
+                    DB["tasks"], sem_id, cid, in_type, str(it.get("title") or ""), c_hash, external_message_id=ext_msg_id
+                )
+                if existing_t is not None:
+                    duplicate_count += 1
+                    continue
+                queued = queue_review_item(
+                    DB,
+                    {
+                        "kind": "task",
+                        "title": str(it.get("title") or "")[:200],
+                        "type": in_type,
+                        "courseId": cid,
+                        "courseName": matched_c["name"] if matched_c else "",
+                        "dueAt": clean_due,
+                        "author": str(it.get("author") or "")[:120],
+                        "notes": str(it.get("notes") or "")[:3000],
+                        "originalMessage": str(it.get("originalMessage") or "")[:3000],
+                        "requirements": it.get("requirements") or [],
+                        "attachments": atts,
+                        "sourceType": source_type,
+                        "sourceName": source_name,
+                        "whatsappGroup": wa_group,
+                        "externalMessageId": ext_msg_id,
+                        "lastModifiedAt": last_mod,
+                        "contentHash": c_hash,
+                        "confidence": conf["score"],
+                        "confidenceReasons": conf["reasons"],
+                    },
+                    now,
+                )
+                if queued:
+                    review_queued_count += 1
+                else:
+                    duplicate_count += 1
+                continue
+
+            if conf["level"] == "low" and not is_manual_clip and not is_structured:
+                continue
+
+            task_obj, outcome, deadline_changed = sync_engine.merge_or_create_task(
                 DB,
                 sem_id,
                 cid,
                 {
                     "title": it.get("title"),
                     "author": it.get("author") or "",
+                    "externalMessageId": ext_msg_id,
+                    "lastModifiedAt": last_mod,
                     "type": in_type,
                     "dueAt": clean_due,
                     "sourceType": source_type,
@@ -1745,6 +2292,8 @@ def ingest_synced_payload(payload: dict) -> dict:
                 generate_task_study_blocks,
                 now,
             )
+            if deadline_changed:
+                deadline_changed_notices.append((task_obj.get("title") or "", matched_c["name"] if matched_c else source_name))
             if outcome == "created":
                 added_count += 1
                 badge, verb = classify_academic_badge(
@@ -1889,13 +2438,21 @@ def ingest_synced_payload(payload: dict) -> dict:
                 if len(duplicate_titles) < 10:
                     duplicate_titles.append(fname)
 
-        if courses_added > 0 or added_count > 0 or updated_count > 0:
+        if courses_added > 0 or added_count > 0 or updated_count > 0 or review_queued_count > 0:
             DB["settings"]["lastSyncAt"] = now
             SYNC_VERSION += 1
             save_db(DB)
         elif duplicate_count > 0:
             # Persist newly backfilled contentHash if any
             save_db(DB)
+
+    for dc_title, dc_course in deadline_changed_notices[:3]:
+        enqueue_desktop_notification(
+            f"مسار • تغيّر موعد التسليم ({dc_course})",
+            f"تم تحديث موعد «{dc_title}» وحفظ الموعد السابق في السجل.",
+            "",
+            True,
+        )
 
     if len(newly_added_items) == 1:
         it0 = newly_added_items[0]
@@ -1949,10 +2506,12 @@ def ingest_synced_payload(payload: dict) -> dict:
         )
 
     return {
+        "ok": True,
         "accepted": added_count + updated_count,
         "addedCount": added_count,
         "updatedCount": updated_count,
         "duplicateCount": duplicate_count,
+        "reviewQueuedCount": review_queued_count,
         "duplicateTitles": duplicate_titles,
         "coursesAccepted": courses_added,
         "syncVersion": SYNC_VERSION,
@@ -2387,7 +2946,7 @@ class MasarHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length <= 0:
             return {}
-        if length > 35 * 1024 * 1024:
+        if length > 45 * 1024 * 1024:
             raise ValueError("Payload too large")
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
@@ -2434,10 +2993,68 @@ class MasarHandler(BaseHTTPRequestHandler):
                     for c in DB["courses"]
                     if c.get("semesterId") == sem_id and str(c.get("name") or "").strip()
                 ]
+                auto_dl = bool(DB["settings"].get("autoDownloadPdfs", True))
+                max_mb = int(DB["settings"].get("maxAutoPdfMb") or pdf_library.DEFAULT_MAX_PDF_MB)
+                rev_cnt = sum(1 for r in (DB.get("reviewInbox") or []) if r.get("status", "pending") == "pending")
+                pdf_cnt = len(pdf_library.list_library_pdfs(DB.get("filesMeta") or {}))
             if not expected or not bearer or not secrets.compare_digest(bearer, expected):
                 self._send_json({"error": "رمز المزامنة غير صحيح — أعد تحميل الإضافة من برنامج مسار."}, 401)
                 return
-            self._send_json({"ok": True, "monitoredWhatsAppGroups": groups, "desktopCourses": desktop_courses})
+            self._send_json({
+                "ok": True,
+                "monitoredWhatsAppGroups": groups,
+                "desktopCourses": desktop_courses,
+                "autoDownloadPdfs": auto_dl,
+                "maxAutoPdfMb": max_mb,
+                "reviewPendingCount": rev_cnt,
+                "pdfCount": pdf_cnt,
+            })
+            return
+
+        if p == "/api/sync/review-summary":
+            auth = str(self.headers.get("Authorization") or "")
+            bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            with DB_LOCK:
+                expected = str(DB["settings"].get("syncToken") or "")
+                pending = [r for r in (DB.get("reviewInbox") or []) if r.get("status", "pending") == "pending"]
+                pdf_cnt = len(pdf_library.list_library_pdfs(DB.get("filesMeta") or {}))
+            if not expected or not bearer or not secrets.compare_digest(bearer, expected):
+                self._send_json({"error": "رمز المزامنة غير صحيح."}, 401)
+                return
+            summary = [
+                {
+                    "id": r.get("id", ""),
+                    "kind": r.get("kind", "task"),
+                    "title": r.get("title", ""),
+                    "courseName": r.get("courseName", ""),
+                    "sourceType": r.get("sourceType", ""),
+                }
+                for r in pending[:5]
+            ]
+            self._send_json({"ok": True, "pendingCount": len(pending), "items": summary, "pdfCount": pdf_cnt})
+            return
+
+        if p == "/api/review-inbox":
+            with DB_LOCK:
+                items = [r for r in (DB.get("reviewInbox") or []) if r.get("status", "pending") == "pending"]
+            self._send_json({"ok": True, "items": items})
+            return
+
+        if p == "/api/pdfs/library":
+            qs = parse_qs(parsed.query)
+            cf = (qs.get("course") or [""])[0]
+            with DB_LOCK:
+                items = pdf_library.list_library_pdfs(DB.get("filesMeta") or {}, course_filter=cf)
+            self._send_json({"ok": True, "libraryDir": str(get_effective_pdf_library_dir()), "items": items})
+            return
+
+        if p == "/api/pdfs/search":
+            qs = parse_qs(parsed.query)
+            q = (qs.get("q") or [""])[0]
+            cf = (qs.get("course") or [""])[0]
+            with DB_LOCK:
+                hits = pdf_library.search_pdf_text_index(q, DB.get("filesMeta") or {}, PDF_TEXT_DIR, course_filter=cf)
+            self._send_json({"ok": True, "query": q, "results": hits})
             return
 
         if p == "/api/extension/download":
@@ -2677,9 +3294,13 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "courses": DB["courses"],
                     "tasks": DB["tasks"],
                     "courseGrades": DB.get("courseGrades") or [],
+                    "reviewInbox": [r for r in (DB.get("reviewInbox") or []) if r.get("status", "pending") == "pending"],
+                    "pdfStats": build_pdf_stats(DB.get("filesMeta") or {}),
                     "system": {
                         "startupEnabled": is_startup_enabled(),
                         "dataDir": str(DATA_DIR),
+                        "pdfLibraryDir": str(pdf_library.resolve_library_dir(str(DB["settings"].get("pdfLibraryDir") or ""), PDFS_DIR)),
+                        "defaultPdfLibraryDir": str(PDFS_DIR),
                         "extensionDir": str(EXTENSION_DIR),
                         "mobileDir": str(MOBILE_DIR),
                         "exeExists": get_exe_path().exists(),
@@ -2708,6 +3329,13 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 lp = str(DB["settings"].get("lastSchedulePdfId") or "").strip()
                 if lp:
                     referenced.add(lp)
+                for rev in (DB.get("reviewInbox") or []):
+                    rfid = str((rev or {}).get("fileId") or "").strip()
+                    if rfid:
+                        referenced.add(rfid)
+                for fid_m, fm in fmeta.items():
+                    if isinstance(fm, dict) and str(fm.get("mirrorPath") or "").strip():
+                        referenced.add(fid_m)
                 orphan_count = 0
                 orphan_bytes = 0
                 for fid_k, fm in fmeta.items():
@@ -2918,6 +3546,18 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "X-Frame-Options": "SAMEORIGIN",
                     "Referrer-Policy": "same-origin",
                     "Cache-Control": "no-store",
+                    "Content-Security-Policy": (
+                        "default-src 'self'; "
+                        "script-src 'self'; "
+                        "style-src 'self' 'unsafe-inline'; "
+                        "img-src 'self' data: https:; "
+                        "font-src 'self' data:; "
+                        "frame-src 'self' https://drive.google.com https://docs.google.com https://*.sharepoint.com https://*.sharepoint-df.com; "
+                        "object-src 'none'; "
+                        "base-uri 'none'; "
+                        "form-action 'self'; "
+                        "frame-ancestors 'self'"
+                    ),
                 },
             )
         else:
@@ -2960,6 +3600,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "telegramBotToken", "telegramChatId", "telegramEnabled",
                     "monitoredWhatsAppGroups", "freeSlots", "reminderRules", "autoDeployWeb",
                     "dailyDigestEnabled", "dailyDigestHour", "onboardingCompleted",
+                    "pdfLibraryDir", "autoDownloadPdfs", "maxAutoPdfMb", "reviewInboxThreshold",
                 }
                 free_slots_changed = "freeSlots" in body
                 wa_changed = "monitoredWhatsAppGroups" in body
@@ -2969,8 +3610,26 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         if k in ("geminiApiKey", "telegramBotToken") and not str(v or "").strip():
                             # Write-only secret fields: empty input preserves stored secret unless explicitly cleared
                             continue
-                        if k == "onboardingCompleted":
+                        if k in ("onboardingCompleted", "autoDownloadPdfs"):
                             DB["settings"][k] = bool(v)
+                        elif k == "pdfLibraryDir":
+                            raw_pd = str(v or "").strip()
+                            if not raw_pd:
+                                DB["settings"][k] = ""
+                            else:
+                                resolved_pd = pdf_library.resolve_library_dir(raw_pd, PDFS_DIR)
+                                if _is_forbidden_library_dir(resolved_pd):
+                                    self._send_json({"error": "لا يمكن اختيار هذا المجلد كمكتبة للـ PDF لأسباب أمنية."}, 400)
+                                    return
+                                resolved_pd.mkdir(parents=True, exist_ok=True)
+                                DB["settings"][k] = str(resolved_pd) if resolved_pd != PDFS_DIR.resolve() else ""
+                        elif k == "maxAutoPdfMb":
+                            try:
+                                DB["settings"][k] = max(1, min(pdf_library.MAX_ALLOWED_PDF_MB, int(v)))
+                            except Exception:
+                                DB["settings"][k] = pdf_library.DEFAULT_MAX_PDF_MB
+                        elif k == "reviewInboxThreshold":
+                            DB["settings"][k] = "off" if str(v or "").lower() == "off" else "medium"
                         elif k == "autoDeployWeb" and is_friend_distribution():
                             DB["settings"][k] = False
                         elif k == "dailyDigestHour":
@@ -3014,8 +3673,195 @@ if (!cfg.apiKey || !cfg.projectId) {{
             try:
                 res = ingest_synced_payload(body)
                 self._send_json(res)
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
+            except Exception:
+                LOGGER.exception("ingest_synced_payload failed")
+                self._send_json({"error": "تعذّر معالجة بيانات المزامنة."}, 500)
+            return
+
+        if p == "/api/sync/files/missing":
+            auth = str(self.headers.get("Authorization") or "")
+            bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            with DB_LOCK:
+                expected = str(DB["settings"].get("syncToken") or "")
+                max_mb = int(DB["settings"].get("maxAutoPdfMb") or pdf_library.DEFAULT_MAX_PDF_MB)
+                auto_dl = bool(DB["settings"].get("autoDownloadPdfs", True))
+            if not expected or not bearer or not secrets.compare_digest(bearer, expected):
+                self._send_json({"error": "رمز المزامنة غير صحيح."}, 401)
+                return
+            missing = find_missing_pdfs(body.get("files") or [])
+            self._send_json({"ok": True, "missing": missing, "maxAutoPdfMb": max_mb, "autoDownloadPdfs": auto_dl})
+            return
+
+        if p == "/api/sync/files/upload":
+            auth = str(self.headers.get("Authorization") or "")
+            bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            sess_tok = str(self.headers.get("X-Masar-Session") or "").strip()
+            with DB_LOCK:
+                expected = str(DB["settings"].get("syncToken") or "")
+            bearer_ok = bool(expected and bearer and secrets.compare_digest(bearer, expected))
+            sess_ok = bool(sess_tok and secrets.compare_digest(sess_tok, SESSION_TOKEN))
+            if not bearer_ok and not sess_ok:
+                self._send_json({"error": "غير مصرح برفع الملف."}, 401)
+                return
+            res = process_synced_pdf_upload(body)
+            status = int(res.pop("status", 200)) if not res.get("ok") else 200
+            self._send_json(res, status)
+            return
+
+        if p == "/api/review-inbox/approve-all":
+            now = iso_now()
+            approved = 0
+            with DB_LOCK:
+                inbox = DB.get("reviewInbox") or []
+                pending = [r for r in inbox if r.get("status", "pending") == "pending"]
+                sem_id = DB["settings"]["activeSemesterId"]
+                free_slots = DB["settings"].get("freeSlots") or []
+                for rev in pending:
+                    if rev.get("kind") == "exam_schedule":
+                        a_cnt, u_cnt = import_exams_into_db(rev.get("exams") or [], str(rev.get("fileId") or ""), str(rev.get("fileName") or "جدول الامتحانات.pdf"))
+                        approved += max(1, a_cnt + u_cnt)
+                    else:
+                        sync_engine.merge_or_create_task(
+                            DB,
+                            sem_id,
+                            str(rev.get("courseId") or ""),
+                            {
+                                "title": rev.get("title"),
+                                "author": rev.get("author") or "",
+                                "externalMessageId": rev.get("externalMessageId") or "",
+                                "lastModifiedAt": rev.get("lastModifiedAt") or "",
+                                "type": rev.get("type") or "announcement",
+                                "dueAt": rev.get("dueAt") or "",
+                                "sourceType": rev.get("sourceType") or "teams",
+                                "sourceName": rev.get("sourceName") or "Auto-Sync",
+                                "whatsappGroup": rev.get("whatsappGroup") or "",
+                                "originalMessage": rev.get("originalMessage") or "",
+                                "notes": rev.get("notes") or "",
+                                "requirements": rev.get("requirements") or [],
+                                "attachments": rev.get("attachments") or [],
+                            },
+                            generate_task_study_blocks,
+                            now,
+                        )
+                        approved += 1
+                    rev["status"] = "approved"
+                    rev["resolvedAt"] = now
+                DB["reviewInbox"] = [r for r in inbox if r.get("status", "pending") == "pending"]
+                if approved:
+                    SYNC_VERSION += 1
+                    save_db(DB)
+            self._send_json({"ok": True, "approvedCount": approved})
+            return
+
+        if p.startswith("/api/review-inbox/") and p.endswith("/approve"):
+            rid = p.split("/")[3]
+            now = iso_now()
+            with DB_LOCK:
+                inbox = DB.get("reviewInbox") or []
+                rev = next((r for r in inbox if r.get("id") == rid and r.get("status", "pending") == "pending"), None)
+                if not rev:
+                    self._send_json({"error": "العنصر غير موجود في صندوق المراجعة"}, 404)
+                    return
+                if rev.get("kind") == "exam_schedule":
+                    selected_exams = body.get("exams") if isinstance(body.get("exams"), list) else (rev.get("exams") or [])
+                    a_cnt, u_cnt = import_exams_into_db(selected_exams, str(rev.get("fileId") or ""), str(rev.get("fileName") or "جدول الامتحانات.pdf"))
+                    DB["reviewInbox"] = [r for r in inbox if r.get("id") != rid]
+                    SYNC_VERSION += 1
+                    save_db(DB)
+                    self._send_json({"ok": True, "addedCount": a_cnt, "updatedCount": u_cnt})
+                    return
+                sem_id = DB["settings"]["activeSemesterId"]
+                t_obj, _, _ = sync_engine.merge_or_create_task(
+                    DB,
+                    sem_id,
+                    str(body.get("courseId") if "courseId" in body else (rev.get("courseId") or "")),
+                    {
+                        "title": body.get("title") or rev.get("title"),
+                        "author": rev.get("author") or "",
+                        "externalMessageId": rev.get("externalMessageId") or "",
+                        "lastModifiedAt": rev.get("lastModifiedAt") or "",
+                        "type": body.get("type") or rev.get("type") or "announcement",
+                        "dueAt": body.get("dueAt") if "dueAt" in body else (rev.get("dueAt") or ""),
+                        "sourceType": rev.get("sourceType") or "teams",
+                        "sourceName": rev.get("sourceName") or "Auto-Sync",
+                        "whatsappGroup": rev.get("whatsappGroup") or "",
+                        "originalMessage": rev.get("originalMessage") or "",
+                        "notes": rev.get("notes") or "",
+                        "requirements": rev.get("requirements") or [],
+                        "attachments": rev.get("attachments") or [],
+                    },
+                    generate_task_study_blocks,
+                    now,
+                )
+                DB["reviewInbox"] = [r for r in inbox if r.get("id") != rid]
+                SYNC_VERSION += 1
+                save_db(DB)
+            self._send_json({"ok": True, "task": t_obj})
+            return
+
+        if p.startswith("/api/review-inbox/") and p.endswith("/dismiss"):
+            rid = p.split("/")[3]
+            with DB_LOCK:
+                before = len(DB.get("reviewInbox") or [])
+                DB["reviewInbox"] = [r for r in (DB.get("reviewInbox") or []) if r.get("id") != rid]
+                if len(DB["reviewInbox"]) != before:
+                    SYNC_VERSION += 1
+                    save_db(DB)
+            self._send_json({"ok": True})
+            return
+
+        if p == "/api/pdfs/open-folder":
+            lib_dir = get_effective_pdf_library_dir()
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            open_path_in_os(lib_dir)
+            self._send_json({"ok": True, "path": str(lib_dir)})
+            return
+
+        if p == "/api/pdfs/rescan-folder":
+            lib_dir = get_effective_pdf_library_dir()
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            now = iso_now()
+            with DB_LOCK:
+                sem_id = DB["settings"]["activeSemesterId"]
+                sem_courses = [dict(c) for c in DB["courses"] if c.get("semesterId") == sem_id]
+                api_key = str(DB["settings"].get("geminiApiKey") or "").strip()
+                files_meta_snap = dict(DB.get("filesMeta") or {})
+                max_mb = int(DB["settings"].get("maxAutoPdfMb") or pdf_library.DEFAULT_MAX_PDF_MB)
+            scan_res = pdf_library.scan_library_folder(
+                lib_dir, FILES_DIR, PDF_TEXT_DIR, files_meta_snap, sem_courses, now, max_mb=max_mb, api_key=api_key
+            )
+            sched_queued = 0
+            with DB_LOCK:
+                for item in scan_res["newFiles"]:
+                    DB["filesMeta"][item["fileId"]] = item["meta"]
+                for sched in scan_res["detectedSchedules"]:
+                    if queue_review_item(
+                        DB,
+                        {
+                            "kind": "exam_schedule",
+                            "title": f"جدول امتحانات مكتشف: {sched['fileName']}",
+                            "fileId": sched["fileId"],
+                            "fileName": sched["fileName"],
+                            "courseName": sched["courseName"],
+                            "sourceType": "folder_scan",
+                            "sourceName": "مكتبة الـ PDF",
+                            "confidence": 0.92,
+                            "exams": sched["exams"][:60],
+                            "tracks": sched.get("tracks") or [],
+                        },
+                        now,
+                    ):
+                        sched_queued += 1
+                if scan_res["indexedCount"] > 0 or sched_queued > 0:
+                    SYNC_VERSION += 1
+                    save_db(DB)
+            self._send_json({
+                "ok": True,
+                "indexedCount": scan_res["indexedCount"],
+                "skippedCount": scan_res["skippedCount"],
+                "schedulesQueued": sched_queued,
+                "libraryDir": str(lib_dir),
+            })
             return
 
         if p == "/api/sync/token":
@@ -3275,7 +4121,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "sourceName": str(body.get("sourceName") or "إدخال مباشر")[:160],
                     "sources": [{"sourceType": str(body.get("sourceType") or "manual"), "sourceName": str(body.get("sourceName") or "إدخال مباشر")[:160], "capturedAt": now}],
                     "requirements": norm_reqs,
-                    "attachments": body.get("attachments") if isinstance(body.get("attachments"), list) else [],
+                    "attachments": _sanitize_attachments(body.get("attachments")),
                     "studyBlocks": [],
                     "estimatedMinutes": max(15, min(2400, int(body.get("estimatedMinutes") or (240 if t_type == "exam" else 120)))),
                     "snoozedUntil": "",
@@ -3342,7 +4188,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     task["requirements"] = body["requirements"]
 
                 if "attachments" in body and isinstance(body["attachments"], list):
-                    task["attachments"] = body["attachments"]
+                    task["attachments"] = _sanitize_attachments(body["attachments"])
 
                 if "studyBlocks" in body and isinstance(body["studyBlocks"], list):
                     task["studyBlocks"] = body["studyBlocks"]
@@ -3459,95 +4305,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not isinstance(raw_exams, list) or not raw_exams:
                 self._send_json({"error": "لا توجد امتحانات محددة للإضافة"}, 400)
                 return
-            now = iso_now()
-            added_count = 0
-            updated_count = 0
+            added_count, updated_count = import_exams_into_db(raw_exams, fid, file_name)
             with DB_LOCK:
-                sem_id = DB["settings"]["activeSemesterId"]
-                valid_fid = fid if (fid and fid in DB["filesMeta"]) else ""
-                free_slots = DB["settings"].get("freeSlots") or []
-                for ex in raw_exams[:60]:
-                    if not isinstance(ex, dict):
-                        continue
-                    title = str(ex.get("title") or "").strip()[:180]
-                    date_s = str(ex.get("date") or "").strip()
-                    start_t = str(ex.get("startTime") or "09:00").strip() or "09:00"
-                    end_t = str(ex.get("endTime") or "").strip()
-                    building = str(ex.get("building") or "").strip()[:100]
-                    room = str(ex.get("room") or "").strip()[:120]
-                    cid = str(ex.get("courseId") or "").strip()
-                    extra_note = str(ex.get("notes") or "").strip()[:400]
-                    if not title or not re.match(r"^\d{4}-\d{2}-\d{2}$", date_s):
-                        continue
-                    if not re.match(r"^\d{2}:\d{2}$", start_t):
-                        start_t = "09:00"
-                    due_dt = parse_iso(f"{date_s}T{start_t}:00")
-                    due_iso = due_dt.isoformat().replace("+00:00", "Z") if due_dt else ""
-                    note_lines = []
-                    if building or room:
-                        note_lines.append("المبنى / القاعة: " + " — ".join(x for x in (building, room) if x))
-                    if start_t:
-                        time_ln = f"الوقت: من {start_t}" + (f" إلى {end_t}" if end_t else "")
-                        note_lines.append(time_ln)
-                    if extra_note:
-                        note_lines.append(extra_note)
-                    notes_str = "\n".join(note_lines)
-                    atts = [{"id": safe_id("att"), "name": file_name, "originalUrl": "", "localFileId": valid_fid}] if valid_fid else []
-
-                    # Avoid duplicate exam for same course & date
-                    existing = None
-                    for t in DB["tasks"]:
-                        if t.get("semesterId") != sem_id or t.get("type") != "exam":
-                            continue
-                        if cid and t.get("courseId") == cid and due_iso and str(t.get("dueAt") or "")[:10] == due_iso[:10]:
-                            existing = t
-                            break
-                        if str(t.get("title") or "").strip().lower() == title.lower() and str(t.get("dueAt") or "")[:10] == due_iso[:10]:
-                            existing = t
-                            break
-
-                    if existing is not None:
-                        existing["title"] = title
-                        if cid:
-                            existing["courseId"] = cid
-                        existing["dueAt"] = due_iso
-                        existing["notes"] = notes_str
-                        existing["sentReminderKeys"] = []
-                        if valid_fid and not any(a.get("localFileId") == valid_fid for a in (existing.get("attachments") or [])):
-                            existing.setdefault("attachments", []).append(atts[0])
-                        existing["studyBlocks"] = generate_task_study_blocks(existing, free_slots)
-                        existing["updatedAt"] = now
-                        updated_count += 1
-                    else:
-                        new_task = {
-                            "id": safe_id("task"),
-                            "semesterId": sem_id,
-                            "courseId": cid,
-                            "author": "جدول الامتحانات PDF",
-                            "title": title,
-                            "type": "exam",
-                            "priority": "high",
-                            "status": "todo",
-                            "dueAt": due_iso,
-                            "deadlineHistory": [],
-                            "originalMessage": notes_str,
-                            "notes": notes_str,
-                            "sourceType": "pdf_schedule",
-                            "sourceName": file_name,
-                            "sources": [{"sourceType": "pdf_schedule", "sourceName": file_name, "capturedAt": now}],
-                            "requirements": [],
-                            "attachments": atts,
-                            "studyBlocks": [],
-                            "estimatedMinutes": 240,
-                            "snoozedUntil": "",
-                            "sentReminderKeys": [],
-                            "completedAt": "",
-                            "createdAt": now,
-                            "updatedAt": now,
-                        }
-                        new_task["studyBlocks"] = generate_task_study_blocks(new_task, free_slots)
-                        DB["tasks"].append(new_task)
-                        added_count += 1
                 SYNC_VERSION += 1
                 save_db(DB)
             self._send_json({"ok": True, "addedCount": added_count, "updatedCount": updated_count})
@@ -3673,8 +4432,13 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     if isinstance(fv, dict):
                         sn = str(fv.get("storedFileName") or "").strip()
                         if sn and Path(sn).name == sn and "/" not in sn and "\\" not in sn:
-                            safe_fm[fk] = fv
+                            clean_fv = dict(fv)
+                            clean_fv["mirrorPath"] = ""
+                            safe_fm[fk] = clean_fv
                 restored["filesMeta"] = safe_fm
+                for rtask in (restored.get("tasks") or []):
+                    if isinstance(rtask, dict) and isinstance(rtask.get("attachments"), list):
+                        rtask["attachments"] = _sanitize_attachments(rtask["attachments"])
                 if not is_valid_hosting_url(restored["settings"].get("firebaseHostingUrl") or ""):
                     restored["settings"]["firebaseHostingUrl"] = ""
                 for crs in (restored.get("courses") or []):
@@ -3826,16 +4590,18 @@ if (!cfg.apiKey || !cfg.projectId) {{
             try:
                 status = set_startup_enabled(enable)
                 self._send_json({"ok": True, "startupEnabled": status})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
+            except Exception:
+                LOGGER.exception("ingest_synced_payload failed")
+                self._send_json({"error": "تعذّر معالجة بيانات المزامنة."}, 500)
             return
 
         if p == "/api/system/shortcut":
             try:
                 sc_path = create_desktop_shortcut()
                 self._send_json({"ok": True, "path": sc_path})
-            except Exception as e:
-                self._send_json({"error": str(e)}, 500)
+            except Exception:
+                LOGGER.exception("ingest_synced_payload failed")
+                self._send_json({"error": "تعذّر معالجة بيانات المزامنة."}, 500)
             return
 
         if p == "/api/system/shutdown":

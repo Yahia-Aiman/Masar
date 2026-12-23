@@ -443,6 +443,8 @@ function mon(s = today()) {
 // =========================================================
 // UI STATE
 // =========================================================
+let pdfSearchQuery = '';
+let pdfSearchResults = null;
 let month = mon();
 let screen = 'agenda'; // 'agenda' | 'calendar' | 'materials' | 'grades' | 'whatsapp'
 let tabState = 'active'; // 'active' | 'done'
@@ -462,6 +464,47 @@ let compact = false;
 let seen = '';
 let showAllLate = false;
 let focusSession = null; // { id, total, left, end }
+let viewMode = 'list';
+try { if (localStorage.getItem('msr.desktop.viewMode') === 'board') viewMode = 'board'; } catch {}
+let celebrateTimer = null;
+let draggingTaskId = '';
+const taskStatusSeq = new Map();
+
+const isInProgress = (t) => t?.status === 'in_progress';
+
+function taskProgressPct(t) {
+  if (isDone(t)) return 100;
+  const reqs = Array.isArray(t?.requirements) ? t.requirements : [];
+  if (reqs.length > 0) {
+    return Math.round((100 * reqs.filter((r) => Boolean(r?.done)).length) / reqs.length);
+  }
+  return isInProgress(t) ? 50 : 0;
+}
+
+function greetingText() {
+  const hr = new Date().getHours();
+  if (hr < 12) return 'صباح الخير';
+  if (hr < 18) return 'طاب مساؤك';
+  return 'مساء الخير';
+}
+
+function celebrateBadge(title, subtitle = '') {
+  const el = $('#celebrate');
+  if (!el) return;
+  clearTimeout(celebrateTimer);
+  el.innerHTML =
+    '<span class="cb-icon" aria-hidden="true">' + icon('check') + '</span>' +
+    '<div class="cb-body"><strong></strong>' + (subtitle ? '<small><bdi></bdi></small>' : '') + '</div>' +
+    '<button type="button" class="iconbtn cb-close" data-act="dismissCelebrate" aria-label="إغلاق">' + icon('close') + '</button>';
+  el.querySelector('strong').textContent = String(title || '');
+  if (subtitle) el.querySelector('bdi').textContent = String(subtitle);
+  el.hidden = false;
+  el.classList.add('show');
+  celebrateTimer = setTimeout(() => {
+    el.classList.remove('show');
+    el.hidden = true;
+  }, 4200);
+}
 
 const hasFilter = () => Boolean(chosen || courseFilter || typeFilter || search || weekOnly || examsOnly);
 
@@ -549,22 +592,42 @@ const plannerArt = `<svg class="planner-art" viewBox="0 0 405 242" fill="none" a
 
 function dashboard() {
   const tasks = semesterDeliverables();
+  const doneCnt = tasks.filter(isDone).length;
+  const activeCnt = tasks.length - doneCnt;
+  const lateCnt = tasks.filter(late).length;
+  const inProgCnt = tasks.filter(isInProgress).length;
+  const pct = tasks.length ? Math.round((100 * doneCnt) / tasks.length) : 0;
+  const priorityTask = upcomingTasks().find((t) => t.type === 'exam') || upcomingTasks()[0] || null;
+  const pParts = priorityTask ? taskLocalParts(priorityTask) : null;
   const metrics = [
-    ['agenda', 'المهام النشطة', tasks.filter((t) => !isDone(t)).length, 'violet'],
-    ['clock', 'المواعيد المتأخرة', tasks.filter(late).length, 'amber'],
-    ['check', 'المهام المكتملة', tasks.filter(isDone).length, 'mint'],
-    ['courses', 'المواد الدراسية', semesterCourses().length, 'blue']
+    ['agenda', 'المهام النشطة', activeCnt, 'violet', inProgCnt ? inProgCnt + ' قيد التنفيذ' : ''],
+    ['clock', 'المواعيد المتأخرة', lateCnt, 'amber', lateCnt ? 'تحتاج متابعة' : 'لا يوجد تأخير'],
+    ['check', 'المهام المكتملة', doneCnt, 'mint', pct + '% من الفصل'],
+    ['courses', 'المواد الدراسية', semesterCourses().length, 'blue', '']
   ];
+  const heroHeading = priorityTask ? esc(priorityTask.title) : 'كل دراستك، في مسار واحد';
+  const heroSub = priorityTask
+    ? typeLabel(priorityTask.type) + ' • ' + esc(getCourseIdentity(courseById(priorityTask.courseId)).name) + (pParts?.hasDate ? ' • ' + diffWords(priorityTask) : '')
+    : 'رتّب مهامك، تابع مواعيدك، وخليك شايف تقدّمك خطوة بخطوة.';
   return '<div class="planner-hero">' + plannerArt +
-    '<div class="hero-copy"><button type="button" class="hero-tag" data-act="semesters" aria-label="تبديل الفصل الدراسي"><i></i><bdi>' + esc(activeSemester()?.name || 'الفصل الدراسي الحالي') + '</bdi></button>' +
-    '<h2>كل دراستك، في مسار واحد</h2><p>رتّب مهامك، تابع مواعيدك، وخليك شايف تقدّمك خطوة بخطوة.</p>' +
+    '<div class="hero-copy">' +
+    '<div class="hero-top-row"><button type="button" class="hero-tag" data-act="semesters" aria-label="تبديل الفصل الدراسي"><i></i><bdi>' + esc(activeSemester()?.name || 'الفصل الدراسي الحالي') + '</bdi></button>' +
+    '<span class="hero-greet">' + greetingText() + '</span></div>' +
+    (priorityTask ? '<div class="hero-eyebrow">' + icon('bolt') + 'الأولوية القادمة</div>' : '') +
+    '<h2>' + heroHeading + '</h2><p>' + heroSub + '</p>' +
+    '<div class="hero-progress" role="progressbar" aria-label="تقدّم الفصل الدراسي" aria-valuenow="' + pct + '" aria-valuemin="0" aria-valuemax="100">' +
+    '<div class="hero-progress-bar"><span class="hero-progress-fill" style="width:' + pct + '%"></span></div>' +
+    '<span class="hero-progress-txt"><bdi dir="ltr">' + pct + '%</bdi> مكتمل (' + doneCnt + ' من ' + tasks.length + ')</span>' +
+    (priorityTask && pParts?.hasDate ? '<span class="hero-milestone">' + icon('calendar') + esc(fullDate(pParts.day)) + '</span>' : '') +
+    '</div>' +
     '<div class="hero-actions">' +
     btn('new', 'إضافة مهمة', 'plus', 'hero-primary') +
+    (priorityTask ? btn('detail', 'تفاصيل الأولوية', 'eye', 'hero-secondary', priorityTask.id) : '') +
     btn('calendar', 'عرض التقويم', 'calendar', 'hero-secondary') +
     btn('autosync', 'السحب التلقائي', 'bolt', 'hero-secondary') +
     '</div></div></div>' +
-    '<div class="metrics">' + metrics.map(([symbol, label, value, tone]) =>
-      '<article class="metric"><div><p>' + label + '</p><strong dir="ltr">' + value + '</strong></div><span class="metric-icon ' + tone + '">' + icon(symbol) + '</span></article>'
+    '<div class="metrics">' + metrics.map(([symbol, label, value, tone, hint]) =>
+      '<article class="metric"><div><p>' + label + '</p><strong dir="ltr">' + value + '</strong>' + (hint ? '<small class="metric-hint">' + esc(hint) + '</small>' : '') + '</div><span class="metric-icon ' + tone + '">' + icon(symbol) + '</span></article>'
     ).join('') + '</div>';
 }
 
@@ -651,12 +714,52 @@ function courseRows() {
   }
   return courses.map((c) => {
     const ci = getCourseIdentity(c);
-    const cnt = isSpecial
-      ? pool.filter((t) => t.courseId === c.id).length
-      : pool.filter((t) => t.courseId === c.id && isDone(t) === (tabState === 'done')).length;
+    const cAll = pool.filter((t) => t.courseId === c.id);
+    const cDone = isSpecial ? 0 : cAll.filter(isDone).length;
+    const cnt = isSpecial ? cAll.length : cAll.filter((t) => isDone(t) === (tabState === 'done')).length;
+    const pct = !isSpecial && cAll.length ? Math.round((100 * cDone) / cAll.length) : 0;
+    const wlBar = !isSpecial
+      ? '<span class="course-wl" aria-hidden="true"><span class="course-wl-bar"><i class="course-wl-fill" style="width:' + pct + '%;background:' + ci.color + '"></i></span><small>' + cDone + '/' + cAll.length + '</small></span>'
+      : '';
     return '<button class="course ' + (courseFilter === c.id ? 'active' : '') + '" data-act="course" data-v="' + esc(c.id) + '" aria-pressed="' + (courseFilter === c.id) + '">' +
-      '<i class="dot" style="--tint:' + ci.color + '"></i><bdi>' + esc(c.name) + '</bdi><span class="count">' + cnt + '</span></button>';
+      '<span class="course-main"><i class="dot" style="--tint:' + ci.color + '"></i><bdi>' + esc(c.name) + '</bdi><span class="count">' + cnt + '</span></span>' +
+      wlBar + '</button>';
   }).join('');
+}
+
+function quickToolsHTML() {
+  const pendingRev = Array.isArray(dbState.reviewInbox) ? dbState.reviewInbox.length : 0;
+  const tools = [
+    ['new', 'plus', 'مهمة جديدة', 'qt-violet'],
+    ['calendar', 'calendar', 'التقويم', 'qt-blue'],
+    ['pdfSchedule', 'file', 'جدول PDF', 'qt-amber'],
+    ['materials', 'materials', 'المحاضرات', 'qt-mint'],
+    ['reviewInbox', 'alert', pendingRev ? ('المراجعة (' + pendingRev + ')') : 'المراجعة', 'qt-rose'],
+    ['autosync', 'bolt', 'السحب التلقائي', 'qt-sky']
+  ];
+  return '<div class="between" style="margin-bottom:10px"><h2>أدوات سريعة</h2></div>' +
+    '<div class="quick-tools-grid">' + tools.map(([act, ic, label, tone]) =>
+      '<button type="button" class="qtool ' + tone + '" data-act="' + act + '">' +
+      '<span class="qtool-ic">' + icon(ic) + '</span><span>' + label + '</span></button>'
+    ).join('') + '</div>';
+}
+
+function upcomingDeadlinesHTML() {
+  const items = upcomingTasks().slice(0, 4);
+  const head = '<div class="between" style="margin-bottom:10px"><h2>المواعيد القادمة</h2>' +
+    btn('calendar', 'التقويم', '', 'link') + '</div>';
+  if (!items.length) {
+    return head + '<p class="quiet" style="font-size:.84rem">لا توجد مواعيد قادمة مجدولة حالياً.</p>';
+  }
+  return head + '<div class="upcoming-list">' + items.map((t) => {
+    const p = taskLocalParts(t);
+    const d = asDate(p.day);
+    const ci = getCourseIdentity(courseById(t.courseId));
+    return '<button type="button" class="upcoming-row" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '">' +
+      '<span class="date-chip"><strong>' + pad(d.getDate()) + '</strong><small>' + months[d.getMonth()] + '</small></span>' +
+      '<span class="upcoming-info"><strong><bdi>' + esc(t.title) + '</bdi></strong>' +
+      '<small><bdi>' + esc(ci.alias) + '</bdi> · ' + timeStr(p.time) + '</small></span></button>';
+  }).join('') + '</div>';
 }
 
 function aside() {
@@ -664,6 +767,16 @@ function aside() {
   const done = tasks.filter(isDone).length;
   const pct = tasks.length ? Math.round((100 * done) / tasks.length) : 0;
   const hideCalAndProgress = screen === 'materials' || screen === 'grades' || screen === 'whatsapp';
+  const qt = $('#quickTools');
+  if (qt) {
+    qt.hidden = false;
+    qt.innerHTML = quickToolsHTML();
+  }
+  const up = $('#upcoming');
+  if (up) {
+    up.hidden = hideCalAndProgress;
+    if (!up.hidden) up.innerHTML = upcomingDeadlinesHTML();
+  }
   $('#mini').hidden = screen === 'calendar' || hideCalAndProgress;
   if (!$('#mini').hidden) $('#mini').innerHTML = '<div class="side-caption">' + icon('calendar') + '<span>التقويم</span></div>' + cal();
   $('#progress').hidden = hideCalAndProgress;
@@ -695,17 +808,56 @@ function aside() {
     '</div></div>' + courseRows();
 }
 
+function dateStripHTML() {
+  const y = month.getFullYear();
+  const m = month.getMonth();
+  const numDays = new Date(y, m + 1, 0).getDate();
+  const all = semesterDeliverables().filter((t) => matches(t) && (viewMode === 'board' || (tabState === 'done' ? isDone(t) : !isDone(t))));
+  const shortDays = ['أحد', 'اثنين', 'ثلاثاء', 'أربعاء', 'خميس', 'جمعة', 'سبت'];
+  const monthBtns = months.map((lbl, idx) =>
+    '<button type="button" class="month-btn ' + (idx === m ? 'active' : '') + '" data-act="pickMonth" data-v="' + idx + '" aria-pressed="' + (idx === m) + '">' + lbl + '</button>'
+  ).join('');
+  const dayBtns = Array.from({ length: numDays }, (_, idx) => {
+    const dayStr = y + '-' + pad(m + 1) + '-' + pad(idx + 1);
+    const d = asDate(dayStr);
+    const ts = all.filter((t) => taskLocalParts(t).day === dayStr);
+    const colors = [...new Set(ts.map((t) => getCourseIdentity(courseById(t.courseId)).color))];
+    return '<button type="button" class="day-pill ' + (dayStr === today() ? 'today ' : '') + (dayStr === chosen ? 'picked' : '') +
+      '" data-act="day" data-v="' + dayStr + '" aria-pressed="' + (dayStr === chosen) + '" aria-label="' + fullDate(dayStr, true) + (ts.length ? ' (' + ts.length + ')' : '') + '">' +
+      '<span>' + shortDays[d.getDay()] + '</span><strong>' + pad(idx + 1) + '</strong>' +
+      '<span class="day-dots">' + colors.slice(0, 3).map((c) => '<i style="--tint:' + c + '"></i>').join('') + '</span></button>';
+  }).join('');
+  return '<div class="date-strip-wrap">' +
+    '<div class="month-strip-row"><div class="month-strip" role="group" aria-label="اختيار الشهر">' + monthBtns + '</div>' +
+    '<span class="month-year-pill" dir="ltr">' + y + '</span>' +
+    (chosen ? btn('clear', 'كل الأيام', 'close', 'control day-clear-btn', 'day') : '') + '</div>' +
+    '<div class="day-strip" role="group" aria-label="أيام الشهر">' + dayBtns + '</div></div>';
+}
+
 function toolbar() {
   const tasks = semesterDeliverables();
-  return '<div class="agenda-heading"><h2>جدول المهام</h2><p>تابع تسليماتك ومواعيدك وسحبك التلقائي في مكان واحد.</p></div>' +
-    '<div class="tabbar"><div class="tabs">' +
-    [['active', 'المهام النشطة'], ['done', 'المكتملة']].map(([key, title]) =>
-      '<button data-act="tab" data-v="' + key + '" class="tab ' + (tabState === key ? 'active' : '') + '" aria-pressed="' + (tabState === key) + '">' +
-      title + '<span class="count">' + tasks.filter((t) => (key === 'done') === isDone(t)).length + '</span></button>'
-    ).join('') +
-    '</div><div class="options">' +
+  const showMarkAll = viewMode === 'board' || tabState === 'active';
+  const visibleActive = showMarkAll
+    ? tasks.filter((t) => !isDone(t) && matches(t) && (!chosen || taskLocalParts(t).day === chosen))
+    : [];
+  const tabsHtml = viewMode === 'board'
+    ? '<div class="board-meta"><strong>لوحة المهام</strong><span class="count">' + tasks.filter((t) => matches(t) && (!chosen || taskLocalParts(t).day === chosen)).length + '</span></div>'
+    : '<div class="tabs">' +
+      [['active', 'المهام النشطة'], ['done', 'المكتملة']].map(([key, title]) =>
+        '<button data-act="tab" data-v="' + key + '" class="tab ' + (tabState === key ? 'active' : '') + '" aria-pressed="' + (tabState === key) + '">' +
+        title + '<span class="count">' + tasks.filter((t) => (key === 'done') === isDone(t)).length + '</span></button>'
+      ).join('') + '</div>';
+  const switchHtml =
+    '<div class="view-switch" role="group" aria-label="طريقة عرض المهام">' +
+    '<button type="button" class="' + (viewMode === 'list' ? 'active' : '') + '" data-act="viewMode" data-v="list" aria-pressed="' + (viewMode === 'list') + '">' + icon('agenda') + '<span>قائمة</span></button>' +
+    '<button type="button" class="' + (viewMode === 'board' ? 'active' : '') + '" data-act="viewMode" data-v="board" aria-pressed="' + (viewMode === 'board') + '">' + icon('chart') + '<span>بورد</span></button></div>';
+  return '<div class="agenda-heading between"><div><h2>جدول المهام</h2><p>تابع تسليماتك ومواعيدك في قائمة زمنية أو لوحة Kanban تفاعلية.</p></div>' +
+    '<div class="agenda-head-acts">' +
+    (visibleActive.length ? btn('markAllDone', 'إكمال المعروض (' + visibleActive.length + ')', 'check', 'control mark-all-btn') : '') +
+    switchHtml + '</div></div>' +
+    '<div class="tabbar">' + tabsHtml + '<div class="options">' +
     '<button class="control" data-act="pdfSchedule" aria-label="استيراد جدول PDF">' + icon('file') + '<span>جدول PDF</span></button>' +
-    '<button class="control" data-act="sort" aria-label="ترتيب المهام">' + icon('sort') + '<span>' + ({ time: 'حسب الوقت', subject: 'حسب المادة', reverse: 'الأبعد أولًا' })[sort] + '</span>' + icon('down', 'tiny') + '</button>' +
+    (viewMode === 'list' ? '<button class="control" data-act="sort" aria-label="ترتيب المهام">' + icon('sort') + '<span>' + ({ time: 'حسب الوقت', subject: 'حسب المادة', reverse: 'الأبعد أولًا' })[sort] + '</span>' + icon('down', 'tiny') + '</button>' : '') +
     '<button data-act="filter" aria-label="تصفية المهام" class="control ' + (hasFilter() ? 'on' : '') + '">' + icon('filter') + '<span>تصفية</span></button>' +
     '</div></div>' + chips();
 }
@@ -737,6 +889,7 @@ function taskHTML(t, highId) {
 
   const headingText = showTaskFirst ? (t.title || ci.name) : ci.name;
   const sub = '<div class="metadata">' +
+    (isInProgress(t) ? '<span class="status-pill in-progress">قيد التنفيذ</span><i class="sep"></i>' : '') +
     (sender ? '<bdi class="subname">' + esc(sender) + '</bdi><i class="sep"></i>' : '') +
     (!showTaskFirst ? '<bdi class="task-msg-preview">' + esc(t.title) + '</bdi><i class="sep"></i>' : '') +
     '<span>' + typeLabel(t.type) + '</span>' +
@@ -747,6 +900,7 @@ function taskHTML(t, highId) {
   const pvIsImg = pvAtt && /\.(png|jpe?g|webp|gif|bmp)$/i.test(String(pvAtt.name || ''));
   const pvBtn = pvAtt ? btn('previewModal', pvIsImg ? 'معاينة' : 'معاينة PDF', 'eye', 'preview-btn task-pv-btn', t.id + '|' + pvAtt.id) : '';
   const start = high ? btn('focus', 'ابدأ الآن', 'play', 'primary start', t.id) : '';
+  const progBtn = !good ? '<button type="button" class="k-mini-btn" data-act="setStatus" data-v="' + esc(t.id + '|' + (isInProgress(t) ? 'todo' : 'in_progress')) + '" title="' + (isInProgress(t) ? 'إرجاع للانتظار' : 'نقل لقيد التنفيذ') + '">' + (isInProgress(t) ? 'إرجاع' : 'بدء') + '</button>' : '';
   const doneBtn = '<button class="donebox ' + (good ? 'yes' : '') + '" data-act="done" data-v="' + esc(t.id) +
     '" aria-label="' + (good ? 'إعادة فتح ' : 'إكمال ') + esc(ci.name + ' — ' + t.title) +
     '" title="' + (good ? 'إعادة فتح' : 'تحديد كمكتملة') + '"><span>' + icon('check') + '</span></button>';
@@ -759,14 +913,55 @@ function taskHTML(t, highId) {
     ? '<time class="time" datetime="' + p.day + 'T' + p.time + '" title="' + fullDate(p.day, true) + '">' + dt + clock(p.time) + '<span class="relative" data-diff="' + esc(t.id) + '">' + diffWords(t) + '</span></time>'
     : '<time class="time"><span class="exact">بدون موعد</span><span class="relative" data-diff="' + esc(t.id) + '">غير محدد</span></time>';
 
-  return '<article class="entry ' + (high ? 'isnext ' : '') + (late(t) ? 'late ' : '') + (good ? 'finished' : '') +
+  return '<article class="entry ' + (high ? 'isnext ' : '') + (late(t) ? 'late ' : '') + (good ? 'finished ' : '') + (isInProgress(t) ? 'inprog' : '') +
     '" data-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' +
     timeCol +
     '<div class="axis"><span class="pin"></span></div>' +
     '<div class="task">' + (high ? waves : '') + tile(cObj) +
     '<div class="info">' + (high ? '<div class="tasktop">' + icon('bolt') + 'الموعد الأقرب</div>' : '') +
     '<button class="open-task" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(headingText) + '</bdi></button>' +
-    sub + '</div><div class="cardaction">' + pvBtn + start + doneBtn + '</div></div></article>';
+    sub + '</div><div class="cardaction">' + progBtn + pvBtn + start + doneBtn + '</div></div></article>';
+}
+
+function kanbanCardHTML(t) {
+  const cObj = courseById(t.courseId);
+  const ci = getCourseIdentity(cObj);
+  const p = taskLocalParts(t);
+  const pct = taskProgressPct(t);
+  const reqCount = (t.requirements || []).length;
+  const showBar = isInProgress(t) || reqCount > 0;
+  const status = isDone(t) ? 'done' : isInProgress(t) ? 'in_progress' : 'todo';
+  const moves = status === 'todo'
+    ? [['in_progress', 'بدء'], ['done', 'إكمال']]
+    : status === 'in_progress'
+      ? [['todo', 'انتظار'], ['done', 'إكمال']]
+      : [['todo', 'إعادة فتح']];
+  return '<article class="kanban-card ' + (late(t) ? 'is-late' : '') + '" draggable="true" data-task-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' +
+    '<div class="k-top"><span class="k-chip"><bdi>' + esc(ci.alias) + '</bdi></span>' +
+    '<span class="k-type">' + typeLabel(t.type) + '</span></div>' +
+    '<button type="button" class="k-title" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(t.title) + '</bdi></button>' +
+    (showBar ? '<div class="k-progress"><div><small>التقدّم</small><small dir="ltr">' + pct + '%</small></div><span class="k-bar"><i style="width:' + pct + '%"></i></span></div>' : '') +
+    '<div class="k-foot"><span class="k-due">' + icon(p.hasDate ? 'calendar' : 'clock') +
+    (p.hasDate ? esc(fullDate(p.day)) : 'بدون موعد') + '</span>' +
+    '<div class="k-acts">' + moves.map(([st, lbl]) =>
+      '<button type="button" class="k-mini-btn" data-act="setStatus" data-v="' + esc(t.id + '|' + st) + '">' + lbl + '</button>'
+    ).join('') + '</div></div></article>';
+}
+
+function kanbanBoardHTML(tasks) {
+  const cols = [
+    ['todo', 'قيد الانتظار', tasks.filter((t) => !isDone(t) && !isInProgress(t)), 'dot-todo'],
+    ['in_progress', 'قيد التنفيذ', tasks.filter((t) => isInProgress(t)), 'dot-prog'],
+    ['done', 'مكتملة', tasks.filter((t) => isDone(t)), 'dot-done']
+  ];
+  return '<div class="kanban-grid" role="region" aria-label="لوحة المهام">' + cols.map(([st, label, list, dotCls]) =>
+    '<section class="kanban-col" data-drop-status="' + st + '" aria-label="' + label + '">' +
+    '<div class="kanban-col-head"><h3><i class="k-dot ' + dotCls + '"></i>' + label + '<span class="count">' + list.length + '</span></h3>' +
+    (st === 'todo' ? ib('new', 'plus', 'إضافة مهمة') : '') + '</div>' +
+    '<div class="kanban-list">' +
+    (list.length ? list.map(kanbanCardHTML).join('') : '<div class="kanban-empty">اسحب مهمة إلى هنا أو أضف جديدة</div>') +
+    '</div></section>'
+  ).join('') + '</div>';
 }
 
 function agenda() {
@@ -777,6 +972,14 @@ function agenda() {
     return toolbar() + '<div class="empty">' + icon('alert') + '<h2>تعذّر الاتصال بالخادم المحلي</h2><p class="quiet">' + esc(loadErrorMsg) + '</p>' + btn('retry', 'إعادة المحاولة', 'reset', 'primary') + '</div>';
   }
 
+  let html = reviewBannerHTML() + dateStripHTML() + (tabState === 'active' ? finalsCountdownHTML() : '') + toolbar();
+  if (viewMode === 'board') {
+    const boardTasks = semesterDeliverables()
+      .filter((t) => matches(t) && (!chosen || taskLocalParts(t).day === chosen))
+      .sort(byTime);
+    return html + kanbanBoardHTML(boardTasks);
+  }
+
   let ts = semesterDeliverables().filter((t) => {
     if (!matches(t) || isDone(t) !== (tabState === 'done')) return false;
     if (chosen && taskLocalParts(t).day !== chosen) return false;
@@ -785,7 +988,6 @@ function agenda() {
 
   if (sort === 'reverse' || (tabState === 'done' && sort === 'time')) ts.reverse();
 
-  let html = (tabState === 'active' ? finalsCountdownHTML() : '') + toolbar();
   if (!ts.length) {
     const filtered = hasFilter();
     const completed = tabState === 'done';
@@ -874,6 +1076,86 @@ function agenda() {
   return html;
 }
 
+function reviewBannerHTML() {
+  const items = Array.isArray(dbState.reviewInbox) ? dbState.reviewInbox : [];
+  if (!items.length) return '';
+  const schedCnt = items.filter((x) => x.kind === 'exam_schedule').length;
+  return '<section class="review-banner" aria-label="صندوق المراجعة الذكي">' +
+    '<div class="rb-copy"><strong>صندوق المراجعة الذكي (' + items.length + ')</strong>' +
+    '<p>' + (schedCnt ? ('تم اكتشاف ' + schedCnt + ' جدول امتحانات PDF + ') : '') + 'عناصر تحتاج تأكيدك السريع قبل إضافتها للجدول.</p></div>' +
+    '<div class="rb-acts">' + btn('reviewInbox', 'فتح الصندوق', 'eye', 'primary') +
+    (items.length > 1 ? btn('approveAllReview', 'اعتماد الكل', 'check', 'control') : '') + '</div></section>';
+}
+
+function reviewInboxDialog() {
+  const items = Array.isArray(dbState.reviewInbox) ? dbState.reviewInbox : [];
+  const courses = semesterCourses();
+  if (!items.length) {
+    show('reviewInbox', 'صندوق المراجعة الذكي', '<div class="empty">' + icon('check') + '<h3>كل شيء مراجَع ونظيف!</h3><p class="quiet">أي رسائل غير واضحة أو جداول امتحانات PDF مكتشفة تلقائياً ستظهر هنا.</p></div>');
+    return;
+  }
+  const cards = items.map((r) => {
+    if (r.kind === 'exam_schedule') {
+      const exs = Array.isArray(r.exams) ? r.exams : [];
+      return '<article class="review-card" data-rev-id="' + esc(r.id) + '">' +
+        '<div class="between" style="flex-wrap:wrap;gap:6px"><strong>' + icon('calendar') + ' ' + esc(r.title || 'جدول امتحانات مكتشف') + '</strong>' +
+        '<span class="ver-badge-ok" style="font-size:.75rem">' + exs.length + ' امتحان</span></div>' +
+        '<ul class="quiet" style="margin:6px 0;padding-inline-start:18px;font-size:.82rem;line-height:1.6">' +
+        exs.slice(0, 6).map((e) => '<li><bdi>' + esc(e.title || e.courseName || '') + '</bdi> — <span dir="ltr">' + esc(e.date || '') + ' ' + esc(e.startTime || '') + '</span>' + (e.room ? ' (' + esc(e.room) + ')' : '') + '</li>').join('') +
+        (exs.length > 6 ? '<li>و ' + (exs.length - 6) + ' امتحانات أخرى...</li>' : '') + '</ul>' +
+        '<div class="actions" style="flex-wrap:wrap">' +
+        btn('approveReview', 'اعتماد الجدول بضغطة ✓', 'check', 'primary', r.id) +
+        (r.fileId ? btn('previewLocal', 'معاينة الـ PDF', 'eye', 'control', r.fileId) : '') +
+        btn('dismissReview', 'تجاهل', 'close', 'control', r.id) +
+        '</div></article>';
+    }
+    const dayVal = r.dueAt ? String(r.dueAt).slice(0, 10) : '';
+    return '<article class="review-card" data-rev-id="' + esc(r.id) + '">' +
+      '<div class="between" style="flex-wrap:wrap;gap:6px"><strong><bdi>' + esc(r.title || '') + '</bdi></strong>' +
+      '<span class="quiet" style="font-size:.75rem">' + esc(r.sourceName || r.sourceType || '') + ' · ثقة ' + Math.round(Number(r.confidence || 0.6) * 100) + '%</span></div>' +
+      (r.notes ? '<p class="quiet" style="font-size:.82rem;line-height:1.5;margin:4px 0">' + esc(String(r.notes).slice(0, 220)) + '</p>' : '') +
+      '<div class="review-grid">' +
+      '<label>المادة<select class="rv-crs"><option value="">— عام —</option>' +
+      courses.map((c) => '<option value="' + esc(c.id) + '"' + (c.id === r.courseId ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('') +
+      '</select></label>' +
+      '<label>الموعد (اختياري)<input type="date" class="rv-date" value="' + esc(dayVal) + '"></label>' +
+      '</div>' +
+      '<div class="actions">' +
+      btn('approveReview', 'اعتماد وإضافة', 'check', 'primary', r.id) +
+      btn('dismissReview', 'تجاهل', 'close', 'control', r.id) +
+      '</div></article>';
+  }).join('');
+  show('reviewInbox', 'صندوق المراجعة الذكي (' + items.length + ')',
+    (items.length > 1 ? '<div class="actions" style="margin-bottom:10px">' + btn('approveAllReview', 'اعتماد الكل (' + items.length + ')', 'check', 'primary') + '</div>' : '') +
+    '<div class="secondary">' + cards + '</div>'
+  );
+  dlg.className = 'preview-modal';
+}
+
+function pdfLibraryBarHTML() {
+  const resHtml = Array.isArray(pdfSearchResults)
+    ? (pdfSearchResults.length
+      ? '<div class="pdf-search-results">' + pdfSearchResults.map((h) =>
+          '<div class="pdf-hit"><div class="between" style="gap:8px;flex-wrap:wrap">' +
+          '<strong><bdi>' + esc(h.originalName) + '</bdi></strong>' +
+          '<span class="quiet" style="font-size:.76rem">' + esc(h.courseName || '') + (h.pageCount ? (' · ' + h.pageCount + ' ص') : '') + '</span></div>' +
+          '<p class="quiet">' + esc(h.snippet || '') + '</p>' +
+          '<div class="actions">' + btn('previewLocal', 'معاينة', 'eye', 'control', h.fileId) + btn('openFile', 'فتح الملف', 'external', 'control', h.fileId) + '</div></div>'
+        ).join('') + '</div>'
+      : '<div class="pdf-search-results"><p class="quiet">لا توجد نتائج مطابقة داخل ملفات الـ PDF المفهرسة.</p></div>')
+    : '';
+  return '<section class="panel pdf-lib-bar" aria-label="مكتبة الـ PDF المحلية">' +
+    '<form id="pdfSearchForm" class="pdf-search-form">' +
+    '<input id="pdfContentSearchInput" name="q" dir="auto" value="' + esc(pdfSearchQuery) + '" placeholder="بحث داخل محتوى ملفات الـ PDF...">' +
+    '<button type="submit" class="primary">' + icon('search') + 'بحث</button>' +
+    (pdfSearchResults !== null ? btn('clearPdfSearch', 'مسح', 'close', 'control') : '') +
+    '</form>' +
+    '<div class="pdf-lib-actions">' +
+    btn('openPdfFolder', 'فتح مجلد الـ PDF', 'external', 'control') +
+    btn('rescanPdfFolder', 'فحص المجلد', 'reset', 'control') +
+    '</div>' + resHtml + '</section>';
+}
+
 function finalsCountdownHTML() {
   const exams = semesterDeliverables()
     .filter((t) => !isDone(t) && t.type === 'exam' && taskLocalParts(t).hasDate && taskLocalParts(t).day >= today())
@@ -960,11 +1242,15 @@ function materialCardHTML(t, badgeOverride = '') {
           ? '<button type="button" class="preview-btn" data-act="previewModal" data-v="' + esc(t.id + '|' + a.id) + '">' + icon('eye') + 'معاينة</button>'
           : '';
         if (a.localFileId) {
+          const st = dbState.pdfStats && dbState.pdfStats[a.localFileId];
+          const badgeTxt = st ? ('محمّل محلياً ✓' + (st.pageCount ? (' · ' + st.pageCount + ' صفحة') : '')) : '';
           return pvBtn + '<button type="button" class="mat-file-pill" data-act="openFile" data-v="' + esc(a.localFileId) + '">' +
-            icon('download') + '<bdi>' + esc(a.name) + '</bdi></button>';
+            icon('download') + '<bdi>' + esc(a.name) + '</bdi></button>' +
+            (badgeTxt ? '<span class="pdf-local-badge">' + esc(badgeTxt) + '</span>' : '');
         }
-        const href = a.originalUrl || (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
-        const isDirectDl = Boolean(a.originalUrl && /download\.aspx|sharepoint\.com/i.test(a.originalUrl));
+        const safeOrigUrl = safeHttpUrl(a.originalUrl);
+        const href = safeOrigUrl || (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
+        const isDirectDl = Boolean(safeOrigUrl && /download\.aspx|sharepoint\.com/i.test(safeOrigUrl));
         const linkPill = href
           ? '<a class="mat-file-pill" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer" title="' + (isDirectDl ? 'تحميل مباشر من Teams / SharePoint' : 'فتح في Teams') + '">' +
             icon(isDirectDl ? 'download' : 'clip') + '<bdi>' + esc(a.name) + '</bdi></a>'
@@ -1002,9 +1288,9 @@ function materialsView() {
   const allMats = semesterMaterials().filter((t) => (!courseFilter || t.courseId === courseFilter) && (!search || matches(t)));
   const revCount = allMats.filter((t) => t.reviewed).length;
   const revPct = allMats.length ? Math.round((revCount / allMats.length) * 100) : 0;
-  const revBar = allMats.length
+  const revBar = pdfLibraryBarHTML() + (allMats.length
     ? '<div class="panel rev-progress"><div class="between"><span>تقدّم المراجعة للفاينال</span><strong>' + revCount + ' / ' + allMats.length + ' (' + revPct + '%)</strong></div><div class="bar-bg"><div class="bar-fill" style="width:' + revPct + '%"></div></div></div>'
-    : '';
+    : '');
   const tabsBar = revBar + '<div class="tabbar"><div class="tabs">' +
     MATERIAL_KINDS.map((mk) => {
       const cnt = mk.key === 'all' ? allMats.length : allMats.filter((t) => materialKind(t) === mk.key).length;
@@ -1135,7 +1421,7 @@ function waCardHTML(t) {
           return pvBtn + '<a class="mat-file-pill" href="' + esc(apiDirectUrl('/api/files/' + encodeURIComponent(a.localFileId) + '?download=1')) + '" download="' + esc(a.name) + '">' +
             icon('download') + '<bdi>' + esc(a.name) + '</bdi></a>';
         }
-        const href = a.originalUrl || '';
+        const href = safeHttpUrl(a.originalUrl);
         return pvBtn + (href
           ? '<a class="mat-file-pill" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' + icon('download') + '<bdi>' + esc(a.name) + '</bdi></a>'
           : '<span class="mat-file-pill">' + icon('clip') + '<bdi>' + esc(a.name) + '</bdi></span>');
@@ -1231,7 +1517,7 @@ function render(top = false) {
         : screen === 'whatsapp'
           ? whatsappView()
           : agenda());
-  if (before && actionName && !before.isConnected && ['tab', 'prev', 'next', 'now', 'fold', 'course', 'done', 'matKind', 'gradeKind', 'waCat', 'waGroup'].includes(actionName)) {
+  if (before && actionName && !before.isConnected && ['tab', 'prev', 'next', 'now', 'fold', 'course', 'done', 'matKind', 'gradeKind', 'waCat', 'waGroup', 'viewMode', 'pickMonth', 'day'].includes(actionName)) {
     $$('[data-act]').find((node) => node.dataset.act === actionName && node.dataset.v === actionValue && node.getClientRects().length)?.focus({ preventScroll: true });
   }
   if (top) window.scrollTo({ top: 0 });
@@ -1454,10 +1740,11 @@ function showDetail(t) {
   const filesHTML = '<div class="secondary"><div class="between"><h3>المرفقات والملفات</h3>' +
     '<label class="upload-label">' + icon('clip') + 'إرفاق ملف<input type="file" id="attachFileInput" data-task="' + esc(t.id) + '"></label></div>' +
     (atts.length ? atts.map((a) => {
-      const hasUrl = Boolean(a.originalUrl);
-      const isDirectDl = hasUrl && /download\.aspx|sharepoint\.com/i.test(a.originalUrl);
-      const isTeamsLink = hasUrl && /teams\.(microsoft|cloud\.microsoft|live)\.com/i.test(a.originalUrl);
-      const openHref = hasUrl ? a.originalUrl : (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
+      const safeOrigUrl = safeHttpUrl(a.originalUrl);
+      const hasUrl = Boolean(safeOrigUrl);
+      const isDirectDl = hasUrl && /download\.aspx|sharepoint\.com/i.test(safeOrigUrl);
+      const isTeamsLink = hasUrl && /teams\.(microsoft|cloud\.microsoft|live)\.com/i.test(safeOrigUrl);
+      const openHref = hasUrl ? safeOrigUrl : (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
       const linkLabel = isDirectDl ? 'تحميل من Teams' : (isTeamsLink || !hasUrl ? 'فتح في Teams' : 'فتح الرابط');
       const canPv = Boolean(buildAttachmentPreview(a));
       return '<div class="file-row"><div class="file-row-left">' + icon(isDirectDl ? 'download' : 'clip') + '<bdi>' + esc(a.name) + '</bdi></div><div class="file-row-acts">' +
@@ -1631,7 +1918,10 @@ async function completeTask(t) {
     const res = await api(`/api/tasks/${t.id}/update`, 'POST', { status: nextStatus });
     Object.assign(t, res.task);
     render();
-    if (nextStatus === 'done') playChime();
+    if (nextStatus === 'done') {
+      playChime();
+      celebrateBadge('أحسنت! تم إنجاز المهمة', t.title);
+    }
     toast(nextStatus === 'done' ? 'تم إكمال المهمة' : 'عادت المهمة إلى الجدول', async () => {
       try {
         const rev = await api(`/api/tasks/${t.id}/update`, 'POST', { status: prevStatus });
@@ -1646,6 +1936,46 @@ async function completeTask(t) {
     t.status = prevStatus;
     render();
     toast('فشل حفظ التغيير: ' + err.message);
+  }
+}
+
+async function setTaskStatus(taskId, nextStatus) {
+  if (!['todo', 'in_progress', 'done'].includes(nextStatus)) return;
+  const target = byId(taskId);
+  if (!target || target.status === nextStatus) return;
+  const prevStatus = target.status || 'todo';
+  const seq = (taskStatusSeq.get(target.id) || 0) + 1;
+  taskStatusSeq.set(target.id, seq);
+  target.status = nextStatus;
+  render();
+  try {
+    const res = await api(`/api/tasks/${encodeURIComponent(target.id)}/update`, 'POST', { status: nextStatus });
+    if (taskStatusSeq.get(target.id) !== seq) return;
+    Object.assign(target, res.task);
+    if (nextStatus === 'done' && focusSession?.id === target.id) {
+      try { await setSession(null); } catch {}
+    }
+    render();
+    if (nextStatus === 'done') {
+      playChime();
+      celebrateBadge('رائع! مهمة جديدة مكتملة', target.title);
+      toast('تم إكمال المهمة', async () => {
+        try {
+          const rev = await api(`/api/tasks/${encodeURIComponent(target.id)}/update`, 'POST', { status: prevStatus });
+          Object.assign(target, rev.task);
+          render();
+        } catch {
+          toast('تعذّر التراجع عن التغيير');
+        }
+      });
+    } else if (nextStatus === 'in_progress') {
+      toast('تم نقل المهمة إلى «قيد التنفيذ»');
+    }
+  } catch (err) {
+    if (taskStatusSeq.get(target.id) !== seq) return;
+    target.status = prevStatus;
+    render();
+    toast('تعذّر تحديث حالة المهمة: ' + err.message);
   }
 }
 
@@ -2286,6 +2616,15 @@ function settingsDialog(tabOverride) {
       '</div>' +
 
       '<div class="panel secondary">' +
+      '<h3 class="settings-section-head">مكتبة الـ PDF والتحميل التلقائي</h3>' +
+      '<form id="pdfLibrarySettingsForm" class="secondary">' +
+      '<label style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" name="autoDownloadPdfs"' + (s.autoDownloadPdfs !== false ? ' checked' : '') + '> تحميل ملفات الـ PDF تلقائياً في الخلفية</label>' +
+      '<label>مجلد حفظ ملفات الـ PDF المنظّم حسب المادة<input name="pdfLibraryDir" dir="ltr" value="' + esc(s.pdfLibraryDir || '') + '" placeholder="' + esc(sys.defaultPdfLibraryDir || '') + '"></label>' +
+      '<label>الحد الأقصى لحجم الملف للتحميل التلقائي (MB)<input name="maxAutoPdfMb" type="number" min="1" max="50" value="' + esc(s.maxAutoPdfMb ?? 25) + '"></label>' +
+      '<div class="actions"><button type="submit" class="primary">' + icon('check') + 'حفظ إعدادات المكتبة</button>' + btn('openPdfFolder', 'فتح مجلد الـ PDF', 'external', 'control') + '</div>' +
+      '</form></div>' +
+
+      '<div class="panel secondary">' +
       '<h3 class="settings-section-head">الذكاء الاصطناعي (Gemini) وبوت تليجرام (اختياري)</h3>' +
       '<form id="integrationsForm" class="secondary">' +
       '<label>Gemini API Key (اختياري للاستخراج الأذكى)<input name="geminiApiKey" type="password" dir="ltr" value="" placeholder="' + (s.hasGeminiApiKey ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : 'AIzaSy...') + '"></label>' +
@@ -2417,6 +2756,64 @@ async function action(a, v) {
       waCatFilter = v || 'all';
       render();
       break;
+    case 'reviewInbox':
+      reviewInboxDialog();
+      break;
+    case 'approveReview': {
+      const card = document.querySelector('.review-card[data-rev-id="' + CSS.escape(v) + '"]');
+      const payload = {};
+      if (card) {
+        const crsSel = card.querySelector('.rv-crs');
+        const dateInp = card.querySelector('.rv-date');
+        if (crsSel) payload.courseId = crsSel.value;
+        if (dateInp) payload.dueAt = dateInp.value ? new Date(dateInp.value + 'T23:59').toISOString() : '';
+      }
+      try {
+        await api('/api/review-inbox/' + encodeURIComponent(v) + '/approve', 'POST', payload);
+        await syncFromServer();
+        render();
+        reviewInboxDialog();
+        toast('تم الاعتماد والإضافة للجدول ✓');
+      } catch (err) { toast(err.message); }
+      break;
+    }
+    case 'dismissReview':
+      try {
+        await api('/api/review-inbox/' + encodeURIComponent(v) + '/dismiss', 'POST', {});
+        await syncFromServer();
+        render();
+        reviewInboxDialog();
+        toast('تم تجاهل العنصر');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'approveAllReview':
+      try {
+        const res = await api('/api/review-inbox/approve-all', 'POST', {});
+        await syncFromServer();
+        close();
+        render();
+        toast('تم اعتماد ' + (res.approvedCount || 0) + ' عناصر ✓');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'openPdfFolder':
+      try {
+        await api('/api/pdfs/open-folder', 'POST', {});
+        toast('تم فتح مجلد مكتبة الـ PDF');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'rescanPdfFolder':
+      try {
+        const res = await api('/api/pdfs/rescan-folder', 'POST', {});
+        await syncFromServer();
+        render();
+        toast('تم فحص المجلد: فهرسة ' + (res.indexedCount || 0) + ' ملف جديد' + (res.schedulesQueued ? (' · واكتشاف ' + res.schedulesQueued + ' جدول امتحانات!') : ''));
+      } catch (err) { toast(err.message); }
+      break;
+    case 'clearPdfSearch':
+      pdfSearchQuery = '';
+      pdfSearchResults = null;
+      render();
+      break;
     case 'reminderRules':
       reminderRulesDialog(false);
       break;
@@ -2459,7 +2856,7 @@ async function action(a, v) {
     case 'day':
       chosen = v === chosen ? '' : v;
       month = mon(v);
-      go();
+      render();
       break;
     case 'courses':
       coursesDialog();
@@ -2986,6 +3383,73 @@ async function action(a, v) {
     case 'edit':
       showEdit(t);
       break;
+    case 'viewMode':
+      viewMode = v === 'board' ? 'board' : 'list';
+      try { localStorage.setItem('msr.desktop.viewMode', viewMode); } catch {}
+      render();
+      break;
+    case 'setStatus': {
+      const raw = String(v || '');
+      const sep = raw.lastIndexOf('|');
+      if (sep > 0) await setTaskStatus(raw.slice(0, sep), raw.slice(sep + 1));
+      break;
+    }
+    case 'pickMonth':
+      month = new Date(month.getFullYear(), Math.max(0, Math.min(11, Number(v) || 0)), 1, 12);
+      render();
+      break;
+    case 'markAllDone': {
+      if (viewMode !== 'board' && tabState !== 'active') break;
+      const targets = semesterDeliverables().filter((x) => !isDone(x) && matches(x) && (!chosen || taskLocalParts(x).day === chosen));
+      if (!targets.length) break;
+      const prevMap = targets.map((x) => [x, x.status || 'todo']);
+      for (const x of targets) x.status = 'done';
+      render();
+      const results = await Promise.allSettled(
+        targets.map((x) => api(`/api/tasks/${encodeURIComponent(x.id)}/update`, 'POST', { status: 'done' }))
+      );
+      const succeeded = [];
+      let failCount = 0;
+      results.forEach((r, idx) => {
+        const [item, ps] = prevMap[idx];
+        if (r.status === 'fulfilled') {
+          Object.assign(item, r.value.task);
+          succeeded.push([item, ps]);
+        } else {
+          item.status = ps;
+          failCount++;
+        }
+      });
+      if (focusSession && succeeded.some(([item]) => item.id === focusSession.id)) {
+        try { await setSession(null); } catch {}
+      }
+      render();
+      if (succeeded.length) {
+        playChime();
+        celebrateBadge('إنجاز ممتاز!', 'تم إكمال ' + succeeded.length + ' مهمة');
+        toast(
+          failCount ? ('تم إكمال ' + succeeded.length + ' مهمة وفشل ' + failCount) : ('تم إكمال ' + succeeded.length + ' مهمة'),
+          async () => {
+            const revRes = await Promise.allSettled(
+              succeeded.map(([x, ps]) => api(`/api/tasks/${encodeURIComponent(x.id)}/update`, 'POST', { status: ps }))
+            );
+            revRes.forEach((rr, idx) => {
+              if (rr.status === 'fulfilled') Object.assign(succeeded[idx][0], rr.value.task);
+            });
+            render();
+          }
+        );
+      } else if (failCount) {
+        toast('تعذّر إكمال المهام المحددة');
+      }
+      break;
+    }
+    case 'dismissCelebrate': {
+      clearTimeout(celebrateTimer);
+      const cb = $('#celebrate');
+      if (cb) { cb.classList.remove('show'); cb.hidden = true; }
+      break;
+    }
     case 'done':
       if (t) await completeTask(t);
       break;
@@ -3342,6 +3806,49 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+document.addEventListener('dragstart', (e) => {
+  const srcEl = e.target instanceof Element ? e.target : e.target?.parentElement;
+  const card = srcEl?.closest?.('.kanban-card[data-task-id]');
+  if (!card) return;
+  draggingTaskId = card.dataset.taskId || '';
+  card.classList.add('dragging');
+  if (e.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', draggingTaskId);
+  }
+});
+
+document.addEventListener('dragover', (e) => {
+  const col = e.target?.closest?.('.kanban-col[data-drop-status]');
+  if (!col || !draggingTaskId) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+  $$('.kanban-col.drag-over').forEach((el) => { if (el !== col) el.classList.remove('drag-over'); });
+  col.classList.add('drag-over');
+});
+
+document.addEventListener('dragleave', (e) => {
+  const col = e.target?.closest?.('.kanban-col[data-drop-status]');
+  if (col && !col.contains(e.relatedTarget)) col.classList.remove('drag-over');
+});
+
+document.addEventListener('drop', (e) => {
+  const col = e.target?.closest?.('.kanban-col[data-drop-status]');
+  if (!col || !draggingTaskId) return;
+  e.preventDefault();
+  const nextStatus = col.dataset.dropStatus || '';
+  const tid = draggingTaskId;
+  col.classList.remove('drag-over');
+  draggingTaskId = '';
+  if (tid && nextStatus) void setTaskStatus(tid, nextStatus).catch(() => {});
+});
+
+document.addEventListener('dragend', () => {
+  draggingTaskId = '';
+  $$('.kanban-card.dragging').forEach((el) => el.classList.remove('dragging'));
+  $$('.kanban-col.drag-over').forEach((el) => el.classList.remove('drag-over'));
+});
+
 document.addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = e.target;
@@ -3524,6 +4031,29 @@ document.addEventListener('submit', async (e) => {
       await syncFromServer();
       cloudSyncDialog();
       toast('تم حفظ إعدادات Firebase وتحديث مجلد الموبايل تلقائياً ✓ اضغط الآن تسجيل الدخول بجوجل');
+    } catch (err) { toast('فشل الحفظ: ' + err.message); }
+  } else if (f.id === 'pdfSearchForm') {
+    const q = String(fd.get('q') || '').trim();
+    pdfSearchQuery = q;
+    if (q.length < 2) {
+      pdfSearchResults = null;
+      render();
+      return;
+    }
+    try {
+      const res = await api('/api/pdfs/search?q=' + encodeURIComponent(q));
+      pdfSearchResults = Array.isArray(res.results) ? res.results : [];
+      render();
+    } catch (err) { toast('تعذر البحث داخل الـ PDF: ' + err.message); }
+  } else if (f.id === 'pdfLibrarySettingsForm') {
+    const autoDownloadPdfs = f.querySelector('[name="autoDownloadPdfs"]')?.checked !== false;
+    const pdfLibraryDir = String(fd.get('pdfLibraryDir') || '').trim();
+    const maxAutoPdfMb = Math.max(1, Math.min(50, Number(fd.get('maxAutoPdfMb') || 25) || 25));
+    try {
+      await api('/api/settings', 'POST', { autoDownloadPdfs, pdfLibraryDir, maxAutoPdfMb });
+      await syncFromServer();
+      settingsDialog('sync');
+      toast('تم حفظ إعدادات مكتبة الـ PDF ✓');
     } catch (err) { toast('فشل الحفظ: ' + err.message); }
   } else if (f.id === 'integrationsForm') {
     const geminiApiKey = String(fd.get('geminiApiKey') || '').trim();

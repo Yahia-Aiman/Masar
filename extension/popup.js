@@ -12,6 +12,10 @@ const selectNoneBtn = $('selectNoneBtn');
 const manualCourseInput = $('manualCourseInput');
 const addCourseBtn = $('addCourseBtn');
 const saveCoursesBtn = $('saveCoursesBtn');
+const smartAllBtn = $('smartAllBtn');
+const pdfBadge = $('pdfBadge');
+const reviewPreviewBar = $('reviewPreviewBar');
+const syncLogBox = $('syncLogBox');
 const sweepPostsBtn = $('sweepPostsBtn');
 const scanOpenPostsBtn = $('scanOpenPostsBtn');
 const sweepSharedBtn = $('sweepSharedBtn');
@@ -217,10 +221,15 @@ chrome.runtime.sendMessage({ type: 'MASAR_GET_CONFIG' }, (cfg) => {
   if (cfg.desktopOnline) {
     connPill.className = 'conn-pill ok';
     connPill.innerHTML = '<i class="dot"></i><span>متصل بمسار ✓</span>';
+    if (pdfBadge) pdfBadge.textContent = (cfg.pdfCount || 0) + ' PDF';
+    if (reviewPreviewBar && Number(cfg.reviewPendingCount || 0) > 0) {
+      reviewPreviewBar.style.display = 'block';
+      reviewPreviewBar.textContent = 'صندوق المراجعة: ' + cfg.reviewPendingCount + ' عنصر بانتظار اعتمادك في مسار.';
+    }
     const { confirmed, excluded } = getSplitCourses();
     setStatus(
       confirmed.length
-        ? ('متصل ببرنامج مسار ✓\n• مواد مفعّلة للسحب: ' + confirmed.length + (excluded.length ? ' · مستبعدة: ' + excluded.length : '') + '\nيمكنك تعديلها أو استبعاد أي مادة من زر «تعديل / استبعاد المواد».')
+        ? ('متصل ببرنامج مسار v4.0 ✓\n• مواد مفعّلة للسحب: ' + confirmed.length + (excluded.length ? ' · مستبعدة: ' + excluded.length : '') + '\n• مكتبة PDF: ' + (cfg.pdfCount || 0) + ' ملف')
         : 'متصل ببرنامج مسار ✓\nابدأ بالخطوة 1 لتحديد موادك من Teams.',
       'ok'
     );
@@ -228,6 +237,22 @@ chrome.runtime.sendMessage({ type: 'MASAR_GET_CONFIG' }, (cfg) => {
     connPill.className = 'conn-pill err';
     connPill.innerHTML = '<i class="dot"></i><span>مسار غير مفتوح</span>';
     setStatus('افتح برنامج Masar.exe على جهازك أولاً ثم أعد فتح الإضافة.', 'err');
+  }
+  if (syncLogBox && Array.isArray(cfg.syncLog) && cfg.syncLog.length > 0) {
+    syncLogBox.innerHTML = cfg.syncLog.slice(0, 30).map((ev) => {
+      const t = ev.ts ? new Date(ev.ts).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' }) : '';
+      const row = document.createElement('div');
+      row.textContent = '[' + t + '] ' + (ev.title || '') + (ev.detail ? ' — ' + ev.detail : '');
+      return row.outerHTML;
+    }).join('');
+  }
+  if (smartAllBtn) {
+    smartAllBtn.addEventListener('click', async () => {
+      if (typeof runSweepPosts === 'function' && typeof runSweepShared === 'function') {
+        await runSweepPosts();
+        if (!stopRequested) await runSweepShared();
+      }
+    });
   }
 });
 
@@ -1115,7 +1140,7 @@ scanOpenPostsBtn.addEventListener('click', async () => {
   finally { setProgress(false); setBusy(false); }
 });
 
-sweepPostsBtn.addEventListener('click', async () => {
+async function runSweepPosts() {
   setBusy(true);
   stopRequested = false;
   try {
@@ -1166,7 +1191,8 @@ sweepPostsBtn.addEventListener('click', async () => {
     );
   } catch (e) { setStatus('خطأ: ' + (e.message || e), 'err'); }
   finally { setProgress(false); setBusy(false); }
-});
+}
+sweepPostsBtn.addEventListener('click', () => { void runSweepPosts(); });
 
 // =========================================================
 // STEP 3: SYNC SHARED FILES (ALL COURSES OR CURRENT)
@@ -1206,7 +1232,7 @@ scanOpenSharedBtn.addEventListener('click', async () => {
   finally { setProgress(false); setBusy(false); }
 });
 
-sweepSharedBtn.addEventListener('click', async () => {
+async function runSweepShared() {
   setBusy(true);
   stopRequested = false;
   try {
@@ -1289,4 +1315,5 @@ sweepSharedBtn.addEventListener('click', async () => {
     );
   } catch (e) { setStatus('خطأ: ' + (e.message || e), 'err'); }
   finally { setProgress(false); setBusy(false); }
-});
+}
+sweepSharedBtn.addEventListener('click', () => { void runSweepShared(); });

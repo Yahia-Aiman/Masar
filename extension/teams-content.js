@@ -1,4 +1,127 @@
-// Passive Automatic Background Watcher for Microsoft Teams & SharePoint v3.0
+// Passive Automatic Background Watcher & Clipper for Microsoft Teams & SharePoint v4.0
+const capturedNetItems = { messages: [], assignments: [], calendar: [], channelUrl: '' };
+
+function isAllowedPdfFetchUrl(u) {
+  try {
+    const p = new URL(String(u || '').trim());
+    if (p.protocol !== 'https:') return false;
+    const h = p.hostname.toLowerCase();
+    return (
+      h === 'sharepoint.com' || h.endsWith('.sharepoint.com')
+      || h === 'sharepoint-df.com' || h.endsWith('.sharepoint-df.com')
+      || h === 'teams.microsoft.com' || h.endsWith('.teams.microsoft.com')
+      || h === 'teams.cloud.microsoft' || h === 'teams.live.com'
+      || h === 'assignments.onenote.com'
+      || h === 'drive.google.com' || h === 'docs.google.com' || h.endsWith('.googleusercontent.com')
+      || h === 'onedrive.live.com' || h === '1drv.ms'
+    );
+  } catch {
+    return false;
+  }
+}
+
+window.addEventListener('message', (e) => {
+  if (e.source !== window || e.origin !== location.origin || !e.data || !e.data.__masarTeamsNet) return;
+  const kind = e.data.kind;
+  const items = Array.isArray(e.data.items) ? e.data.items : [];
+  if (kind === 'messages' && capturedNetItems.channelUrl && capturedNetItems.channelUrl !== location.href) {
+    capturedNetItems.messages = [];
+  }
+  capturedNetItems.channelUrl = location.href;
+  if (kind && capturedNetItems[kind] && items.length) {
+    capturedNetItems[kind] = [...items, ...capturedNetItems[kind]].slice(0, 40);
+    scheduleTeamsAutoSync();
+  }
+});
+
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg && msg.type === 'MASAR_FETCH_PDF_BYTES' && msg.url) {
+      (async () => {
+        try {
+          const u = String(msg.url || '').trim();
+          if (!isAllowedPdfFetchUrl(u)) { sendResponse({ ok: false }); return; }
+          const candidates = [];
+          if (/sharepoint\.com/i.test(u) && !/download\.aspx/i.test(u)) {
+            try {
+              const p = new URL(u);
+              const ms = p.pathname.match(/^(\/(?:sites|teams)\/[^/]+)/i);
+              if (ms && /\.pdf$/i.test(decodeURIComponent(p.pathname))) {
+                candidates.push(p.origin + ms[1] + '/_layouts/15/download.aspx?SourceUrl=' + encodeURIComponent(decodeURIComponent(p.pathname)));
+              }
+            } catch {}
+          }
+          candidates.push(u);
+          for (const cand of candidates) {
+            const resp = await fetch(cand, { credentials: 'include' });
+            if (!resp.ok) continue;
+            const clLen = Number(resp.headers.get('content-length') || 0);
+            if (clLen > 26214400) continue;
+            const ctype = String(resp.headers.get('content-type') || '').toLowerCase();
+            if (ctype.includes('text/html')) continue;
+            const blob = await resp.blob();
+            if (!blob || blob.size < 400 || blob.size > 26214400) continue;
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            const isPdfMagic = bytes.length >= 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
+            if (!isPdfMagic) continue;
+            let bin = '';
+            for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+            sendResponse({ ok: true, base64Data: btoa(bin), mimeType: 'application/pdf', sizeBytes: blob.size });
+            return;
+          }
+          sendResponse({ ok: false });
+        } catch {
+          sendResponse({ ok: false });
+        }
+      })();
+      return true;
+    }
+  });
+}
+
+function injectTeamsClipBadges() {
+  const host = location.hostname.toLowerCase();
+  if (host.includes('sharepoint.com') || host.includes('sharepoint-df.com')) return;
+  const nodes = document.querySelectorAll('[data-tid="channel-pane-message"], [data-tid="post-message-container"], [data-tid*="assignment"]');
+  nodes.forEach((node) => {
+    if (node.dataset.masarBound) return;
+    if (node.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) return;
+    node.dataset.masarBound = '1';
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = '+ مسار';
+    b.style.cssText = 'position:relative;margin:4px 6px;padding:2px 8px;border-radius:999px;border:1px solid #49549c;background:#202748;color:#d2d9ff;font-size:11px;font-weight:700;cursor:pointer;z-index:5;';
+    b.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const text = (node.innerText || '').trim();
+      if (text.length < 6) return;
+      b.disabled = true;
+      b.textContent = '...';
+      const activeCourse = detectActiveCourseAndPosts().activeCourse || '';
+      const links = Array.from(node.querySelectorAll('a[href]')).map((a) => a.href).filter((h) => h.startsWith('https://')).slice(0, 8);
+      safeSendExtMsg({
+        type: 'MASAR_PUSH_SYNC',
+        sourceType: 'teams',
+        sourceName: activeCourse || 'Microsoft Teams',
+        activeCourse,
+        confirmedCoursesOnly: true,
+        courses: activeCourse ? [activeCourse] : [],
+        items: [{ sourceName: activeCourse, courseGuess: activeCourse, rawText: text.slice(0, 3000), attachmentUrls: links, manualClip: true }],
+        force: true,
+      }, (resp) => {
+        b.disabled = false;
+        b.textContent = (resp && resp.ok) ? '✓ في مسار' : '+ مسار';
+        if (resp && resp.ok) {
+          b.style.background = '#112922';
+          b.style.borderColor = '#205745';
+          b.style.color = '#7de6c3';
+        }
+      });
+    });
+    node.appendChild(b);
+  });
+}
+
 function detectActiveCourseAndPosts() {
   const ignoreRe = /^(general|posts|files|shared|assignments|grades|home page|activity|chat|teams|all teams|calendar|calls|microsoft teams|عامة|المنشورات|الملفات|الواجبات|جميع الفرق)$/i;
   const clean = (s) => String(s || '').trim().replace(/\s+/g, ' ');
@@ -99,6 +222,7 @@ function safeSendExtMsg(payload, cb) {
 
 function scheduleTeamsAutoSync() {
   if (document.hidden) return;
+  injectTeamsClipBadges();
   if (autoTimer) clearTimeout(autoTimer);
   autoTimer = setTimeout(() => {
     if (document.hidden) return;
@@ -108,18 +232,48 @@ function scheduleTeamsAutoSync() {
       const excluded = new Set((Array.isArray(cfg.excludedCourses) ? cfg.excludedCourses : []).map((x) => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase()).filter(Boolean));
       if (!confirmed.length) return;
       const result = detectActiveCourseAndPosts();
-      if (!result.activeCourse || (!result.items.length && !result.sharedFiles.length)) return;
-      const activeLower = result.activeCourse.replace(/\s+/g, ' ').trim().toLowerCase();
-      if (excluded.has(activeLower)) return;
+      if (capturedNetItems.channelUrl && capturedNetItems.channelUrl !== location.href) {
+        capturedNetItems.messages = [];
+        capturedNetItems.channelUrl = location.href;
+      }
+      const activeLower = (result.activeCourse || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      if (activeLower && excluded.has(activeLower)) return;
       const matchedCourse = confirmed.find((c) => {
         const cl = String(c || '').replace(/\s+/g, ' ').trim().toLowerCase();
-        return cl && !excluded.has(cl) && (activeLower.includes(cl) || cl.includes(activeLower));
-      });
-      if (!matchedCourse) return;
+        return cl && !excluded.has(cl) && activeLower && (activeLower.includes(cl) || cl.includes(activeLower));
+      }) || '';
+      const structured = [...capturedNetItems.assignments, ...capturedNetItems.calendar];
+      if (!matchedCourse) {
+        // Never leak channel messages without confirmed course; send only unscoped structured assignments/calendar
+        if (!structured.length) return;
+        capturedNetItems.assignments = [];
+        capturedNetItems.calendar = [];
+        safeSendExtMsg({
+          type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: 'Microsoft Teams', activeCourse: '',
+          channelUrl: location.href, confirmedCoursesOnly: true, courses: [],
+          items: [], structuredItems: structured.map((st) => ({ ...st, courseGuess: st.courseGuess || '' })),
+          sharedFiles: [], pageLinks: [], force: false,
+        });
+        return;
+      }
+      const netMsgItems = capturedNetItems.messages.map((m) => ({
+        externalMessageId: m.externalMessageId || '',
+        lastModifiedAt: m.lastModifiedAt || '',
+        sourceName: matchedCourse,
+        courseGuess: matchedCourse,
+        rawText: (m.postedAt ? '[Posted: ' + m.postedAt + ']\n' : '') + (m.author ? m.author + '\n' : '') + m.body,
+        attachmentMeta: m.attachmentMeta || [],
+        attachmentUrls: (m.attachmentMeta || []).map((x) => x.url).filter(Boolean),
+      }));
+      const mergedItems = [...netMsgItems, ...result.items].slice(0, 30);
+      if (!mergedItems.length && !result.sharedFiles.length && !structured.length) return;
+      capturedNetItems.assignments = [];
+      capturedNetItems.calendar = [];
       safeSendExtMsg({
         type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: matchedCourse, activeCourse: matchedCourse,
         channelUrl: result.channelUrl || location.href, confirmedCoursesOnly: true, courses: [matchedCourse],
-        items: result.items.map((it) => ({ ...it, courseGuess: matchedCourse })),
+        items: mergedItems.map((it) => ({ ...it, courseGuess: matchedCourse })),
+        structuredItems: structured.map((st) => ({ ...st, courseGuess: st.courseGuess || '' })),
         sharedFiles: result.sharedFiles.map((sf) => ({ ...sf, courseGuess: matchedCourse })),
         pageLinks: result.links, force: false,
       });

@@ -165,6 +165,19 @@
     <span id="connPill" class="conn-pill"><i class="dot"></i><span>جاري الفحص</span></span>
   </div>
 
+  <!-- QUICK SMART ALL-IN-ONE SYNC (v4.0) -->
+  <section class="step-card" style="border-color:#3c477d;background:linear-gradient(135deg,#191e36,#151822);">
+    <div class="step-head">
+      <div class="step-title"><span class="num" style="background:#5d69e6;color:#fff;">★</span>مزامنة ذكية شاملة</div>
+      <span id="pdfBadge" class="pill good">0 PDF</span>
+    </div>
+    <p class="desc">يسحب المواعيد + الواجبات + ملفات الـ PDF الناقصة تلقائياً في الخلفية إلى مكتبة مسار.</p>
+    <div class="btn-row single">
+      <button id="smartAllBtn" class="btn-primary">مزامنة ذكية شاملة (المواعيد + الواجبات + تحميل الـ PDF)</button>
+    </div>
+    <div id="reviewPreviewBar" style="display:none;margin-top:7px;padding:6px 9px;border-radius:8px;background:#2b2114;border:1px solid #6b4e1e;color:#ffd082;font-size:11px;"></div>
+  </section>
+
   <!-- STEP 1: Interactive Course Manager -->
   <section class="step-card">
     <div class="step-head">
@@ -238,6 +251,10 @@
     <label class="switch"><input id="autoSync" type="checkbox" checked /> سحب تلقائي في الخلفية عند تصفح Teams وواتساب</label>
   </div>
 
+  <details>
+    <summary>سجل السحب الأخير (آخر 30 عملية)</summary>
+    <div id="syncLogBox" style="max-height:130px;overflow-y:auto;margin-top:6px;font-size:10.5px;color:var(--sub);line-height:1.5;">لا توجد عمليات مسجلة بعد.</div>
+  </details>
   <details>
     <summary>الإعدادات المتقدمة (رابط مسار · جروبات واتساب)</summary>
     <label class="fld" for="appUrl">رابط مسار المحلي</label>

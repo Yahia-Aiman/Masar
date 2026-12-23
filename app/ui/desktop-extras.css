@@ -6,9 +6,11 @@
 }
 html.light{
   color-scheme:light;
-  --bg:#f7f7fc;--rail:#fff;--surface:#fff;--lift:#fbfaff;--hover:#f2edf9;--edge:#e8e3f0;--rule:#e8e3f0;
-  --text:#251d3d;--sub:#554d68;--muted:#635b75;--accent:#5836ac;--brand:#6342bb;--active:#efe8fc;--good:#17694f;--bad:#a92c49;--focus:#f1eaff;
+  --bg:#f6f7fb;--rail:#ffffff;--surface:#ffffff;--lift:#faf9fe;--hover:#f3effb;--edge:#e7e6f2;--rule:#e8e7f2;
+  --text:#221c3a;--sub:#57506d;--muted:#6d6683;--accent:#5638a8;--brand:#6244ba;--active:#f0ebff;--good:#167154;--bad:#b4324c;--focus:#f2eeff;
 }
+html.light .surface,html.light .metric,html.light .agenda-board{box-shadow:0 2px 14px rgba(34,28,58,.045)}
+.surface,.metric,.agenda-board{box-shadow:0 2px 16px rgba(8,6,20,.2)}
 html,#page{overflow-x:clip;min-width:0}
 body{font-family:'IBM Plex Sans Arabic',Inter,system-ui,-apple-system,'Segoe UI',sans-serif;overflow-x:clip}
 [hidden]{display:none!important}
@@ -355,3 +357,159 @@ html.light .settings-cat.active{background:var(--active);color:var(--accent);bor
 .settings-section-head{font-size:.88rem;font-weight:700;color:var(--text);margin:2px 0 4px}
 .settings-pane{display:flex;flex-direction:column;gap:12px}
 @media(max-width:640px){.settings-cat{font-size:.78rem;padding:7px 10px;flex:0 0 auto}}
+
+/* =========================================================
+   Timeline Calendar + TaskLoop Kanban Upgrade (Desktop)
+   ========================================================= */
+.hero-top-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:4px}
+.hero-greet{display:inline-flex;align-items:center;padding:4px 11px;border-radius:999px;background:#ffffff18;color:#f3edff;font-size:.78rem;font-weight:600}
+.hero-eyebrow{display:inline-flex;align-items:center;gap:5px;margin-top:6px;font-size:.78rem;font-weight:600;color:#d9c8ff}
+.hero-eyebrow .ic{width:14px;height:14px}
+.hero-progress{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px}
+.hero-progress-bar{flex:1 1 160px;max-width:260px;height:7px;border-radius:999px;background:#ffffff24;overflow:hidden}
+.hero-progress-fill{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#c5b0ff,#8cead0);transition:width .3s ease}
+.hero-progress-txt{font-size:.82rem;color:#f1ebff;font-weight:600}
+.hero-milestone{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;background:#ffffff20;border:1px solid #ffffff38;color:#fff;font-size:.78rem;font-weight:600}
+.hero-milestone .ic{width:13px;height:13px}
+.metric-hint{display:block;font-size:.74rem;color:var(--muted);margin-top:2px;font-weight:500}
+
+/* Interactive horizontal month + day strip (My Calendar style) */
+.date-strip-wrap{display:flex;flex-direction:column;gap:10px;padding:12px 14px;margin-bottom:14px;border-radius:14px;background:var(--lift);border:1px solid var(--edge);min-width:0;max-width:100%}
+.month-strip-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.month-strip{display:flex;flex-wrap:wrap;gap:4px;flex:1;min-width:0;padding-bottom:2px}
+.month-btn{flex:0 0 auto;padding:4px 9px;border-radius:999px;font-size:.76rem;font-weight:600;color:var(--sub);border:1px solid transparent;min-height:28px}
+.month-btn:hover{background:var(--hover);color:var(--text)}
+.month-btn.active{background:var(--active);color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
+.day-clear-btn{min-height:32px;padding:4px 10px;font-size:.76rem;flex-shrink:0}
+.month-year-pill{flex-shrink:0;padding:3px 9px;border-radius:999px;background:var(--surface);border:1px solid var(--edge);color:var(--sub);font:600 .74rem/1.2 Inter,sans-serif}
+.day-strip{display:flex;gap:6px;overflow-x:auto;scrollbar-width:thin;padding-bottom:4px;min-width:0}
+.day-pill{flex:0 0 auto;min-width:52px;padding:7px 6px;border-radius:12px;border:1px solid var(--edge);background:var(--surface);color:var(--sub);display:flex;flex-direction:column;align-items:center;gap:2px;cursor:pointer;transition:background .14s,border-color .14s,color .14s}
+.day-pill span{font-size:.7rem;font-weight:500}
+.day-pill strong{font:700 .95rem/1.2 Inter,'IBM Plex Sans Arabic',sans-serif;color:var(--text)}
+.day-pill:hover{background:var(--hover);border-color:var(--accent)}
+.day-pill.today{border-color:var(--brand);box-shadow:inset 0 0 0 1px var(--brand)}
+.day-pill.picked{background:var(--brand);border-color:var(--brand);color:#fff}
+.day-pill.picked strong{color:#fff}
+.day-dots{display:flex;gap:3px;min-height:5px;align-items:center;margin-top:2px}
+.day-dots i{width:5px;height:5px;border-radius:50%;background:var(--tint,var(--accent))}
+.day-pill.picked .day-dots i{background:#fff}
+
+/* View Switcher (List / Kanban Board) */
+.agenda-head-acts{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.mark-all-btn{min-height:36px;padding:5px 11px;font-size:.8rem}
+.view-switch{display:inline-flex;align-items:center;padding:3px;border-radius:11px;background:var(--bg);border:1px solid var(--edge);gap:2px}
+.view-switch button{display:inline-flex;align-items:center;gap:5px;min-height:34px;padding:4px 12px;border-radius:8px;font-size:.82rem;font-weight:600;color:var(--sub)}
+.view-switch button .ic{width:15px;height:15px}
+.view-switch button.active{background:var(--surface);color:var(--accent);box-shadow:0 1px 4px rgba(0,0,0,.16)}
+.board-meta{display:flex;align-items:center;gap:8px;font-size:.9rem}
+
+/* List view accent strip & status pill */
+.task{border-inline-start:4px solid var(--tint,var(--accent))}
+.status-pill.in-progress{display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;font-size:.74rem;font-weight:600;background:#2f2414;color:#ffcb7d;border:1px solid #6b4e22}
+html.light .status-pill.in-progress{background:#fff3df;color:#8a5308;border-color:#f0cf99}
+
+/* 3-Column Kanban Board (TaskLoop style) */
+.kanban-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:14px;align-items:start}
+@media(max-width:920px){.kanban-grid{grid-template-columns:minmax(0,1fr)}}
+.kanban-col{background:var(--lift);border:1px solid var(--edge);border-radius:15px;padding:12px;min-width:0;display:flex;flex-direction:column;gap:10px;transition:border-color .15s,background .15s}
+.kanban-col.drag-over{border-color:var(--accent);background:var(--active);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 30%,transparent)}
+.kanban-col-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:6px;border-bottom:1px solid var(--edge)}
+.kanban-col-head h3{display:inline-flex;align-items:center;gap:7px;font-size:.92rem;font-weight:700}
+.k-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.dot-todo{background:#9b87f5}
+.dot-prog{background:#f5a623}
+.dot-done{background:#22b573}
+.kanban-list{display:flex;flex-direction:column;gap:9px;min-height:92px}
+.kanban-empty{display:grid;place-items:center;text-align:center;min-height:84px;padding:12px;border-radius:11px;border:1px dashed var(--edge);color:var(--muted);font-size:.8rem}
+.kanban-card{background:var(--surface);border:1px solid var(--edge);border-inline-start:3px solid var(--tint,var(--accent));border-radius:13px;padding:12px;display:flex;flex-direction:column;gap:9px;cursor:grab;min-width:0;transition:transform .14s,box-shadow .14s,border-color .14s}
+.kanban-card:hover{border-color:color-mix(in srgb,var(--tint,var(--accent)) 55%,var(--edge));box-shadow:0 6px 18px rgba(0,0,0,.12)}
+html.light .kanban-card:hover{box-shadow:0 6px 18px rgba(34,28,58,.08)}
+.kanban-card.dragging{opacity:.45;cursor:grabbing;transform:rotate(1deg)}
+.kanban-card.is-late{border-color:color-mix(in srgb,var(--bad) 50%,var(--edge))}
+.k-top{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.k-chip{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:.73rem;font-weight:600;background:color-mix(in srgb,var(--tint,var(--accent)) 18%,transparent);color:var(--tint,var(--accent));max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+html.light .k-chip{background:color-mix(in srgb,var(--tint,var(--accent)) 15%,#fff);color:#2b2347}
+.k-type{font-size:.72rem;color:var(--muted);font-weight:500}
+.k-title{display:block;width:100%;text-align:start;font-size:.9rem;font-weight:600;line-height:1.5;color:var(--text);overflow-wrap:anywhere;padding:0;justify-content:flex-start}
+.k-title:hover{color:var(--accent)}
+.k-progress{display:flex;flex-direction:column;gap:4px}
+.k-progress>div{display:flex;justify-content:space-between;font-size:.72rem;color:var(--sub)}
+.k-bar{height:5px;border-radius:999px;background:var(--bg);overflow:hidden}
+.k-bar i{display:block;height:100%;border-radius:999px;background:var(--tint,var(--brand));transition:width .25s}
+.k-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;padding-top:6px;border-top:1px solid var(--edge)}
+.k-due{display:inline-flex;align-items:center;gap:4px;font-size:.74rem;color:var(--sub)}
+.k-due .ic{width:13px;height:13px}
+.k-acts{display:inline-flex;gap:5px;flex-wrap:wrap}
+.k-mini-btn{min-height:28px;padding:2px 9px;border-radius:7px;border:1px solid var(--edge);background:var(--lift);color:var(--sub);font-size:.74rem;font-weight:600;position:relative;z-index:2}
+.k-mini-btn:hover{background:var(--active);color:var(--accent);border-color:var(--accent)}
+
+/* Quick Tools 6-tile grid (TaskLoop style) */
+.quick-tools-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.qtool{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:11px 6px;border-radius:13px;border:1px solid transparent;font-size:.76rem;font-weight:600;color:var(--text);text-align:center;line-height:1.3;min-width:0;transition:transform .14s,border-color .14s}
+.qtool:hover{transform:translateY(-1px);border-color:var(--accent)}
+.qtool-ic{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:#ffffff18}
+.qtool-ic .ic{width:18px;height:18px}
+.qt-violet{background:#2a2244;color:#d6c6ff}
+.qt-blue{background:#1c2947;color:#9cc0ff}
+.qt-amber{background:#332614;color:#ffcb7d}
+.qt-mint{background:#122b22;color:#7de6c3}
+.qt-rose{background:#331a25;color:#ff9bb0}
+.qt-sky{background:#142c38;color:#84d8f2}
+html.light .qtool-ic{background:#ffffffb8}
+html.light .qt-violet{background:#f1ecff;color:#5436aa}
+html.light .qt-blue{background:#eaf2ff;color:#2554a6}
+html.light .qt-amber{background:#fff3df;color:#935708}
+html.light .qt-mint{background:#e5f7f0;color:#146d4f}
+html.light .qt-rose{background:#feecf0;color:#a52c4a}
+html.light .qt-sky{background:#e6f6fc;color:#166680}
+
+/* Upcoming Deadlines with Date Chips */
+.upcoming-list{display:flex;flex-direction:column;gap:8px}
+.upcoming-row{display:flex;align-items:center;gap:10px;width:100%;padding:8px;border-radius:12px;border:1px solid var(--edge);background:var(--lift);text-align:start;justify-content:flex-start;min-width:0}
+.upcoming-row:hover{background:var(--hover);border-color:var(--tint,var(--accent))}
+.date-chip{flex:0 0 46px;min-height:46px;border-radius:10px;background:color-mix(in srgb,var(--tint,var(--accent)) 18%,transparent);color:var(--tint,var(--accent));display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.15;padding:3px}
+html.light .date-chip{background:color-mix(in srgb,var(--tint,var(--accent)) 14%,#fff);color:#2b2347}
+.date-chip strong{font:700 1.05rem/1.1 Inter,'IBM Plex Sans Arabic',sans-serif}
+.date-chip small{font-size:.66rem;font-weight:600;white-space:nowrap}
+.upcoming-info{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px}
+.upcoming-info strong{font-size:.82rem;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.upcoming-info small{font-size:.73rem;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* Course Workload Progress Bars inside #courses */
+.course:has(.course-main){flex-direction:column;align-items:stretch;gap:5px;padding:7px 8px}
+.course-main{display:flex;align-items:center;gap:9px;width:100%;min-width:0}
+.course-main bdi{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:start}
+.course-wl{display:flex;align-items:center;gap:7px;padding-inline-start:18px;width:100%}
+.course-wl-bar{flex:1;height:4px;border-radius:999px;background:var(--bg);overflow:hidden}
+.course-wl-fill{display:block;height:100%;border-radius:999px;transition:width .25s}
+.course-wl small{font:600 .68rem/1 Inter,sans-serif;color:var(--muted);flex-shrink:0}
+
+/* Floating Achievement Celebration Badge (My Calendar style) */
+.celebrate-badge{position:fixed;top:92px;inset-inline-start:calc(var(--railW) + 22px);z-index:25;display:flex;align-items:center;gap:12px;max-width:min(360px,90vw);padding:12px 14px;border-radius:15px;background:var(--surface);border:1px solid color-mix(in srgb,var(--good) 45%,var(--edge));box-shadow:0 14px 36px rgba(0,0,0,.22);animation:fade .22s ease-out}
+html.light .celebrate-badge{box-shadow:0 14px 36px rgba(34,28,58,.14)}
+.cb-icon{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:#122b22;color:#7de6c3;flex-shrink:0}
+html.light .cb-icon{background:#e5f7f0;color:#146d4f}
+.cb-body{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px}
+.cb-body strong{font-size:.88rem;color:var(--text)}
+.cb-body small{font-size:.78rem;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cb-close{width:30px;height:30px;min-height:30px;flex-shrink:0}
+@media(max-width:760px){.k-mini-btn{min-height:36px;padding:4px 11px}.celebrate-badge{top:auto;bottom:calc(150px + env(safe-area-inset-bottom,0px));inset-inline-start:12px;inset-inline-end:12px;max-width:none}}
+
+/* Review Inbox & Auto-PDF Library v4.0 */
+.review-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:13px 16px;margin-bottom:14px;border-radius:14px;background:rgba(255,181,117,.12);border:1px solid rgba(255,181,117,.36);min-width:0}
+html.light .review-banner{background:#fff4e6;border-color:#f0c48a}
+.rb-copy{min-width:0;flex:1 1 220px}
+.rb-copy strong{display:block;font-size:.96rem;color:var(--text)}
+.rb-copy p{margin-top:3px;font-size:.84rem;color:var(--sub);overflow-wrap:anywhere}
+.rb-acts{display:flex;gap:8px;flex-wrap:wrap}
+.review-card{background:var(--lift);border:1px solid var(--edge);border-radius:13px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.review-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px}
+.pdf-lib-bar{display:flex;flex-direction:column;gap:10px;margin-bottom:14px;min-width:0}
+.pdf-search-form{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.pdf-search-form input{flex:1 1 220px;min-width:0}
+.pdf-lib-actions{display:flex;gap:8px;flex-wrap:wrap}
+.pdf-search-results{display:flex;flex-direction:column;gap:8px;padding-top:6px;border-top:1px solid var(--edge)}
+.pdf-hit{background:var(--lift);border:1px solid var(--edge);border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.pdf-hit p{font-size:.82rem;line-height:1.55;overflow-wrap:anywhere}
+.pdf-local-badge{display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:.76rem;font-weight:600;background:rgba(89,218,186,.14);border:1px solid rgba(89,218,186,.35);color:var(--good)}
+html.light .pdf-local-badge{background:#e5f8f1;border-color:#98d9c0;color:#14684c}

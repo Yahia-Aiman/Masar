@@ -1,4 +1,4 @@
-// Passive MAIN-world Blob Observer for WhatsApp Web PDF/Image Previews & Downloads (Anti-Ban safe: zero network tampering)
+// Passive MAIN-world Blob Observer for WhatsApp Web PDF/Image Previews & Downloads (v4.0 — Anti-Ban safe)
 (() => {
   if (window.__masarWaBlobHookInstalled) return;
   window.__masarWaBlobHookInstalled = true;
@@ -9,10 +9,10 @@
   URL.createObjectURL = function (obj) {
     const url = origCreate(obj);
     try {
-      if (obj instanceof Blob && obj.size >= 400 && obj.size <= 10500000) {
+      if (obj instanceof Blob && obj.size >= 400 && obj.size <= 26214400) {
         const mime = String(obj.type || '').toLowerCase();
         if (mime === 'application/pdf' || mime.startsWith('image/') || mime === 'application/octet-stream') {
-          if (blobMeta.size >= 40) {
+          if (blobMeta.size >= 50) {
             const firstKey = blobMeta.keys().next().value;
             blobMeta.delete(firstKey);
           }
