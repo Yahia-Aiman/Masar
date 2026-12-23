@@ -48,6 +48,7 @@ const art = {
   reset: '<path d="M3 4v6h6m-6-1a9 9 0 1 1 .6 8"/>',
   pause: '<path d="M8 5v14m8-14v14" stroke-width="3"/>',
   external: '<path d="M14 4h6v6M10 14 20 4M18 14v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>'
 };
 
@@ -232,7 +233,7 @@ function defaultState() {
     schemaVersion: 3,
     updatedAt: now,
     settings: {
-      theme: 'dark',
+      theme: 'light',
       compact: false,
       sort: 'time',
       soundEnabled: true,
@@ -899,6 +900,8 @@ const navItems = [
   ['timer', 'التركيز'],
   ['setting', 'الإعدادات']
 ];
+const viewTitles = { agenda: 'نظرة عامة', calendar: 'التقويم الشهري', materials: 'المحاضرات والشرح', grades: 'الدرجات والنتائج', whatsapp: 'جروبات واتساب' };
+const mobileNav = new Set(['agenda', 'calendar', 'materials']);
 const ib = (act, img, title, v = '') => '<button type="button" class="iconbtn" data-act="' + act + '" data-v="' + esc(v) + '" aria-label="' + esc(title) + '" title="' + esc(title) + '">' + icon(img) + '</button>';
 const btn = (a, txt, ic = '', cl = 'control', v = '') => '<button type="button" data-act="' + a + '" data-v="' + esc(v) + '" class="' + cl + '">' + (ic ? icon(ic) : '') + txt + '</button>';
 const circle = (pct, clr) => '<svg viewBox="0 0 80 80" aria-hidden="true"><circle cx="40" cy="40" r="35" fill="none" stroke="#2a3042" stroke-width="6"/><circle class="strokevalue" cx="40" cy="40" r="35" fill="none" stroke="' + clr + '" stroke-width="6" stroke-linecap="round" pathLength="100" stroke-dasharray="' + pct + ' 100"/></svg>';
@@ -912,23 +915,64 @@ function nav() {
   const sem = activeSemester();
   const semInitial = (sem?.name || 'م').trim().charAt(0) || 'م';
   $('#rail').innerHTML =
-    '<button class="brand" data-act="home" aria-label="مسار"><img src="masar.svg" alt="">مسار</button>' +
+    '<button class="brand" data-act="home" aria-label="مسار، الصفحة الرئيسية"><span class="brand-mark"><img src="masar.svg" alt=""></span><span>مسار<small>منظّم الدراسة</small></span></button>' +
+    '<span class="rail-label">مساحة العمل</span>' +
     navItems.map(([k, s], i) =>
-      (i === 7 ? '<div class="railspace"></div>' : '') +
-      '<button data-act="' + k + '" class="navitem ' + (screen === k ? 'active' : '') + '">' +
+      (i === 5 ? '<span class="rail-label rail-divider">أدوات الدراسة</span>' : '') +
+      '<button data-act="' + k + '" class="navitem ' + (mobileNav.has(k) ? 'nav-mobile ' : '') + (screen === k ? 'active' : '') + '" aria-label="' + s + '"' + (screen === k ? ' aria-current="page"' : '') + (!viewTitles[k] ? ' aria-haspopup="dialog"' : '') + '>' +
       icon(k) + '<span>' + (k === 'timer' && focusSession ? '<bdi id="ticknav" dir="ltr">' + fmt(remaining()) + '</bdi>' : s) + '</span></button>'
     ).join('') +
-    '<button class="avatar" data-act="cloudSync" title="حساب جوجل والمزامنة">' + esc(semInitial) + '</button>';
+    '<button class="navitem nav-mobile nav-more ' + (!mobileNav.has(screen) ? 'active' : '') + '" data-act="more" aria-haspopup="dialog">' + icon('more') + '<span>المزيد</span></button>' +
+    '<div class="railspace"></div>' +
+    '<button class="rail-account" data-act="cloudSync" aria-label="حالة المزامنة" aria-haspopup="dialog"><span class="avatar">' + esc(semInitial) + '</span><span><strong><bdi>' + esc(sem?.name || 'الفصل الدراسي الحالي') + '</bdi></strong><small>' + (currentUser ? 'المزامنة السحابية' : 'العمل على هذا الجهاز') + '</small></span></button>';
 
-  $('#heading').textContent = screen === 'calendar' ? 'التقويم الشهري' : screen === 'materials' ? 'المحاضرات والشرح' : screen === 'grades' ? 'الدرجات والنتائج' : screen === 'whatsapp' ? 'جروبات واتساب' : 'الجدول الزمني';
+  $('#heading').textContent = viewTitles[screen] || viewTitles.agenda;
   const addSpan = $('#add span');
-  if (addSpan) addSpan.textContent = screen === 'materials' ? 'إضافة شرح' : screen === 'grades' ? 'إضافة درجات' : 'إضافة مهمة';
+  if (addSpan) {
+    addSpan.textContent = screen === 'materials' ? 'إضافة شرح' : screen === 'grades' ? 'إضافة درجات' : 'إضافة مهمة';
+    $('#add').setAttribute('aria-label', addSpan.textContent);
+  }
   $('#today').innerHTML = icon('calendar') + fullDate(today(), true);
   const vp = $('#verPill');
   if (vp) vp.textContent = 'v' + APP_VERSION;
   $('#notifs').classList.toggle('unread', semesterTasks().filter((x) => !isDone(x) && !isMaterial(x) && !isGrade(x)).some((t) => { const p = taskLocalParts(t); return p.hasDate && p.day <= today(); }));
   document.body.classList.toggle('compact', compact);
   document.documentElement.classList.toggle('light', dbState.settings.theme === 'light');
+  $('meta[name="theme-color"]').content = dbState.settings.theme === 'light' ? '#f7f7fc' : '#141321';
+}
+
+const plannerArt = `<svg class="planner-art" viewBox="0 0 405 242" fill="none" aria-hidden="true">
+  <defs><linearGradient id="page-fill" x1="109" y1="29" x2="281" y2="203" gradientUnits="userSpaceOnUse"><stop stop-color="#f7f1ff"/><stop offset="1" stop-color="#c0a9fc"/></linearGradient>
+  <pattern id="planner-grid" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0v22" stroke="#b5a3ee" stroke-opacity=".19"/></pattern></defs>
+  <path d="M0 0h405v242H0z" fill="url(#planner-grid)"/>
+  <g stroke="#ad92f5" stroke-opacity=".48"><ellipse cx="191" cy="135" rx="176" ry="58" transform="rotate(-21 191 135)"/><ellipse cx="191" cy="135" rx="187" ry="77" transform="rotate(-21 191 135)" stroke-dasharray="4 6"/><path d="M30 181c63 33 167-9 214-53 39-37 62-68 133-75"/></g>
+  <g transform="translate(107 52) rotate(-10 75 64)">
+    <rect x="10" y="12" width="150" height="130" rx="19" fill="#1d123d" fill-opacity=".52"/>
+    <rect width="150" height="130" rx="19" fill="url(#page-fill)" stroke="#e7dcff" stroke-width="2"/>
+    <path d="M1 19A18 18 0 0 1 19 1h112a18 18 0 0 1 18 18v15H1z" fill="#ab8cf4"/>
+    <path d="M36-6v20m77-20v20" stroke="#eee4ff" stroke-width="7" stroke-linecap="round"/>
+    <g fill="#784ec8" fill-opacity=".35"><rect x="23" y="48" width="18" height="14" rx="4"/><rect x="65" y="48" width="18" height="14" rx="4"/><rect x="107" y="48" width="18" height="14" rx="4"/><rect x="23" y="77" width="18" height="14" rx="4"/><rect x="107" y="77" width="18" height="14" rx="4"/><rect x="23" y="105" width="18" height="10" rx="4"/><rect x="65" y="105" width="18" height="10" rx="4"/></g>
+    <rect x="60" y="72" width="28" height="24" rx="7" fill="#6744be"/><path d="m68 84 4 4 8-9" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g transform="translate(233 132) rotate(12 47 31)"><rect width="94" height="63" rx="16" fill="#59428a" stroke="#bba5f7"/><circle cx="24" cy="31" r="12" fill="#baf0db"/><path d="m19 31 4 4 6-8" stroke="#23483d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M44 26h32m-32 11h22" stroke="#dfd0ff" stroke-width="3" stroke-linecap="round"/></g>
+  <circle cx="54" cy="161" r="5" fill="#baf0db"/><circle cx="346" cy="91" r="3" fill="#d5bdff"/><circle cx="91" cy="54" r="3" fill="#c9b4ff"/><path d="M294 42v22m-11-11h22M72 109v14m-7-7h14" stroke="#e0ceff" stroke-width="2" stroke-linecap="round"/>
+</svg>`;
+
+function dashboard() {
+  const tasks = semesterDeliverables();
+  const metrics = [
+    ['agenda', 'المهام النشطة', tasks.filter((t) => !isDone(t)).length, 'violet'],
+    ['clock', 'المواعيد المتأخرة', tasks.filter(late).length, 'amber'],
+    ['check', 'المهام المكتملة', tasks.filter(isDone).length, 'mint'],
+    ['courses', 'المواد الدراسية', semesterCourses().length, 'blue']
+  ];
+  return '<div class="planner-hero">' + plannerArt +
+    '<div class="hero-copy"><div class="hero-tag"><i></i><bdi>' + esc(activeSemester()?.name || 'الفصل الدراسي الحالي') + '</bdi></div>' +
+    '<h2>كل دراستك، في مسار واحد</h2><p>رتّب مهامك، تابع مواعيدك، وخليك شايف تقدّمك خطوة بخطوة.</p>' +
+    '<div class="hero-actions">' + btn('new', 'إضافة مهمة', 'plus', 'hero-primary') + btn('calendar', 'عرض التقويم', 'calendar', 'hero-secondary') + '</div></div></div>' +
+    '<div class="metrics">' + metrics.map(([symbol, label, value, tone]) =>
+      '<article class="metric"><div><p>' + label + '</p><strong dir="ltr">' + value + '</strong></div><span class="metric-icon ' + tone + '">' + icon(symbol) + '</span></article>'
+    ).join('') + '</div>';
 }
 
 function mobileCourseBar() {
@@ -942,23 +986,23 @@ function mobileCourseBar() {
     }).join('') + '</div>';
 }
 
-function topBanners() {
+function topBanners(includeCountdown = true) {
   let out = '';
   if (deferredInstallPrompt) {
     out += '<div class="install-banner"><div><strong>ثبّت «مسار» كتطبيق على شاشة الموبايل</strong></div>' +
       btn('installPwa', 'تثبيت الآن', 'download', 'primary') + '</div>';
   }
   if (('Notification' in window) && Notification.permission === 'default') {
-    out += '<div class="cloud-banner"><div><strong>فعّل إشعارات شريط الموبايل 🔔</strong>' +
+    out += '<div class="cloud-banner"><div><strong>فعّل إشعارات المواعيد</strong>' +
       '<p>عشان توصلك تنبيهات الامتحانات والتسليمات في شريط الإشعارات بصوت واهتزاز.</p></div>' +
       btn('enableNotifs', 'تفعيل الآن', 'bell', 'primary') + '</div>';
   }
   if (!currentUser && navigator.onLine) {
-    out += '<div class="cloud-banner"><div><strong>' + (fbConfig ? 'سجّل الدخول بحساب جوجل لمزامنة مهام الكمبيوتر' : 'اربط الموبايل بالكمبيوتر عبر Firebase') + '</strong>' +
-      '<p>' + (fbConfig ? 'كل مهامك ومحاضراتك ودرجاتك على الكمبيوتر هتظهر هنا فوراً وتتزامن في الاتجاهين.' : 'افتح مسار على الكمبيوتر ← الإعدادات ← تطبيق الموبايل والمزامنة السحابية.') + '</p></div>' +
+    out += '<div class="cloud-banner"><div><strong>' + (fbConfig ? 'سجّل الدخول لمزامنة بياناتك' : 'استخدم مسار على أكتر من جهاز') + '</strong>' +
+      '<p>' + (fbConfig ? 'سجّل الدخول بحساب جوجل لمزامنة المهام والمحاضرات والدرجات.' : 'بياناتك محفوظة في المتصفح ده. تقدر تربط أجهزتك لو عايز تزامنها.') + '</p></div>' +
       (fbConfig ? btn('googleLogin', 'تسجيل الدخول بجوجل', 'bolt', 'primary') : btn('cloudSync', 'إعداد الربط', 'setting', 'primary')) + '</div>';
   }
-  out += finalsCountdownHTML();
+  if (includeCountdown) out += finalsCountdownHTML();
   return out;
 }
 
@@ -991,7 +1035,7 @@ function cal(big = false) {
     const ts = all.filter((t) => taskLocalParts(t).day === day);
     const colors = [...new Set(ts.map((t) => getCourseIdentity(courseById(t.courseId)).color))];
     a += '<button class="miniday ' + (day === today() ? 'current ' : '') + (day === chosen ? 'picked ' : '') + (d.getMonth() !== m ? 'other' : '') +
-      '" data-act="day" data-v="' + day + '"><span>' + d.getDate() + '</span>' +
+      '" data-act="day" data-v="' + day + '" aria-label="' + fullDate(day, true) + (ts.length ? '، عدد المهام: ' + ts.length : '') + '" aria-pressed="' + (day === chosen) + '"' + (day === today() ? ' aria-current="date"' : '') + '><span>' + d.getDate() + '</span>' +
       (big ? ts.slice(0, 2).map((t) => { const ci = getCourseIdentity(courseById(t.courseId)); const p = taskLocalParts(t); return '<span class="calitem"><bdi style="--tint:' + ci.color + '">' + esc(ci.alias) + '</bdi><span>' + (p.hasDate ? timeStr(p.time) : '') + '</span></span>'; }).join('') : '') +
       '<span class="dots">' + colors.slice(0, 3).map((c) => '<i style="--tint:' + c + '"></i>').join('') + '</span></button>';
   }
@@ -1004,10 +1048,10 @@ function aside() {
   const pct = tasks.length ? Math.round((100 * done) / tasks.length) : 0;
   const hideCal = screen === 'materials' || screen === 'grades';
   $('#mini').hidden = screen === 'calendar' || hideCal;
-  if (!$('#mini').hidden) $('#mini').innerHTML = cal();
+  if (!$('#mini').hidden) $('#mini').innerHTML = '<div class="side-caption">' + icon('calendar') + '<span>التقويم</span></div>' + cal();
   $('#progress').hidden = hideCal;
   if (!$('#progress').hidden) {
-    $('#progress').innerHTML = '<div class="ring">' + circle(pct, 'var(--good)') + '<bdi dir="ltr">' + pct + '%</bdi></div><div><h2>إنجاز الفصل الدراسي</h2><p>أنجزت ' + done + ' من ' + tasks.length + ' مهمة</p></div>';
+    $('#progress').innerHTML = '<div class="ring">' + circle(pct, 'var(--accent)') + '<bdi dir="ltr">' + pct + '%</bdi></div><div><h2>تقدّمك الدراسي</h2><p>' + (tasks.length ? 'أنجزت ' + done + ' من ' + tasks.length + ' مهمة' : 'تابع تقدّمك بعد إضافة المهام.') + '</p></div>';
   }
   const courses = semesterCourses();
   const isSpecial = screen === 'materials' || screen === 'grades';
@@ -1018,24 +1062,23 @@ function aside() {
       const ci = getCourseIdentity(c);
       const cnt = isSpecial ? pool.filter((t) => t.courseId === c.id).length : pool.filter((t) => t.courseId === c.id && isDone(t) === (tabState === 'done')).length;
       return '<button class="course ' + (courseFilter === c.id ? 'active' : '') + '" data-act="course" data-v="' + esc(c.id) + '"><i class="dot" style="--tint:' + ci.color + '"></i><bdi>' + esc(c.name) + '</bdi><span class="count">' + cnt + '</span></button>';
-    }).join('') : '<p class="quiet" style="font-size:.86rem">لا توجد مواد بعد.</p>');
+    }).join('') : '<p class="quiet">أضف موادك لتنظيم المهام والمحاضرات.</p>');
 }
 
 function taskHTML(t, highId) {
   const cObj = courseById(t.courseId), ci = getCourseIdentity(cObj);
   const high = highId === t.id, good = isDone(t), p = taskLocalParts(t);
   const attCount = (t.attachments || []).length, sender = String(t.author || '').trim();
-  const showTaskFirst = Boolean(courseFilter) || sort === 'subject';
-  const headingText = showTaskFirst ? (t.title || ci.name) : ci.name;
+  const headingText = t.title || ci.name;
   const sub = '<div class="metadata">' +
     (sender ? '<bdi class="subname">' + esc(sender) + '</bdi><i class="sep"></i>' : '') +
-    (!showTaskFirst ? '<bdi class="task-msg-preview">' + esc(t.title) + '</bdi><i class="sep"></i>' : '') +
+    (!courseFilter && sort !== 'subject' ? '<bdi class="subname">' + esc(ci.name) + '</bdi><i class="sep"></i>' : '') +
     '<span>' + typeLabel(t.type) + '</span>' +
     (attCount ? '<i class="sep"></i><span class="files">' + icon('clip') + attCount + '</span>' : '') + '</div>';
   const pvAtt = (t.attachments || []).find((a) => buildMobilePreview(a));
   const pvBtn = pvAtt ? btn('previewModal', 'معاينة', 'eye', 'preview-btn task-pv-btn', t.id + '|' + pvAtt.id) : '';
   const start = high ? btn('focus', 'ابدأ الآن', 'play', 'primary start', t.id) : '';
-  const doneBtn = '<button class="donebox ' + (good ? 'yes' : '') + '" data-act="done" data-v="' + esc(t.id) + '" aria-label="إكمال"><span>' + icon('check') + '</span></button>';
+  const doneBtn = '<button class="donebox ' + (good ? 'yes' : '') + '" data-act="done" data-v="' + esc(t.id) + '" aria-label="حالة إكمال المهمة" aria-pressed="' + good + '"><span>' + icon('check') + '</span></button>';
   const dt = p.hasDate && (sort === 'subject' || late(t)) ? '<span class="exact">' + asDate(p.day).getDate() + ' ' + months[asDate(p.day).getMonth()] + '</span>' : '';
   const timeCol = p.hasDate
     ? '<time class="time">' + dt + clock(p.time) + '<span class="relative">' + diffWords(t) + '</span></time>'
@@ -1082,12 +1125,12 @@ function toolbar() {
     (chosen ? chip('day', fullDate(chosen)) : '') + (courseFilter ? chip('course', courseById(courseFilter)?.name || 'مادة') : '') +
     (typeFilter ? chip('type', typeLabel(typeFilter)) : '') + (examsOnly ? chip('examsOnly', 'امتحانات وكويزات') : '') +
     (weekOnly ? chip('weekOnly', 'خلال 7 أيام') : '') + (search ? chip('search', search) : '') + btn('clear', 'مسح الكل', '', 'link', 'all') + '</div>' : '';
-  return topBanners() + mobileCourseBar() + '<div class="tabbar"><div class="tabs">' +
+  return finalsCountdownHTML() + '<div class="agenda-heading"><h2>جدول المهام</h2><p>تابع تسليماتك ومواعيدك في مكان واحد.</p></div>' + mobileCourseBar() + '<div class="tabbar"><div class="tabs">' +
     [['active', 'المهام النشطة'], ['done', 'المكتملة']].map(([key, title]) =>
-      '<button data-act="tab" data-v="' + key + '" class="tab ' + (tabState === key ? 'active' : '') + '">' + title + '<span class="count">' + tasks.filter((t) => (key === 'done') === isDone(t)).length + '</span></button>'
+      '<button data-act="tab" data-v="' + key + '" aria-pressed="' + (tabState === key) + '" class="tab ' + (tabState === key ? 'active' : '') + '">' + title + '<span class="count">' + tasks.filter((t) => (key === 'done') === isDone(t)).length + '</span></button>'
     ).join('') + '</div><div class="options">' +
-    '<button class="control" data-act="sort">' + icon('sort') + '<span>' + ({ time: 'حسب الوقت', subject: 'حسب المادة', reverse: 'الأبعد أولًا' })[sort] + '</span>' + icon('down', 'tiny') + '</button>' +
-    '<button data-act="filter" class="control ' + (hasFilter() ? 'on' : '') + '">' + icon('filter') + '<span>تصفية</span></button></div></div>' + chipsHtml;
+    '<button class="control" data-act="sort" aria-label="ترتيب المهام">' + icon('sort') + '<span>' + ({ time: 'حسب الوقت', subject: 'حسب المادة', reverse: 'الأبعد أولًا' })[sort] + '</span>' + icon('down', 'tiny') + '</button>' +
+    '<button data-act="filter" aria-label="تصفية المهام" class="control ' + (hasFilter() ? 'on' : '') + '">' + icon('filter') + '<span>تصفية</span></button></div></div>' + chipsHtml;
 }
 
 function agenda() {
@@ -1095,8 +1138,11 @@ function agenda() {
   if (sort === 'reverse' || (tabState === 'done' && sort === 'time')) ts.reverse();
   let html = toolbar();
   if (!ts.length) {
-    return html + '<div class="empty">' + icon('agenda') + '<h2>' + (hasFilter() ? 'لا توجد مهام مطابقة' : tabState === 'done' ? 'لا توجد مهام مكتملة بعد' : 'لا توجد مهام حالياً') + '</h2>' +
-      (hasFilter() ? btn('clear', 'عرض كل المهام', '', 'control', 'all') : btn('new', 'إضافة مهمة', 'plus', 'primary')) + '</div>';
+    const filtered = hasFilter(), completed = tabState === 'done';
+    return html + '<div class="empty agenda-empty"><span class="empty-emblem">' + icon(filtered ? 'search' : completed ? 'check' : 'agenda') + '</span><div><h3>' +
+      (filtered ? 'لا توجد مهام مطابقة' : completed ? 'لا توجد مهام مكتملة بعد' : 'جدولك لسه فاضي') + '</h3><p>' +
+      (filtered ? 'جرّب إزالة الفلاتر لعرض مهام أخرى.' : completed ? 'لما تكمّل مهمة، هتظهر هنا.' : 'أضف أول مهمة أو موعد امتحان عشان تبدأ ترتّب أسبوعك.') + '</p></div>' +
+      (filtered ? btn('clear', 'إزالة الفلاتر', '', 'control', 'all') : completed ? btn('tab', 'عرض المهام النشطة', '', 'control', 'active') : btn('new', 'أضف أول مهمة', 'plus', 'primary')) + '</div>';
   }
   const tsIds = new Set(ts.map((x) => x.id));
   const highId = upcomingTasks().find((t) => tsIds.has(t.id))?.id || null;
@@ -1195,14 +1241,24 @@ function whatsappView() {
 }
 
 function render(top = false) {
+  const before = document.activeElement;
+  const actionName = before?.dataset.act;
+  const actionValue = before?.dataset.v;
   nav();
   aside();
+  const overview = $('#overview');
+  overview.hidden = screen !== 'agenda';
+  overview.innerHTML = overview.hidden ? '' : dashboard();
+  $('#main').classList.toggle('agenda-board', screen === 'agenda');
   $('#main').innerHTML = screen === 'calendar'
     ? topBanners() + '<div class="surface fullcal">' + cal(true) + '</div>'
     : screen === 'materials' ? specialListView('materials')
     : screen === 'grades' ? specialListView('grades')
     : screen === 'whatsapp' ? whatsappView()
-    : agenda();
+    : agenda() + '<div class="workspace-extras">' + topBanners(false) + '</div>';
+  if (before && actionName && !before.isConnected && ['tab', 'prev', 'next', 'now', 'fold', 'course', 'done'].includes(actionName)) {
+    $$('[data-act]').find((node) => node.dataset.act === actionName && node.dataset.v === actionValue && node.getClientRects().length)?.focus({ preventScroll: true });
+  }
   if (top) window.scrollTo({ top: 0 });
 }
 
@@ -1223,6 +1279,7 @@ function show(title, html, drawer = false) {
   dlg.className = drawer ? 'drawer' : '';
   dlg.innerHTML = '<div class="between dhead"><h2 id="dialogTitle">' + title + '</h2>' + ib('close', 'close', 'إغلاق') + '</div><div class="dcontent">' + html + '</div>';
   if (!dlg.open) dlg.showModal();
+  else (dlg.querySelector('[autofocus]') || dlg.querySelector('.dhead button'))?.focus();
   dlg.scrollTop = 0;
 }
 dlg.addEventListener('close', revokePreviewBlob);
@@ -1437,6 +1494,9 @@ async function action(a, v) {
   const t = byId(v);
   switch (a) {
     case 'home': case 'agenda': clearAll(); tabState = 'active'; screen = 'agenda'; close(); render(true); break;
+    case 'more':
+      show('المزيد', '<div class="choices">' + navItems.filter(([k]) => !mobileNav.has(k)).map(([k, label]) => btn(k, label, k, 'choice')).join('') + '</div>');
+      break;
     case 'calendar': clearAll(); screen = 'calendar'; close(); render(true); break;
     case 'materials': chosen = ''; typeFilter = ''; screen = 'materials'; folded.clear(); close(); render(true); break;
     case 'grades': chosen = ''; typeFilter = ''; screen = 'grades'; folded.clear(); close(); render(true); break;
