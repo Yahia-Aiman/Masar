@@ -35,20 +35,20 @@ class TestArabicTypographyAndLayout(unittest.TestCase):
         self.assertNotIn("arabic.woff2", fhd.ALLOWED_DEPLOY_FILES)
 
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("const CACHE_NAME = 'masar-pwa-v16';", sw)
+        self.assertIn("const CACHE_NAME = 'masar-pwa-v18';", sw)
         for fname in IBM_FONTS:
             self.assertIn(f"'./{fname}'", sw)
         self.assertNotIn("'./arabic.woff2'", sw)
 
         ver_json = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_json.get("version"), "4.0.0")
-        self.assertEqual(ver_json.get("build"), "2026.12.23.17")
+        self.assertEqual(ver_json.get("build"), "2026.12.24.19")
         self.assertEqual(ver_json, fhd.LOCAL_VERSION_INFO)
 
         mobile_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
         m_build = re.search(r"const APP_BUILD = '([^']+)';", mobile_js)
         self.assertIsNotNone(m_build)
-        self.assertEqual(m_build.group(1), "2026.12.23.17")
+        self.assertEqual(m_build.group(1), "2026.12.24.19")
 
     def test_style_css_declares_ibm_plex_and_removes_negative_letter_spacing(self):
         for css_path in (ROOT / "app" / "ui" / "style.css", ROOT / "mobile" / "style.css"):

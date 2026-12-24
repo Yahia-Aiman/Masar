@@ -2714,6 +2714,9 @@ def build_ics(tasks: list, courses: list) -> str:
             if m and m.group(1).strip():
                 loc_parts.append(m.group(1).strip())
         location_str = str(t.get("location") or " — ".join(loc_parts)).strip()
+        seat_str = str(t.get("seatNumber") or "").strip()
+        if seat_str and seat_str not in location_str:
+            location_str = f"{location_str} — مقعد {seat_str}" if location_str else f"مقعد {seat_str}"
         lines.extend([
             "BEGIN:VEVENT",
             f"UID:{t['id']}@masar.desktop",
@@ -3548,9 +3551,11 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "Cache-Control": "no-store",
                     "Content-Security-Policy": (
                         "default-src 'self'; "
-                        "script-src 'self'; "
+                        "script-src 'self' https://cdn.jsdelivr.net 'wasm-unsafe-eval'; "
+                        "worker-src 'self' blob: https://cdn.jsdelivr.net; "
+                        "connect-src 'self' https://cdn.jsdelivr.net data: blob:; "
                         "style-src 'self' 'unsafe-inline'; "
-                        "img-src 'self' data: https:; "
+                        "img-src 'self' data: blob: https:; "
                         "font-src 'self' data:; "
                         "frame-src 'self' https://drive.google.com https://docs.google.com https://*.sharepoint.com https://*.sharepoint-df.com; "
                         "object-src 'none'; "
@@ -4114,6 +4119,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "priority": priority,
                     "status": "todo",
                     "dueAt": "" if t_type in ("material", "grade") else str(body.get("dueAt") or ""),
+                    "location": str(body.get("location") or "").strip()[:240],
+                    "seatNumber": str(body.get("seatNumber") or "").strip()[:40],
                     "deadlineHistory": [],
                     "originalMessage": str(body.get("originalMessage") or "")[:8000],
                     "notes": str(body.get("notes") or "")[:4000],
@@ -4173,6 +4180,10 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 for field in ("title", "author", "courseId", "type", "priority", "notes", "originalMessage", "sourceType", "sourceName", "snoozedUntil"):
                     if field in body:
                         task[field] = body[field]
+                if "location" in body:
+                    task["location"] = str(body.get("location") or "").strip()[:240]
+                if "seatNumber" in body:
+                    task["seatNumber"] = str(body.get("seatNumber") or "").strip()[:40]
                 if "reviewed" in body:
                     task["reviewed"] = bool(body["reviewed"])
                 if task.get("type") in ("material", "grade"):

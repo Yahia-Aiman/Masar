@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.23.17';
+const APP_BUILD = '2026.12.24.19';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   return /^https?:\/\//i.test(s) ? s : '';
@@ -49,7 +49,8 @@ const art = {
   pause: '<path d="M8 5v14m8-14v14" stroke-width="3"/>',
   external: '<path d="M14 4h6v6M10 14 20 4M18 14v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
-  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>'
+  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+  camera: '<path d="M4 8h3l2-3h6l2 3h3a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"/><circle cx="12" cy="13.5" r="3.5"/>'
 };
 
 const icon = (k, cls = '') => '<svg aria-hidden="true" class="ic ' + cls + '" viewBox="0 0 24 24">' + (art[k] || art.file) + '</svg>';
@@ -820,6 +821,7 @@ const semesterWhatsApp = () => semesterTasks().filter(isWaItem).sort((a, b) => S
 const courseById = (id) => dbState.courses.find((c) => c.id === id) || null;
 const byId = (id) => dbState.tasks.find((t) => String(t.id) === String(id)) || null;
 const isDone = (t) => t.status === 'done';
+const isInProgress = (t) => !isDone(t) && t?.status === 'in_progress';
 const stamp = (t) => taskLocalParts(t).ms;
 const late = (t) => { if (isDone(t)) return false; const p = taskLocalParts(t); return p.hasDate && p.ms < Date.now(); };
 const byTime = (a, b) => {
@@ -866,6 +868,72 @@ let showAllLate = false;
 let focusSession = null;
 let pickCourseColor = REF_PALETTE[0];
 let pickCourseIcon = REF_ICONS[0];
+let viewMode = 'list';
+try {
+  const savedMode = localStorage.getItem('msr.mobile.viewMode');
+  if (savedMode === 'board' || savedMode === 'list') viewMode = savedMode;
+} catch {}
+let celebrateTimer = null;
+let draggingTaskId = null;
+
+function taskProgressPct(t) {
+  if (isDone(t)) return 100;
+  const reqs = Array.isArray(t?.requirements) ? t.requirements : [];
+  if (reqs.length > 0) {
+    return Math.round((100 * reqs.filter((r) => Boolean(r?.done)).length) / reqs.length);
+  }
+  return isInProgress(t) ? 50 : 0;
+}
+
+function greetingText() {
+  const hr = new Date().getHours();
+  if (hr < 12) return 'صباح الخير';
+  if (hr < 18) return 'طاب مساؤك';
+  return 'مساء الخير';
+}
+
+function celebrateBadge(title, subtitle = '') {
+  const el = $('#celebrate');
+  if (!el) return;
+  clearTimeout(celebrateTimer);
+  el.innerHTML =
+    '<span class="cb-icon" aria-hidden="true">' + icon('check') + '</span>' +
+    '<div class="cb-body"><strong></strong>' + (subtitle ? '<small><bdi></bdi></small>' : '') + '</div>' +
+    '<button type="button" class="iconbtn cb-close" data-act="dismissCelebrate" aria-label="إغلاق">' + icon('close') + '</button>';
+  el.querySelector('strong').textContent = String(title || '');
+  if (subtitle) el.querySelector('bdi').textContent = String(subtitle);
+  el.hidden = false;
+  el.classList.add('show');
+  celebrateTimer = setTimeout(() => {
+    el.classList.remove('show');
+    el.hidden = true;
+  }, 4200);
+}
+
+function setTaskStatus(taskId, nextStatus) {
+  if (!['todo', 'in_progress', 'done'].includes(nextStatus)) return;
+  const target = byId(taskId);
+  if (!target || isNonDeadline(target)) return;
+  const curStatus = isDone(target) ? 'done' : isInProgress(target) ? 'in_progress' : 'todo';
+  if (curStatus === nextStatus) return;
+  target.status = nextStatus;
+  target.completedAt = nextStatus === 'done' ? isoNow() : '';
+  target.updatedAt = isoNow();
+  if (nextStatus === 'done' && focusSession?.id === target.id) focusSession = null;
+  saveLocalState(true);
+  if (nextStatus === 'done') {
+    playChime();
+    celebrateBadge('أحسنت! تم إكمال المهمة', target.title);
+  }
+  render();
+  toast(
+    nextStatus === 'done'
+      ? 'تم إكمال المهمة ✓ (جاري المزامنة)'
+      : nextStatus === 'in_progress'
+        ? 'تم نقل المهمة إلى قيد التنفيذ'
+        : 'عادت المهمة إلى قيد الانتظار'
+  );
+}
 
 const hasFilter = () => Boolean(chosen || courseFilter || typeFilter || search || weekOnly || examsOnly);
 function matches(t) {
@@ -939,7 +1007,7 @@ function nav() {
   document.body.classList.toggle('compact', compact);
   document.documentElement.classList.toggle('light', dbState.settings.theme === 'light');
   const metaTheme = $('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.content = dbState.settings.theme === 'light' ? '#f7f7fc' : '#141321';
+  if (metaTheme) metaTheme.content = dbState.settings.theme === 'light' ? '#f6f7fb' : '#141321';
 }
 
 const plannerArt = `<svg class="planner-art" viewBox="0 0 405 242" fill="none" aria-hidden="true">
@@ -961,18 +1029,42 @@ const plannerArt = `<svg class="planner-art" viewBox="0 0 405 242" fill="none" a
 
 function dashboard() {
   const tasks = semesterDeliverables();
+  const doneCnt = tasks.filter(isDone).length;
+  const activeCnt = tasks.length - doneCnt;
+  const lateCnt = tasks.filter(late).length;
+  const inProgCnt = tasks.filter(isInProgress).length;
+  const pct = tasks.length ? Math.round((100 * doneCnt) / tasks.length) : 0;
+  const priorityTask = upcomingTasks().find((t) => t.type === 'exam') || upcomingTasks()[0] || null;
+  const pParts = priorityTask ? taskLocalParts(priorityTask) : null;
   const metrics = [
-    ['agenda', 'المهام النشطة', tasks.filter((t) => !isDone(t)).length, 'violet'],
-    ['clock', 'المواعيد المتأخرة', tasks.filter(late).length, 'amber'],
-    ['check', 'المهام المكتملة', tasks.filter(isDone).length, 'mint'],
-    ['courses', 'المواد الدراسية', semesterCourses().length, 'blue']
+    ['agenda', 'المهام النشطة', activeCnt, 'violet', inProgCnt ? inProgCnt + ' قيد التنفيذ' : ''],
+    ['clock', 'المواعيد المتأخرة', lateCnt, 'amber', lateCnt ? 'تحتاج متابعة' : 'لا يوجد تأخير'],
+    ['check', 'المهام المكتملة', doneCnt, 'mint', pct + '% من الفصل'],
+    ['courses', 'المواد الدراسية', semesterCourses().length, 'blue', '']
   ];
+  const heroHeading = priorityTask ? esc(priorityTask.title) : 'كل دراستك، في مسار واحد';
+  const heroSub = priorityTask
+    ? typeLabel(priorityTask.type) + ' • ' + esc(getCourseIdentity(courseById(priorityTask.courseId)).name) + (pParts?.hasDate ? ' • ' + diffWords(priorityTask) : '')
+    : 'رتّب مهامك، تابع مواعيدك، وخليك شايف تقدّمك خطوة بخطوة.';
   return '<div class="planner-hero">' + plannerArt +
-    '<div class="hero-copy"><div class="hero-tag"><i></i><bdi>' + esc(activeSemester()?.name || 'الفصل الدراسي الحالي') + '</bdi></div>' +
-    '<h2>كل دراستك، في مسار واحد</h2><p>رتّب مهامك، تابع مواعيدك، وخليك شايف تقدّمك خطوة بخطوة.</p>' +
-    '<div class="hero-actions">' + btn('new', 'إضافة مهمة', 'plus', 'hero-primary') + btn('calendar', 'عرض التقويم', 'calendar', 'hero-secondary') + '</div></div></div>' +
-    '<div class="metrics">' + metrics.map(([symbol, label, value, tone]) =>
-      '<article class="metric"><div><p>' + label + '</p><strong dir="ltr">' + value + '</strong></div><span class="metric-icon ' + tone + '">' + icon(symbol) + '</span></article>'
+    '<div class="hero-copy">' +
+    '<div class="hero-top-row"><div class="hero-tag"><i></i><bdi>' + esc(activeSemester()?.name || 'الفصل الدراسي الحالي') + '</bdi></div>' +
+    '<span class="hero-greet">' + greetingText() + '</span></div>' +
+    (priorityTask ? '<div class="hero-eyebrow">' + icon('bolt') + 'الأولوية القادمة</div>' : '') +
+    '<h2>' + heroHeading + '</h2><p>' + heroSub + '</p>' +
+    '<div class="hero-progress" role="progressbar" aria-label="تقدّم الفصل الدراسي" aria-valuenow="' + pct + '" aria-valuemin="0" aria-valuemax="100">' +
+    '<div class="hero-progress-bar"><span class="hero-progress-fill" style="width:' + pct + '%"></span></div>' +
+    '<span class="hero-progress-txt"><bdi dir="ltr">' + pct + '%</bdi> مكتمل (' + doneCnt + ' من ' + tasks.length + ')</span>' +
+    (priorityTask && pParts?.hasDate ? '<span class="hero-milestone">' + icon('calendar') + esc(fullDate(pParts.day)) + '</span>' : '') +
+    '</div>' +
+    '<div class="hero-actions">' +
+    btn('new', 'إضافة مهمة', 'plus', 'hero-primary') +
+    (priorityTask ? btn('detail', 'تفاصيل الأولوية', 'eye', 'hero-secondary', priorityTask.id) : '') +
+    btn('calendar', 'عرض التقويم', 'calendar', 'hero-secondary') +
+    btn('cloudSync', 'المزامنة السحابية', 'bolt', 'hero-secondary') +
+    '</div></div></div>' +
+    '<div class="metrics">' + metrics.map(([symbol, label, value, tone, hint]) =>
+      '<article class="metric"><div><p>' + label + '</p><strong dir="ltr">' + value + '</strong>' + (hint ? '<small class="metric-hint">' + esc(hint) + '</small>' : '') + '</div><span class="metric-icon ' + tone + '">' + icon(symbol) + '</span></article>'
     ).join('') + '</div>';
 }
 
@@ -1043,11 +1135,55 @@ function cal(big = false) {
   return a + '</div>';
 }
 
+function quickToolsHTML() {
+  const tools = [
+    ['new', 'plus', 'مهمة جديدة', 'qt-violet'],
+    ['calendar', 'calendar', 'التقويم', 'qt-blue'],
+    ['materials', 'materials', 'المحاضرات', 'qt-mint'],
+    ['grades', 'grades', 'الدرجات', 'qt-amber'],
+    ['timer', 'timer', 'التركيز', 'qt-rose'],
+    ['cloudSync', 'bolt', 'المزامنة', 'qt-sky']
+  ];
+  return '<div class="between" style="margin-bottom:10px"><h2>أدوات سريعة</h2></div>' +
+    '<div class="quick-tools-grid">' + tools.map(([act, ic, label, tone]) =>
+      '<button type="button" class="qtool ' + tone + '" data-act="' + act + '">' +
+      '<span class="qtool-ic">' + icon(ic) + '</span><span>' + label + '</span></button>'
+    ).join('') + '</div>';
+}
+
+function upcomingDeadlinesHTML() {
+  const items = upcomingTasks().slice(0, 4);
+  const head = '<div class="between" style="margin-bottom:10px"><h2>المواعيد القادمة</h2>' +
+    btn('calendar', 'التقويم', '', 'link') + '</div>';
+  if (!items.length) {
+    return head + '<p class="quiet" style="font-size:.84rem">لا توجد مواعيد قادمة مجدولة حالياً.</p>';
+  }
+  return head + '<div class="upcoming-list">' + items.map((t) => {
+    const p = taskLocalParts(t);
+    const d = asDate(p.day);
+    const ci = getCourseIdentity(courseById(t.courseId));
+    return '<button type="button" class="upcoming-row" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '">' +
+      '<span class="date-chip"><strong>' + pad(d.getDate()) + '</strong><small>' + months[d.getMonth()] + '</small></span>' +
+      '<span class="upcoming-info"><strong><bdi>' + esc(t.title) + '</bdi></strong>' +
+      '<small><bdi>' + esc(ci.alias) + '</bdi> · ' + timeStr(p.time) + '</small></span></button>';
+  }).join('') + '</div>';
+}
+
 function aside() {
   const tasks = semesterDeliverables();
   const done = tasks.filter(isDone).length;
   const pct = tasks.length ? Math.round((100 * done) / tasks.length) : 0;
-  const hideCal = screen === 'materials' || screen === 'grades';
+  const hideCal = screen === 'materials' || screen === 'grades' || screen === 'whatsapp';
+  const qt = $('#quickTools');
+  if (qt) {
+    qt.hidden = false;
+    qt.innerHTML = quickToolsHTML();
+  }
+  const up = $('#upcoming');
+  if (up) {
+    up.hidden = hideCal;
+    if (!up.hidden) up.innerHTML = upcomingDeadlinesHTML();
+  }
   $('#mini').hidden = screen === 'calendar' || hideCal;
   if (!$('#mini').hidden) $('#mini').innerHTML = '<div class="side-caption">' + icon('calendar') + '<span>التقويم</span></div>' + cal();
   $('#progress').hidden = hideCal;
@@ -1061,9 +1197,97 @@ function aside() {
     (courseFilter ? btn('course', 'الكل', '', 'link', '') : '') + btn('courses', 'إدارة', '', 'link') + '</div></div>' +
     (courses.length ? courses.map((c) => {
       const ci = getCourseIdentity(c);
-      const cnt = isSpecial ? pool.filter((t) => t.courseId === c.id).length : pool.filter((t) => t.courseId === c.id && isDone(t) === (tabState === 'done')).length;
-      return '<button class="course ' + (courseFilter === c.id ? 'active' : '') + '" data-act="course" data-v="' + esc(c.id) + '"><i class="dot" style="--tint:' + ci.color + '"></i><bdi>' + esc(c.name) + '</bdi><span class="count">' + cnt + '</span></button>';
+      const cAll = pool.filter((t) => t.courseId === c.id);
+      const cDone = isSpecial ? 0 : cAll.filter(isDone).length;
+      const cnt = isSpecial ? cAll.length : cAll.filter((t) => isDone(t) === (tabState === 'done')).length;
+      const cpct = !isSpecial && cAll.length ? Math.round((100 * cDone) / cAll.length) : 0;
+      const wlBar = !isSpecial
+        ? '<span class="course-wl" aria-hidden="true"><span class="course-wl-bar"><i class="course-wl-fill" style="width:' + cpct + '%;background:' + ci.color + '"></i></span><small>' + cDone + '/' + cAll.length + '</small></span>'
+        : '';
+      return '<button class="course ' + (courseFilter === c.id ? 'active' : '') + '" data-act="course" data-v="' + esc(c.id) + '" aria-pressed="' + (courseFilter === c.id) + '">' +
+        '<span class="course-main"><i class="dot" style="--tint:' + ci.color + '"></i><bdi>' + esc(c.name) + '</bdi><span class="count">' + cnt + '</span></span>' +
+        wlBar + '</button>';
     }).join('') : '<p class="quiet">أضف موادك لتنظيم المهام والمحاضرات.</p>');
+}
+
+function dateStripHTML() {
+  const y = month.getFullYear();
+  const m = month.getMonth();
+  const numDays = new Date(y, m + 1, 0).getDate();
+  const all = semesterDeliverables().filter((t) => matches(t) && (viewMode === 'board' || (tabState === 'done' ? isDone(t) : !isDone(t))));
+  const shortDays = ['أحد', 'اثنين', 'ثلاثاء', 'أربعاء', 'خميس', 'جمعة', 'سبت'];
+  const monthBtns = months.map((lbl, idx) =>
+    '<button type="button" class="month-btn ' + (idx === m ? 'active' : '') + '" data-act="pickMonth" data-v="' + idx + '" aria-pressed="' + (idx === m) + '">' + lbl + '</button>'
+  ).join('');
+  const dayBtns = Array.from({ length: numDays }, (_, idx) => {
+    const dayStr = y + '-' + pad(m + 1) + '-' + pad(idx + 1);
+    const d = asDate(dayStr);
+    const ts = all.filter((t) => taskLocalParts(t).day === dayStr);
+    const colors = [...new Set(ts.map((t) => getCourseIdentity(courseById(t.courseId)).color))];
+    return '<button type="button" class="day-pill ' + (dayStr === today() ? 'today ' : '') + (dayStr === chosen ? 'picked' : '') +
+      '" data-act="day" data-v="' + dayStr + '" aria-pressed="' + (dayStr === chosen) + '" aria-label="' + fullDate(dayStr, true) + (ts.length ? ' (' + ts.length + ')' : '') + '">' +
+      '<span>' + shortDays[d.getDay()] + '</span><strong>' + pad(idx + 1) + '</strong>' +
+      '<span class="day-dots">' + colors.slice(0, 3).map((c) => '<i style="--tint:' + c + '"></i>').join('') + '</span></button>';
+  }).join('');
+  return '<div class="date-strip-wrap">' +
+    '<div class="month-strip-row"><div class="month-strip" role="group" aria-label="اختيار الشهر">' + monthBtns + '</div>' +
+    '<span class="month-year-pill" dir="ltr">' + y + '</span>' +
+    (chosen ? btn('clear', 'كل الأيام', 'close', 'control day-clear-btn', 'day') : '') + '</div>' +
+    '<div class="day-strip" role="group" aria-label="أيام الشهر">' + dayBtns + '</div></div>';
+}
+
+function locationPillHTML(t) {
+  const loc = String(t?.location || '').trim();
+  const seat = String(t?.seatNumber || '').trim();
+  if (!loc && !seat) return '';
+  const codeMatch = loc.match(/\b([A-Za-z]-\d-[A-Za-z0-9]+)\b/);
+  const shortLoc = codeMatch ? codeMatch[1] : (loc.length > 26 ? loc.slice(0, 26) + '…' : loc);
+  const parts = [];
+  if (shortLoc) parts.push(shortLoc);
+  if (seat) parts.push('مقعد ' + seat);
+  return '<span class="loc-pill" title="' + esc([loc, seat ? 'رقم المقعد: ' + seat : ''].filter(Boolean).join(' — ')) + '"><bdi>' + esc(parts.join(' · ')) + '</bdi></span>';
+}
+
+function kanbanCardHTML(t) {
+  const cObj = courseById(t.courseId);
+  const ci = getCourseIdentity(cObj);
+  const p = taskLocalParts(t);
+  const pct = taskProgressPct(t);
+  const reqCount = (t.requirements || []).length;
+  const showBar = isInProgress(t) || reqCount > 0;
+  const status = isDone(t) ? 'done' : isInProgress(t) ? 'in_progress' : 'todo';
+  const moves = status === 'todo'
+    ? [['in_progress', 'بدء'], ['done', 'إكمال']]
+    : status === 'in_progress'
+      ? [['todo', 'انتظار'], ['done', 'إكمال']]
+      : [['todo', 'إعادة فتح']];
+  return '<article class="kanban-card ' + (late(t) ? 'is-late' : '') + '" draggable="true" data-task-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' +
+    '<div class="k-top"><span class="k-chip"><bdi>' + esc(ci.alias) + '</bdi></span>' +
+    '<span class="k-type">' + typeLabel(t.type) + '</span></div>' +
+    '<button type="button" class="k-title" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(t.title) + '</bdi></button>' +
+    locationPillHTML(t) +
+    (showBar ? '<div class="k-progress"><div><small>التقدّم</small><small dir="ltr">' + pct + '%</small></div><span class="k-bar"><i style="width:' + pct + '%"></i></span></div>' : '') +
+    '<div class="k-foot"><span class="k-due">' + icon(p.hasDate ? 'calendar' : 'clock') +
+    (p.hasDate ? esc(fullDate(p.day)) : 'بدون موعد') + '</span>' +
+    '<div class="k-acts">' + moves.map(([st, lbl]) =>
+      '<button type="button" class="k-mini-btn" data-act="setStatus" data-v="' + esc(t.id + '|' + st) + '">' + lbl + '</button>'
+    ).join('') + '</div></div></article>';
+}
+
+function kanbanBoardHTML(tasks) {
+  const cols = [
+    ['todo', 'قيد الانتظار', tasks.filter((t) => !isDone(t) && !isInProgress(t)), 'dot-todo'],
+    ['in_progress', 'قيد التنفيذ', tasks.filter((t) => isInProgress(t)), 'dot-prog'],
+    ['done', 'مكتملة', tasks.filter((t) => isDone(t)), 'dot-done']
+  ];
+  return '<div class="kanban-grid" role="region" aria-label="لوحة المهام">' + cols.map(([st, label, list, dotCls]) =>
+    '<section class="kanban-col" data-drop-status="' + st + '" aria-label="' + label + '">' +
+    '<div class="kanban-col-head"><h3><i class="k-dot ' + dotCls + '"></i>' + label + '<span class="count">' + list.length + '</span></h3>' +
+    (st === 'todo' ? ib('new', 'plus', 'إضافة مهمة') : '') + '</div>' +
+    '<div class="kanban-list">' +
+    (list.length ? list.map(kanbanCardHTML).join('') : '<div class="kanban-empty">اسحب مهمة إلى هنا أو أضف جديدة</div>') +
+    '</div></section>'
+  ).join('') + '</div>';
 }
 
 function taskHTML(t, highId) {
@@ -1072,23 +1296,26 @@ function taskHTML(t, highId) {
   const attCount = (t.attachments || []).length, sender = String(t.author || '').trim();
   const headingText = t.title || ci.name;
   const sub = '<div class="metadata">' +
+    (isInProgress(t) ? '<span class="status-pill in-progress">قيد التنفيذ</span><i class="sep"></i>' : '') +
     (sender ? '<bdi class="subname">' + esc(sender) + '</bdi><i class="sep"></i>' : '') +
     (!courseFilter && sort !== 'subject' ? '<bdi class="subname">' + esc(ci.name) + '</bdi><i class="sep"></i>' : '') +
     '<span>' + typeLabel(t.type) + '</span>' +
+    (locationPillHTML(t) ? '<i class="sep"></i>' + locationPillHTML(t) : '') +
     (attCount ? '<i class="sep"></i><span class="files">' + icon('clip') + attCount + '</span>' : '') + '</div>';
   const pvAtt = (t.attachments || []).find((a) => buildMobilePreview(a));
   const pvBtn = pvAtt ? btn('previewModal', 'معاينة', 'eye', 'preview-btn task-pv-btn', t.id + '|' + pvAtt.id) : '';
   const start = high ? btn('focus', 'ابدأ الآن', 'play', 'primary start', t.id) : '';
+  const progBtn = !good ? '<button type="button" class="k-mini-btn" data-act="setStatus" data-v="' + esc(t.id + '|' + (isInProgress(t) ? 'todo' : 'in_progress')) + '" title="' + (isInProgress(t) ? 'إرجاع للانتظار' : 'نقل لقيد التنفيذ') + '">' + (isInProgress(t) ? 'إرجاع' : 'بدء') + '</button>' : '';
   const doneBtn = '<button class="donebox ' + (good ? 'yes' : '') + '" data-act="done" data-v="' + esc(t.id) + '" aria-label="حالة إكمال المهمة" aria-pressed="' + good + '"><span>' + icon('check') + '</span></button>';
   const dt = p.hasDate && (sort === 'subject' || late(t)) ? '<span class="exact">' + asDate(p.day).getDate() + ' ' + months[asDate(p.day).getMonth()] + '</span>' : '';
   const timeCol = p.hasDate
     ? '<time class="time">' + dt + clock(p.time) + '<span class="relative">' + diffWords(t) + '</span></time>'
     : '<time class="time"><span class="exact">بدون موعد</span><span class="relative">غير محدد</span></time>';
-  return '<article class="entry ' + (high ? 'isnext ' : '') + (late(t) ? 'late ' : '') + (good ? 'finished' : '') + '" data-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' +
+  return '<article class="entry ' + (high ? 'isnext ' : '') + (late(t) ? 'late ' : '') + (good ? 'finished ' : '') + (isInProgress(t) ? 'inprog' : '') + '" data-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' +
     timeCol + '<div class="axis"><span class="pin"></span></div><div class="task">' + (high ? waves : '') + tile(cObj) +
     '<div class="info">' + (high ? '<div class="tasktop">' + icon('bolt') + 'الموعد الأقرب</div>' : '') +
     '<button class="open-task" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(headingText) + '</bdi></button>' + sub +
-    '</div><div class="cardaction">' + pvBtn + start + doneBtn + '</div></div></article>';
+    '</div><div class="cardaction">' + progBtn + pvBtn + start + doneBtn + '</div></div></article>';
 }
 
 function materialCardHTML(t, badgeOverride = '') {
@@ -1121,23 +1348,44 @@ function materialCardHTML(t, badgeOverride = '') {
 
 function toolbar() {
   const tasks = semesterDeliverables();
+  const showMarkAll = viewMode === 'board' || tabState === 'active';
+  const visibleActive = showMarkAll
+    ? tasks.filter((t) => !isDone(t) && matches(t) && (!chosen || taskLocalParts(t).day === chosen))
+    : [];
   const chip = (v, txt) => btn('clear', '<bdi>' + esc(txt) + '</bdi>' + icon('close'), '', 'filter', v);
   const chipsHtml = hasFilter() ? '<div class="filters">' +
     (chosen ? chip('day', fullDate(chosen)) : '') + (courseFilter ? chip('course', courseById(courseFilter)?.name || 'مادة') : '') +
     (typeFilter ? chip('type', typeLabel(typeFilter)) : '') + (examsOnly ? chip('examsOnly', 'امتحانات وكويزات') : '') +
     (weekOnly ? chip('weekOnly', 'خلال 7 أيام') : '') + (search ? chip('search', search) : '') + btn('clear', 'مسح الكل', '', 'link', 'all') + '</div>' : '';
-  return finalsCountdownHTML() + '<div class="agenda-heading"><h2>جدول المهام</h2><p>تابع تسليماتك ومواعيدك في مكان واحد.</p></div>' + mobileCourseBar() + '<div class="tabbar"><div class="tabs">' +
-    [['active', 'المهام النشطة'], ['done', 'المكتملة']].map(([key, title]) =>
-      '<button data-act="tab" data-v="' + key + '" aria-pressed="' + (tabState === key) + '" class="tab ' + (tabState === key ? 'active' : '') + '">' + title + '<span class="count">' + tasks.filter((t) => (key === 'done') === isDone(t)).length + '</span></button>'
-    ).join('') + '</div><div class="options">' +
-    '<button class="control" data-act="sort" aria-label="ترتيب المهام">' + icon('sort') + '<span>' + ({ time: 'حسب الوقت', subject: 'حسب المادة', reverse: 'الأبعد أولًا' })[sort] + '</span>' + icon('down', 'tiny') + '</button>' +
+  const tabsHtml = viewMode === 'board'
+    ? '<div class="board-meta"><strong>لوحة المهام</strong><span class="count">' + tasks.filter((t) => matches(t) && (!chosen || taskLocalParts(t).day === chosen)).length + '</span></div>'
+    : '<div class="tabs">' +
+      [['active', 'المهام النشطة'], ['done', 'المكتملة']].map(([key, title]) =>
+        '<button data-act="tab" data-v="' + key + '" aria-pressed="' + (tabState === key) + '" class="tab ' + (tabState === key ? 'active' : '') + '">' + title + '<span class="count">' + tasks.filter((t) => (key === 'done') === isDone(t)).length + '</span></button>'
+      ).join('') + '</div>';
+  const switchHtml =
+    '<div class="view-switch" role="group" aria-label="طريقة عرض المهام">' +
+    '<button type="button" class="' + (viewMode === 'list' ? 'active' : '') + '" data-act="viewMode" data-v="list" aria-pressed="' + (viewMode === 'list') + '">' + icon('agenda') + '<span>قائمة</span></button>' +
+    '<button type="button" class="' + (viewMode === 'board' ? 'active' : '') + '" data-act="viewMode" data-v="board" aria-pressed="' + (viewMode === 'board') + '">' + icon('chart') + '<span>بورد</span></button></div>';
+  return '<div class="agenda-heading between"><div><h2>جدول المهام</h2><p>تابع تسليماتك ومواعيدك في قائمة زمنية أو لوحة Kanban تفاعلية.</p></div>' +
+    '<div class="agenda-head-acts">' +
+    (visibleActive.length ? btn('markAllDone', 'إكمال المعروض (' + visibleActive.length + ')', 'check', 'control mark-all-btn') : '') +
+    switchHtml + '</div></div>' + mobileCourseBar() + '<div class="tabbar">' + tabsHtml + '<div class="options">' +
+    (viewMode === 'list' ? '<button class="control" data-act="sort" aria-label="ترتيب المهام">' + icon('sort') + '<span>' + ({ time: 'حسب الوقت', subject: 'حسب المادة', reverse: 'الأبعد أولًا' })[sort] + '</span>' + icon('down', 'tiny') + '</button>' : '') +
+    '<button type="button" class="control" data-act="imageOcr" aria-label="مسح صورة">' + icon('camera') + '<span>مسح صورة</span></button>' +
     '<button data-act="filter" aria-label="تصفية المهام" class="control ' + (hasFilter() ? 'on' : '') + '">' + icon('filter') + '<span>تصفية</span></button></div></div>' + chipsHtml;
 }
 
 function agenda() {
+  let html = dateStripHTML() + (tabState === 'active' ? finalsCountdownHTML() : '') + toolbar();
+  if (viewMode === 'board') {
+    const boardTasks = semesterDeliverables()
+      .filter((t) => matches(t) && (!chosen || taskLocalParts(t).day === chosen))
+      .sort(byTime);
+    return html + kanbanBoardHTML(boardTasks);
+  }
   let ts = semesterDeliverables().filter((t) => matches(t) && isDone(t) === (tabState === 'done') && (!chosen || taskLocalParts(t).day === chosen)).sort(byTime);
   if (sort === 'reverse' || (tabState === 'done' && sort === 'time')) ts.reverse();
-  let html = toolbar();
   if (!ts.length) {
     const filtered = hasFilter(), completed = tabState === 'done';
     return html + '<div class="empty agenda-empty"><span class="empty-emblem">' + icon(filtered ? 'search' : completed ? 'check' : 'agenda') + '</span><div><h3>' +
@@ -1274,7 +1522,217 @@ function revokePreviewBlob() {
     activePreviewBlobUrl = '';
   }
 }
-const close = () => { revokePreviewBlob(); if (dlg.open) dlg.close(); };
+let ocrState = { file: null, previewUrl: '', rawText: '', confidence: 0, busy: false, progress: 0, statusLabel: '', parsed: null, matches: [], rows: [], mode: 'create', targetTaskId: '', error: '' };
+function revokeOcrPreview() {
+  if (ocrState.previewUrl) {
+    try { URL.revokeObjectURL(ocrState.previewUrl); } catch {}
+    ocrState.previewUrl = '';
+  }
+}
+function resetOcrState() {
+  revokeOcrPreview();
+  ocrState = { file: null, previewUrl: '', rawText: '', confidence: 0, busy: false, progress: 0, statusLabel: '', parsed: null, matches: [], rows: [], mode: 'create', targetTaskId: '', error: '' };
+}
+function renderOcrBatchHTML() {
+  const rows = ocrState.rows || [];
+  if (rows.length < 2) return '';
+  const allSemTasks = semesterTasks().filter((x) => !isMaterial(x) && !isGrade(x));
+  const matchedCount = rows.filter((r) => r.matchedTaskId).length;
+  const itemsHTML = rows.map((r, idx) => {
+    const opts = [
+      ...(r.matchedTaskId ? ['<option value="' + esc(r.matchedTaskId) + '" selected>★ تحديث (' + Math.round(r.matchScore * 100) + '%): ' + esc(r.matchedTaskTitle) + '</option>'] : []),
+      ...allSemTasks.filter((x) => x.id !== r.matchedTaskId).map((x) => '<option value="' + esc(x.id) + '">' + esc(x.title) + '</option>'),
+      '<option value=""' + (!r.matchedTaskId ? ' selected' : '') + '>+ إضافة كامتحان جديد</option>',
+    ].join('');
+    const timeTxt = r.dueTime ? (timeStr(r.dueTime) + (r.endTime ? ' – ' + timeStr(r.endTime) : '')) : '';
+    return '<div class="ocr-batch-row">' +
+      '<div class="ocr-batch-head">' +
+      '<label class="ocr-batch-check"><input type="checkbox" name="inc_' + idx + '" checked><strong><bdi>' + esc(r.courseName) + '</bdi></strong></label>' +
+      '<span class="k-chip" dir="ltr">' + esc(r.dueDay) + (r.courseCode ? ' · ' + esc(r.courseCode) : '') + '</span>' +
+      '</div>' +
+      (timeTxt ? '<small class="quiet">الوقت: ' + esc(timeTxt) + '</small>' : '') +
+      '<label>المهمة المستهدفة<select name="target_' + idx + '">' + opts + '</select></label>' +
+      '<div class="ocr-batch-fields">' +
+      '<label>القاعة / المكان<input name="loc_' + idx + '" dir="auto" value="' + esc(r.location || '') + '" placeholder="مثال: D-2-L4"></label>' +
+      '<label>رقم المقعد<input name="seat_' + idx + '" dir="ltr" value="' + esc(r.seatNumber || '') + '" placeholder="8177"></label>' +
+      '</div></div>';
+  }).join('');
+  return '<form id="ocrBatchForm" class="secondary">' +
+    '<div class="ocr-diff-box"><strong>تم اكتشاف ' + rows.length + ' امتحانات في الجدول</strong>' +
+    '<span>' + matchedCount + ' مطابقة لامتحانات موجودة — جاهزة لإضافة القاعة والمقعد تلقائياً بدون تكرار.</span></div>' +
+    '<div class="ocr-batch-list">' + itemsHTML + '</div>' +
+    '<div class="actions"><button type="submit" class="primary">' + icon('check') + 'تحديث ودمج الكل (' + rows.length + ' امتحانات)</button>' + btn('close', 'إلغاء') + '</div></form>';
+}
+function renderOcrDiffHTML() {
+  if (ocrState.mode !== 'merge' || !ocrState.targetTaskId || !ocrState.parsed) return '';
+  const target = byId(ocrState.targetTaskId);
+  if (!target) return '';
+  const f = $('#ocrForm');
+  const edited = {
+    title: f ? String(f.querySelector('[name="title"]')?.value || ocrState.parsed.title) : ocrState.parsed.title,
+    courseId: f ? String(f.querySelector('[name="course"]')?.value || '') : ocrState.parsed.courseId,
+    type: f ? String(f.querySelector('[name="type"]')?.value || ocrState.parsed.type) : ocrState.parsed.type,
+    dueAt: (() => {
+      if (!f) return ocrState.parsed.dueAt;
+      const w = String(f.querySelector('[name="when"]')?.value || '').trim();
+      const h = String(f.querySelector('[name="hour"]')?.value || '23:59').trim() || '23:59';
+      if (!w) return '';
+      const d = new Date(w + 'T' + h);
+      return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+    })(),
+    notes: f ? String(f.querySelector('[name="notes"]')?.value || '') : ocrState.parsed.notes,
+    requirements: ocrState.parsed.requirements || [],
+  };
+  const pv = window.MasarImageOcr.computeMergePreview(target, ocrState.parsed, edited);
+  if (!pv.hasChanges) {
+    return '<div class="ocr-diff-box"><strong>لا توجد معلومات جديدة مختلفة عن المهمة الحالية.</strong></div>';
+  }
+  const items = [];
+  if (pv.deadlineUpdatedFrom) {
+    const oldD = new Date(pv.previousDueAt), newD = new Date(pv.nextDueAt);
+    items.push('<li class="ocr-diff-warn">تحديث الموعد: ' + esc(Number.isNaN(oldD.getTime()) ? pv.previousDueAt : oldD.toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' })) + ' ← <strong>' + esc(Number.isNaN(newD.getTime()) ? pv.nextDueAt : newD.toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' })) + '</strong></li>');
+  } else if (pv.deadlineChanged) {
+    const newD = new Date(pv.nextDueAt);
+    items.push('<li>إضافة موعد تسليم جديد: <strong>' + esc(Number.isNaN(newD.getTime()) ? pv.nextDueAt : newD.toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' })) + '</strong></li>');
+  }
+  if (pv.courseFilled) items.push('<li>ربط المهمة بالمادة المستخرجة</li>');
+  if (pv.typeFilled) items.push('<li>تحديث نوع المهمة إلى: <strong>' + esc(typeLabel(pv.patch.type)) + '</strong></li>');
+  if (pv.extraNotesLines.length) items.push('<li>إضافة <strong>' + pv.extraNotesLines.length + '</strong> سطر معلومات جديدة للملاحظات (بدون حذف الملاحظات القديمة)</li>');
+  if (pv.newRequirements.length) items.push('<li>إضافة <strong>' + pv.newRequirements.length + '</strong> نقطة جديدة لقائمة المطلوب</li>');
+  return '<div class="ocr-diff-box"><strong>ملخص التعديلات التي ستُضاف إلى «' + esc(target.title) + '»:</strong><ul>' + items.join('') + '</ul></div>';
+}
+function imageOcrDialog(keepState = false) {
+  lastDialogKind = 'ocr';
+  if (!keepState) resetOcrState();
+  const courses = semesterCourses();
+  const allSemTasks = semesterTasks();
+  const p = ocrState.parsed;
+  const defType = p?.type || (screen === 'materials' ? 'material' : screen === 'grades' ? 'grade' : 'assignment');
+  const isNoDue = defType === 'material' || defType === 'grade';
+  const matchIds = new Set((ocrState.matches || []).map((m) => m.task.id));
+  const otherTasks = allSemTasks.filter((x) => !matchIds.has(x.id));
+  const targetOptions = [
+    ...(ocrState.matches || []).map((m) => '<option value="' + esc(m.task.id) + '" ' + (ocrState.targetTaskId === m.task.id ? 'selected' : '') + '>★ ' + Math.round(m.score * 100) + '% تطابق — ' + esc(m.task.title) + '</option>'),
+    ...otherTasks.map((x) => '<option value="' + esc(x.id) + '" ' + (ocrState.targetTaskId === x.id ? 'selected' : '') + '>' + esc(x.title) + '</option>'),
+  ].join('');
+  show(
+    'مسح صورة (OCR) والدمج الذكي',
+    '<div class="secondary">' +
+    '<label class="ocr-dropzone" id="ocrDropzone">' + icon('camera') +
+    '<strong>' + (ocrState.file ? 'تغيير الصورة (' + esc(ocrState.file.name || 'صورة') + ')' : 'التقط صورة أو اخترها من المعرض') + '</strong>' +
+    '<small>يعمل بالعربي والإنجليزي بدون مفتاح API — يمكنك أيضاً لصق صورة (Ctrl+V)</small>' +
+    '<input type="file" id="ocrImageInput" accept="image/*" capture="environment"></label>' +
+    (ocrState.previewUrl ? '<div class="ocr-preview-wrap"><img class="ocr-preview-img" src="' + esc(ocrState.previewUrl) + '" alt="معاينة الصورة">' +
+      (ocrState.file && !ocrState.busy ? btn('ocrRun', 'إعادة استخراج النص', 'reset', 'control') : '') + '</div>' : '') +
+    (ocrState.busy ? '<div class="ocr-progress"><div class="between"><small>' + esc(ocrState.statusLabel || 'جاري المعالجة...') + '</small><small dir="ltr">' + ocrState.progress + '%</small></div><div class="ocr-progress-bar"><i class="ocr-progress-fill" style="width:' + ocrState.progress + '%"></i></div></div>' : '') +
+    (ocrState.error ? '<p class="warn" style="font-size:.84rem">' + esc(ocrState.error) + '</p>' : '') +
+    '<label>النص المستخرج (يمكنك تعديله قبل التحليل)<textarea id="ocrTextArea" dir="auto" rows="4" placeholder="سيظهر النص المكتوب في الصورة هنا...">' + esc(ocrState.rawText) + '</textarea></label>' +
+    '<div class="actions">' + btn('ocrReparse', 'تحليل النص ومطابقة الموجود', 'bolt', 'control') + '</div>' +
+    ((ocrState.rows || []).length >= 2 ? renderOcrBatchHTML() : (p ? '<form id="ocrForm" class="secondary">' +
+      '<div class="ocr-mode-switch" role="group" aria-label="طريقة الحفظ">' +
+      '<button type="button" class="ocr-mode-btn ' + (ocrState.mode === 'create' ? 'active' : '') + '" data-act="ocrMode" data-v="create">' + icon('plus') + 'إضافة مهمة جديدة</button>' +
+      '<button type="button" class="ocr-mode-btn ' + (ocrState.mode === 'merge' ? 'active' : '') + '" data-act="ocrMode" data-v="merge">' + icon('edit') + 'تعديل ودمج مع موجودة' + (ocrState.matches.length ? ' (' + ocrState.matches.length + ')' : '') + '</button></div>' +
+      (ocrState.mode === 'merge'
+        ? '<label>اختر المهمة التي تريد تعديلها ودمج المعلومات فيها<select id="ocrTargetSelect">' + (targetOptions || '<option value="">لا توجد مهام بعد</option>') + '</select></label>' +
+          '<div id="ocrDiffSlot">' + renderOcrDiffHTML() + '</div>'
+        : '') +
+      '<label>العنوان<input name="title" dir="auto" value="' + esc(p.title || '') + '" required maxlength="180"></label>' +
+      '<label>المادة<select name="course"><option value="">— عام —</option>' + courses.map((c) => '<option value="' + esc(c.id) + '" ' + ((p.courseId || '') === c.id ? 'selected' : '') + '>' + esc(c.name) + '</option>').join('') + '</select></label>' +
+      '<label>النوع<select name="type">' + TYPE_META.map((tm) => '<option value="' + tm.key + '" ' + (defType === tm.key ? 'selected' : '') + '>' + tm.label + '</option>').join('') + '</select></label>' +
+      '<div class="fields" id="ocrDateFields"' + (isNoDue ? ' hidden' : '') + '><label>التاريخ<input name="when" type="date" value="' + esc(isNoDue ? '' : (p.dueDay || '')) + '"></label><label>الوقت<input name="hour" dir="ltr" type="time" value="' + esc(p.dueTime || '23:59') + '"></label></div>' +
+      '<div class="fields"><label>القاعة / المكان<input name="location" dir="auto" value="' + esc(p.location || '') + '" maxlength="240" placeholder="مثال: D-2-L4"></label><label>رقم المقعد<input name="seatNumber" dir="ltr" value="' + esc(p.seatNumber || '') + '" maxlength="40" placeholder="8177"></label></div>' +
+      '<label>المعلومات / الملاحظات<textarea name="notes" dir="auto" rows="3" maxlength="4000">' + esc(p.notes || '') + '</textarea></label>' +
+      '<div class="actions"><button type="submit" class="primary">' + icon('check') + (ocrState.mode === 'merge' ? 'تحديث ودمج المعلومات' : 'إضافة المهمة') + '</button>' + btn('close', 'إلغاء') + '</div></form>'
+      : '')) +
+    '</div>'
+  );
+  $('#ocrForm [name="type"]')?.addEventListener('change', (e) => {
+    const hide = e.target.value === 'material' || e.target.value === 'grade';
+    const df = $('#ocrDateFields');
+    if (df) df.hidden = hide;
+    refreshOcrDiffSlot();
+  });
+  ['input', 'change'].forEach((evt) => {
+    $('#ocrForm')?.addEventListener(evt, () => refreshOcrDiffSlot());
+  });
+  const dz = $('#ocrDropzone');
+  if (dz) {
+    dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag-over'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('drag-over'));
+    dz.addEventListener('drop', (e) => {
+      e.preventDefault(); dz.classList.remove('drag-over');
+      const f = e.dataTransfer?.files?.[0];
+      if (f) void runImageOcrFile(f);
+    });
+  }
+}
+function refreshOcrDiffSlot() {
+  const slot = $('#ocrDiffSlot');
+  if (slot) slot.innerHTML = renderOcrDiffHTML();
+}
+function applyOcrParse(rawText) {
+  ocrState.rawText = String(rawText || '').trim();
+  if (!ocrState.rawText) {
+    ocrState.parsed = null; ocrState.matches = []; ocrState.rows = []; ocrState.error = 'لم يُعثر على نص — عدّل أو الصق النص يدوياً.';
+    imageOcrDialog(true); return;
+  }
+  const ocr = window.MasarImageOcr;
+  if (!ocr) { ocrState.error = 'وحدة قراءة الصور غير محمّلة.'; imageOcrDialog(true); return; }
+  ocrState.error = '';
+  const semId = activeSemester()?.id || 'sem_current';
+  const tableRows = typeof ocr.parseExamTable === 'function'
+    ? ocr.parseExamTable(ocrState.rawText, semesterCourses(), semesterTasks(), semId, new Date())
+    : [];
+  ocrState.rows = tableRows.length >= 2 ? tableRows : [];
+  ocrState.parsed = ocr.parseAcademicText(ocrState.rawText, semesterCourses(), new Date());
+  ocrState.matches = ocr.findBestMatches(ocrState.parsed, semesterTasks(), semId);
+  if (ocrState.matches.length && ocrState.matches[0].score >= 0.45) {
+    ocrState.mode = 'merge';
+    ocrState.targetTaskId = ocrState.matches[0].task.id;
+  } else {
+    ocrState.mode = 'create';
+    ocrState.targetTaskId = ocrState.matches[0]?.task.id || semesterTasks()[0]?.id || '';
+  }
+  imageOcrDialog(true);
+}
+async function runImageOcrFile(file) {
+  if (!file) return;
+  const ocr = window.MasarImageOcr;
+  if (!ocr) { toast('وحدة قراءة الصور غير جاهزة'); return; }
+  revokeOcrPreview();
+  ocrState.file = file;
+  ocrState.previewUrl = URL.createObjectURL(file);
+  ocrState.busy = true;
+  ocrState.error = '';
+  ocrState.progress = 5;
+  ocrState.statusLabel = 'جاري تجهيز الصورة...';
+  imageOcrDialog(true);
+  try {
+    const res = await ocr.extractTextFromImage(file, {
+      langs: 'ara+eng',
+      onProgress: (info) => {
+        ocrState.progress = info.progress || 0;
+        ocrState.statusLabel = info.label || '';
+        const fill = dlg.querySelector('.ocr-progress-fill');
+        const lbl = dlg.querySelector('.ocr-progress small');
+        const pct = dlg.querySelector('.ocr-progress small[dir="ltr"]');
+        if (fill) fill.style.width = ocrState.progress + '%';
+        if (lbl) lbl.textContent = ocrState.statusLabel;
+        if (pct) pct.textContent = ocrState.progress + '%';
+      }
+    });
+    ocrState.busy = false;
+    ocrState.confidence = res.confidence || 0;
+    applyOcrParse(res.text);
+    toast(res.text ? 'تم استخراج النص ومطابقة المهام الموجودة ✓' : 'لم يُقرأ نص واضح — يمكنك كتابته أو لصقه يدوياً');
+  } catch (err) {
+    ocrState.busy = false;
+    ocrState.error = err?.message || 'تعذر استخراج النص من الصورة';
+    imageOcrDialog(true);
+  }
+}
+
+const close = () => { revokePreviewBlob(); revokeOcrPreview(); if (dlg.open) dlg.close(); };
 function show(title, html, drawer = false) {
   revokePreviewBlob();
   dlg.className = drawer ? 'drawer' : '';
@@ -1283,7 +1741,7 @@ function show(title, html, drawer = false) {
   else (dlg.querySelector('[autofocus]') || dlg.querySelector('.dhead button'))?.focus();
   dlg.scrollTop = 0;
 }
-dlg.addEventListener('close', () => { lastDialogKind = ''; revokePreviewBlob(); });
+dlg.addEventListener('close', () => { lastDialogKind = ''; revokePreviewBlob(); revokeOcrPreview(); });
 dlg.addEventListener('click', (e) => {
   if (e.target === dlg) {
     const b = dlg.getBoundingClientRect();
@@ -1332,6 +1790,10 @@ function showDetail(t) {
     '<h3 class="bigtitle"><bdi>' + esc(t.title) + '</bdi></h3>' +
     moveBarHTML +
     (noDue ? '' : deadlinePanel) +
+    ((t.location || t.seatNumber) ? '<div class="detail-loc-card">' +
+      (t.location ? '<div><small>المكان / اللجنة</small><strong dir="auto">' + esc(t.location) + '</strong></div>' : '') +
+      (t.seatNumber ? '<div><small>رقم المقعد</small><strong dir="ltr">' + esc(t.seatNumber) + '</strong></div>' : '') +
+      '</div>' : '') +
     (t.notes ? '<div class="secondary"><h3>التفاصيل والملاحظات</h3><p class="notes" dir="auto">' + esc(t.notes) + '</p></div>' : '') +
     (noDue ? '' : reqsHTML) + filesHTML +
     (noDue ? '' : '<div class="actions">' + (!good ? btn('focus', 'بدء التركيز', 'timer', 'primary', t.id) : '') + btn('done', good ? 'إعادة فتح' : 'إكمال المهمة', good ? 'reset' : 'check', 'control', t.id) + '</div>') +
@@ -1347,11 +1809,13 @@ function showEdit(t = null) {
   const courses = semesterCourses();
   show(
     t ? 'تعديل' : (defType === 'material' ? 'إضافة محاضرة / شرح' : defType === 'grade' ? 'إضافة درجات' : 'إضافة مهمة'),
+    (!t ? '<div class="between panel" style="padding:10px 12px;margin-bottom:8px"><span style="font-size:.84rem;font-weight:600">عندك صورة لموعد أو بوست؟</span>' + btn('imageOcr', 'مسح صورة (OCR)', 'camera', 'control') + '</div>' : '') +
     '<form class="secondary" id="edit" data-id="' + esc(t?.id || '') + '">' +
     '<label>العنوان<input dir="auto" name="title" value="' + esc(t?.title || '') + '" required maxlength="180" autofocus></label>' +
     '<label>المادة<select name="course"><option value="">— عام —</option>' + courses.map((c) => '<option value="' + esc(c.id) + '" ' + ((t?.courseId || courseFilter) === c.id ? 'selected' : '') + '>' + esc(c.name) + '</option>').join('') + '</select></label>' +
     '<label>النوع<select name="type">' + TYPE_META.map((tm) => '<option value="' + tm.key + '" ' + (defType === tm.key ? 'selected' : '') + '>' + tm.label + '</option>').join('') + '</select></label>' +
     '<div class="fields" id="editDateFields"' + (isNoDue ? ' hidden' : '') + '><label>التاريخ<input name="when" type="date" value="' + esc(isNoDue ? '' : (p.hasDate ? p.day : today())) + '"></label><label>الوقت<input name="hour" dir="ltr" type="time" value="' + esc(p.hasDate ? p.time : '23:59') + '"></label></div>' +
+    (!isNoDue ? '<div class="fields"><label>مكان القاعة / اللجنة<input name="location" dir="auto" value="' + esc(t?.location || '') + '" maxlength="240" placeholder="مثال: D-2-L4"></label><label>رقم المقعد<input name="seatNumber" dir="ltr" value="' + esc(t?.seatNumber || '') + '" maxlength="40" placeholder="8177"></label></div>' : '') +
     '<label>ملاحظات وتفاصيل<textarea dir="auto" name="notes">' + esc(t?.notes || '') + '</textarea></label>' +
     '<div class="actions"><button class="primary" type="submit">' + icon('check') + 'حفظ</button>' + btn('close', 'إلغاء') + '</div></form>'
   );
@@ -1496,7 +1960,25 @@ async function action(a, v) {
   switch (a) {
     case 'home': case 'agenda': clearAll(); tabState = 'active'; screen = 'agenda'; close(); render(true); break;
     case 'more':
-      show('المزيد', '<div class="choices">' + navItems.filter(([k]) => !mobileNav.has(k)).map(([k, label]) => btn(k, label, k, 'choice')).join('') + '</div>');
+      show('المزيد', '<div class="choices">' + btn('imageOcr', 'مسح صورة (OCR)', 'camera', 'choice') + navItems.filter(([k]) => !mobileNav.has(k)).map(([k, label]) => btn(k, label, k, 'choice')).join('') + '</div>');
+      break;
+    case 'imageOcr':
+      imageOcrDialog(false);
+      break;
+    case 'ocrRun':
+      if (ocrState.file) void runImageOcrFile(ocrState.file);
+      break;
+    case 'ocrReparse': {
+      const txt = $('#ocrTextArea')?.value ?? ocrState.rawText;
+      applyOcrParse(txt);
+      break;
+    }
+    case 'ocrMode':
+      ocrState.mode = v === 'merge' ? 'merge' : 'create';
+      if (ocrState.mode === 'merge' && !ocrState.targetTaskId) {
+        ocrState.targetTaskId = ocrState.matches[0]?.task.id || semesterTasks()[0]?.id || '';
+      }
+      imageOcrDialog(true);
       break;
     case 'calendar': clearAll(); screen = 'calendar'; close(); render(true); break;
     case 'materials': chosen = ''; typeFilter = ''; screen = 'materials'; folded.clear(); close(); render(true); break;
@@ -1590,14 +2072,52 @@ async function action(a, v) {
     }
     case 'detail': showDetail(t); break;
     case 'edit': showEdit(t); break;
+    case 'viewMode':
+      viewMode = v === 'board' ? 'board' : 'list';
+      try { localStorage.setItem('msr.mobile.viewMode', viewMode); } catch {}
+      render();
+      break;
+    case 'pickMonth':
+      {
+        const mIdx = Number(v);
+        if (!Number.isInteger(mIdx) || mIdx < 0 || mIdx > 11) break;
+        month = new Date(month.getFullYear(), mIdx, 1, 12);
+      }
+      render();
+      break;
+    case 'setStatus': {
+      const [tid, nextSt] = String(v || '').split('|');
+      setTaskStatus(tid, nextSt);
+      break;
+    }
+    case 'markAllDone': {
+      const visible = semesterDeliverables().filter((x) => !isDone(x) && matches(x) && (!chosen || taskLocalParts(x).day === chosen));
+      if (!visible.length) break;
+      if (!confirm('تحديد ' + visible.length + ' مهمة كمكتملة؟')) break;
+      const now = isoNow();
+      for (const x of visible) {
+        x.status = 'done';
+        x.completedAt = now;
+        x.updatedAt = now;
+        if (focusSession?.id === x.id) focusSession = null;
+      }
+      saveLocalState(true);
+      playChime();
+      celebrateBadge('رائع! أنجزت كل المهام المعروضة', visible.length + ' مهمة مكتملة');
+      render();
+      toast('تم إكمال ' + visible.length + ' مهمة ✓ (جاري المزامنة)');
+      break;
+    }
+    case 'dismissCelebrate': {
+      clearTimeout(celebrateTimer);
+      const cb = $('#celebrate');
+      if (cb) { cb.classList.remove('show'); cb.hidden = true; }
+      break;
+    }
     case 'done':
       if (!t) return;
-      t.status = isDone(t) ? 'todo' : 'done';
-      t.completedAt = t.status === 'done' ? isoNow() : '';
-      t.updatedAt = isoNow();
-      saveLocalState(true);
-      if (t.status === 'done') playChime();
-      close(); render(); toast(t.status === 'done' ? 'تم إكمال المهمة ✓ (جاري المزامنة)' : 'عادت المهمة إلى الجدول');
+      setTaskStatus(t.id, isDone(t) ? 'todo' : 'done');
+      close();
       break;
     case 'delete':
       if (!t) return;
@@ -1675,7 +2195,9 @@ async function action(a, v) {
         const media = spec.mode === 'img'
           ? '<img class="preview-img" src="' + esc(spec.url) + '">'
           : '<iframe class="preview-frame" src="' + esc(spec.url) + '"></iframe>';
-        show('معاينة: ' + esc(att.name), '<div class="preview-box"><div class="preview-bar"><strong>' + esc(att.name) + '</strong><a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="' + esc(att.originalUrl || spec.url) + '" target="_blank" rel="noopener noreferrer">فتح خارجي</a></div>' + media + '</div>');
+        const extHref = safeHttpUrl(att.originalUrl) || safeHttpUrl(spec.url);
+        const extLink = extHref ? '<a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="' + esc(extHref) + '" target="_blank" rel="noopener noreferrer">فتح خارجي</a>' : '';
+        show('معاينة: ' + esc(att.name), '<div class="preview-box"><div class="preview-bar"><strong>' + esc(att.name) + '</strong>' + extLink + '</div>' + media + '</div>');
         dlg.className = 'preview-modal';
       }
       break;
@@ -1801,7 +2323,11 @@ async function action(a, v) {
           const lm = notesTxt.match(rx);
           if (lm && lm[1].trim()) locParts.push(lm[1].trim());
         }
-        const locStr = String(x.location || locParts.join(' — ')).trim();
+        let locStr = String(x.location || locParts.join(' — ')).trim();
+        const seatStr = String(x.seatNumber || '').trim();
+        if (seatStr && !locStr.includes(seatStr)) {
+          locStr = locStr ? (locStr + ' — مقعد ' + seatStr) : ('مقعد ' + seatStr);
+        }
         lines.push('BEGIN:VEVENT', 'UID:' + x.id + '@masar.mobile', 'DTSTAMP:' + stamp, 'DTSTART:' + toIcsDt(st), 'DTEND:' + toIcsDt(due),
           'SUMMARY:' + escIcs((cn ? '[' + cn + '] ' : '') + (x.title || '')),
           'DESCRIPTION:' + escIcs(notesTxt),
@@ -1846,6 +2372,13 @@ document.addEventListener('change', async (e) => {
     target.updatedAt = isoNow();
     saveLocalState(true);
     showDetail(target);
+  } else if (el.id === 'ocrImageInput') {
+    const file = el.files?.[0];
+    if (file) void runImageOcrFile(file);
+    el.value = '';
+  } else if (el.id === 'ocrTargetSelect') {
+    ocrState.targetTaskId = String(el.value || '');
+    refreshOcrDiffSlot();
   } else if (el.id === 'backupImportInput') {
     const file = el.files?.[0];
     if (!file) return;
@@ -1878,16 +2411,18 @@ document.addEventListener('submit', async (e) => {
       if (!Number.isNaN(d.getTime())) dueAt = d.toISOString();
     }
     const now = isoNow();
+    const locVal = String(fd.get('location') || '').trim().slice(0, 240);
+    const seatVal = String(fd.get('seatNumber') || '').trim().slice(0, 40);
     if (f.dataset.id) {
       const target = byId(f.dataset.id);
       if (target) {
-        Object.assign(target, { title, courseId: String(fd.get('course') || ''), type: typeVal, dueAt, notes: String(fd.get('notes') || '').trim(), updatedAt: now });
+        Object.assign(target, { title, courseId: String(fd.get('course') || ''), type: typeVal, dueAt, location: locVal, seatNumber: seatVal, notes: String(fd.get('notes') || '').trim(), updatedAt: now });
       }
     } else {
       dbState.tasks.push({
         id: uid('task'), semesterId: activeSemester()?.id || 'sem_current', courseId: String(fd.get('course') || ''),
         author: '', title, type: typeVal, priority: typeVal === 'exam' ? 'high' : 'medium', status: 'todo',
-        dueAt, notes: String(fd.get('notes') || '').trim(), requirements: [], attachments: [],
+        dueAt, location: locVal, seatNumber: seatVal, notes: String(fd.get('notes') || '').trim(), requirements: [], attachments: [],
         sourceType: 'mobile', sourceName: 'موبايل مسار', createdAt: now, updatedAt: now
       });
     }
@@ -1923,6 +2458,105 @@ document.addEventListener('submit', async (e) => {
     saveLocalState(true);
     toast('تم حفظ جدول التنبيهات المخصص ومزامنته ✓');
     settingsDialog();
+  } else if (f.id === 'ocrBatchForm') {
+    const rows = ocrState.rows || [];
+    const now = isoNow();
+    let updatedCnt = 0;
+    let createdCnt = 0;
+    for (let idx = 0; idx < rows.length; idx++) {
+      if (!fd.get('inc_' + idx)) continue;
+      const base = rows[idx];
+      const targetId = String(fd.get('target_' + idx) || '').trim();
+      const locVal = String(fd.get('loc_' + idx) || '').trim().slice(0, 240);
+      const seatVal = String(fd.get('seat_' + idx) || '').trim().slice(0, 40);
+      const editedRow = { ...base, location: locVal, seatNumber: seatVal };
+      if (targetId) {
+        const target = byId(targetId);
+        if (!target) continue;
+        const pv = window.MasarImageOcr.computeRowMergePreview(target, editedRow);
+        if (pv.deadlineChanged && pv.previousDueAt) {
+          target.deadlineHistory = [...(target.deadlineHistory || []), {
+            previousDueAt: pv.previousDueAt, newDueAt: pv.nextDueAt, changedAt: now, sourceName: 'مسح جدول امتحانات (OCR)'
+          }];
+          target.snoozedUntil = '';
+        }
+        if (pv.patch.dueAt) target.dueAt = pv.patch.dueAt;
+        target.courseId = pv.patch.courseId;
+        target.location = pv.patch.location;
+        target.seatNumber = pv.patch.seatNumber;
+        target.notes = pv.patch.notes;
+        target.updatedAt = now;
+        updatedCnt++;
+      } else {
+        dbState.tasks.push({
+          id: uid('task'), semesterId: activeSemester()?.id || 'sem_current', courseId: editedRow.courseId,
+          author: '', title: editedRow.title, type: 'exam', priority: 'high', status: 'todo',
+          dueAt: editedRow.dueAt, location: editedRow.location, seatNumber: editedRow.seatNumber,
+          deadlineHistory: [], notes: editedRow.notes, requirements: [], attachments: [],
+          sourceType: 'ocr', sourceName: 'مسح جدول امتحانات (OCR)', createdAt: now, updatedAt: now
+        });
+        createdCnt++;
+      }
+    }
+    saveLocalState(true);
+    close(); render(true);
+    toast('تم تحديث ' + updatedCnt + ' امتحان (القاعة والمقعد)' + (createdCnt ? ' وإضافة ' + createdCnt + ' جديد' : '') + ' ✓');
+  } else if (f.id === 'ocrForm') {
+    const title = String(fd.get('title') || '').trim();
+    if (!title) return;
+    const typeVal = String(fd.get('type') || 'assignment');
+    const courseVal = String(fd.get('course') || '');
+    const when = String(fd.get('when') || '').trim();
+    const hour = String(fd.get('hour') || '23:59').trim() || '23:59';
+    let dueAt = '';
+    if (when && typeVal !== 'material' && typeVal !== 'grade') {
+      const d = new Date(when + 'T' + hour);
+      if (!Number.isNaN(d.getTime())) dueAt = d.toISOString();
+    }
+    const notesVal = String(fd.get('notes') || '').trim();
+    const locVal = String(fd.get('location') || '').trim().slice(0, 240);
+    const seatVal = String(fd.get('seatNumber') || '').trim().slice(0, 40);
+    const now = isoNow();
+    if (ocrState.mode === 'merge' && ocrState.targetTaskId) {
+      const target = byId(ocrState.targetTaskId);
+      if (!target) { toast('اختر المهمة المطلوب تحديثها'); return; }
+      const pv = window.MasarImageOcr.computeMergePreview(target, ocrState.parsed, {
+        title, courseId: courseVal, type: typeVal, dueAt, notes: notesVal, location: locVal, seatNumber: seatVal, requirements: ocrState.parsed?.requirements || []
+      });
+      if (pv.deadlineUpdatedFrom) {
+        target.deadlineHistory = [...(target.deadlineHistory || []), {
+          previousDueAt: pv.previousDueAt, newDueAt: pv.nextDueAt, changedAt: now, sourceName: 'مسح صورة (OCR)'
+        }];
+      }
+      if (pv.patch.dueAt) target.dueAt = pv.patch.dueAt;
+      if (pv.deadlineChanged) target.snoozedUntil = '';
+      if (pv.patch.location) target.location = pv.patch.location;
+      if (pv.patch.seatNumber) target.seatNumber = pv.patch.seatNumber;
+      target.courseId = pv.patch.courseId;
+      target.type = pv.patch.type;
+      target.notes = pv.patch.notes;
+      if (pv.newRequirements.length) {
+        target.requirements = [...(target.requirements || []), ...pv.newRequirements.map((txt) => ({ id: uid('req'), text: txt, done: false }))];
+      }
+      target.updatedAt = now;
+      saveLocalState(true);
+      close(); render(true);
+      toast('تم تحديث المهمة ودمج المعلومات الجديدة ✓');
+    } else {
+      dbState.tasks.push({
+        id: uid('task'), semesterId: activeSemester()?.id || 'sem_current', courseId: courseVal,
+        author: '', title, type: typeVal, priority: typeVal === 'exam' ? 'high' : 'medium', status: 'todo',
+        dueAt, location: locVal, seatNumber: seatVal, deadlineHistory: [], notes: notesVal,
+        requirements: (ocrState.parsed?.requirements || []).map((txt) => ({ id: uid('req'), text: txt, done: false })),
+        attachments: [], sourceType: 'ocr', sourceName: 'مسح صورة (OCR)', createdAt: now, updatedAt: now
+      });
+      saveLocalState(true);
+      close();
+      if (typeVal === 'material') screen = 'materials';
+      else if (typeVal === 'grade') screen = 'grades';
+      render(true);
+      toast('تمت إضافة المهمة من الصورة ✓');
+    }
   } else if (f.id === 'fbCfgForm') {
     const parsed = parseFirebaseConfigInput(fd.get('cfgText'));
     if (!parsed) { toast('تأكد من لصق apiKey و projectId بشكل صحيح'); return; }
@@ -1932,6 +2566,55 @@ document.addEventListener('submit', async (e) => {
     close();
     await initFirebase();
   }
+});
+
+// Paste image directly into OCR dialog (Ctrl+V)
+document.addEventListener('paste', (e) => {
+  if (!dlg.open || lastDialogKind !== 'ocr') return;
+  const items = [...(e.clipboardData?.items || [])];
+  const imgItem = items.find((it) => it.kind === 'file' && /^image\//i.test(it.type));
+  if (imgItem) {
+    const file = imgItem.getAsFile();
+    if (file) { e.preventDefault(); void runImageOcrFile(file); }
+  }
+});
+
+// Kanban drag-and-drop status transitions
+document.addEventListener('dragstart', (e) => {
+  const card = e.target.closest?.('.kanban-card[data-task-id]');
+  if (!card) return;
+  draggingTaskId = card.dataset.taskId;
+  card.classList.add('dragging');
+  try {
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', draggingTaskId);
+  } catch {}
+});
+document.addEventListener('dragover', (e) => {
+  const col = e.target.closest?.('.kanban-col[data-drop-status]');
+  if (!col || !draggingTaskId) return;
+  e.preventDefault();
+  try { e.dataTransfer.dropEffect = 'move'; } catch {}
+  $$('.kanban-col.drag-over').forEach((el) => { if (el !== col) el.classList.remove('drag-over'); });
+  col.classList.add('drag-over');
+});
+document.addEventListener('dragleave', (e) => {
+  const col = e.target.closest?.('.kanban-col[data-drop-status]');
+  if (col && !col.contains(e.relatedTarget)) col.classList.remove('drag-over');
+});
+document.addEventListener('drop', (e) => {
+  const col = e.target.closest?.('.kanban-col[data-drop-status]');
+  if (!col) return;
+  e.preventDefault();
+  col.classList.remove('drag-over');
+  const taskId = draggingTaskId;
+  draggingTaskId = null;
+  if (taskId) setTaskStatus(taskId, col.dataset.dropStatus);
+});
+document.addEventListener('dragend', () => {
+  draggingTaskId = null;
+  $$('.kanban-card.dragging').forEach((el) => el.classList.remove('dragging'));
+  $$('.kanban-col.drag-over').forEach((el) => el.classList.remove('drag-over'));
 });
 
 // =========================================================

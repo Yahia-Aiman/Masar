@@ -19,6 +19,7 @@
 <link rel="stylesheet" href="desktop-extras.css">
 <link rel="stylesheet" href="mobile-pwa.css">
 <script src="firebase-config.js"></script>
+<script src="image-ocr.js"></script>
 <script type="module" src="mobile-app.js"></script>
 </head>
 <body>
@@ -42,6 +43,8 @@
  <section id="overview" aria-label="ملخص الفصل الدراسي" hidden></section>
  <main id="main" tabindex="-1"></main>
  <aside class="side" aria-label="التقويم والمواد">
+  <section id="quickTools" class="surface"></section>
+  <section id="upcoming" class="surface"></section>
   <section id="mini" class="surface"></section>
   <section id="progress" class="surface"></section>
   <section id="courses" class="surface"></section>
@@ -57,5 +60,6 @@
 </div>
 <dialog id="modal" aria-labelledby="dialogTitle"></dialog>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div id="celebrate" class="celebrate-badge" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

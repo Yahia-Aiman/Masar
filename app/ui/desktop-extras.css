@@ -513,3 +513,35 @@ html.light .review-banner{background:#fff4e6;border-color:#f0c48a}
 .pdf-hit p{font-size:.82rem;line-height:1.55;overflow-wrap:anywhere}
 .pdf-local-badge{display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:.76rem;font-weight:600;background:rgba(89,218,186,.14);border:1px solid rgba(89,218,186,.35);color:var(--good)}
 html.light .pdf-local-badge{background:#e5f8f1;border-color:#98d9c0;color:#14684c}
+
+/* Image OCR & Smart Merge Modal */
+.ocr-dropzone{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:18px 14px;border-radius:14px;border:2px dashed var(--edge);background:var(--lift);text-align:center;cursor:pointer;transition:border-color .15s,background .15s;min-width:0}
+.ocr-dropzone:hover,.ocr-dropzone.drag-over{border-color:var(--accent);background:var(--active)}
+.ocr-dropzone strong{font-size:.94rem;color:var(--text)}
+.ocr-dropzone small{font-size:.8rem;color:var(--sub)}
+.ocr-dropzone input[type="file"]{display:none}
+.ocr-preview-wrap{display:flex;flex-direction:column;gap:8px;align-items:center}
+.ocr-preview-img{max-width:100%;max-height:220px;border-radius:11px;border:1px solid var(--edge);object-fit:contain;background:var(--bg)}
+.ocr-progress{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:11px;background:var(--lift);border:1px solid var(--edge)}
+.ocr-progress-bar{height:7px;border-radius:999px;background:var(--bg);overflow:hidden}
+.ocr-progress-fill{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--brand),#7de6c3);transition:width .2s}
+.ocr-mode-switch{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.ocr-mode-btn{display:flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:8px 10px;border-radius:11px;border:1px solid var(--edge);background:var(--lift);color:var(--sub);font-size:.84rem;font-weight:600;text-align:center;line-height:1.35}
+.ocr-mode-btn.active{background:var(--active);color:var(--accent);border-color:var(--accent)}
+.ocr-diff-box{display:flex;flex-direction:column;gap:6px;padding:11px 13px;border-radius:12px;background:color-mix(in srgb,var(--good) 10%,var(--lift));border:1px solid color-mix(in srgb,var(--good) 38%,var(--edge));font-size:.83rem;line-height:1.5;min-width:0}
+.ocr-diff-box ul{margin:0;padding-inline-start:18px;display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere}
+.ocr-diff-warn{color:#ffcb7d}
+html.light .ocr-diff-warn{color:#8a5308}
+@media(max-width:480px){.ocr-mode-switch{grid-template-columns:minmax(0,1fr)}}
+.loc-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 9px;border-radius:999px;font-size:.76rem;font-weight:600;background:#1b2d3b;border:1px solid #355873;color:#8ed4ff;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+html.light .loc-pill{background:#e9f4ff;border-color:#a8cef0;color:#145080}
+.detail-loc-card{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;padding:12px 14px;border-radius:13px;background:color-mix(in srgb,#38bdf8 10%,var(--lift));border:1px solid color-mix(in srgb,#38bdf8 35%,var(--edge));min-width:0}
+.detail-loc-card small{display:block;font-size:.75rem;color:var(--sub);margin-bottom:2px}
+.detail-loc-card strong{font-size:.94rem;color:var(--text);overflow-wrap:anywhere}
+.ocr-batch-list{display:flex;flex-direction:column;gap:10px;max-height:52vh;overflow-y:auto;padding-inline-end:2px;min-width:0}
+.ocr-batch-row{display:flex;flex-direction:column;gap:8px;padding:11px 12px;border-radius:12px;background:var(--lift);border:1px solid var(--edge);min-width:0;max-width:100%}
+.ocr-batch-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0}
+.ocr-batch-check{display:inline-flex;align-items:center;gap:8px;cursor:pointer;min-width:0;flex:1 1 160px}
+.ocr-batch-check input{width:17px;height:17px;accent-color:var(--brand);flex-shrink:0}
+.ocr-batch-fields{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,.7fr);gap:8px}
+@media(max-width:520px){.ocr-batch-fields{grid-template-columns:minmax(0,1fr)}}

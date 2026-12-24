@@ -41,7 +41,8 @@ const art = {
   pause: '<path d="M8 5v14m8-14v14" stroke-width="3"/>',
   external: '<path d="M14 4h6v6M10 14 20 4M18 14v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/>',
   eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
-  more: '<circle cx="6" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.7" fill="currentColor" stroke="none"/>'
+  more: '<circle cx="6" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.7" fill="currentColor" stroke="none"/>',
+  camera: '<path d="M4 8h3l2-3h6l2 3h3a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"/><circle cx="12" cy="13.5" r="3.5"/>'
 };
 
 const icon = (k, cls = '') => '<svg aria-hidden="true" class="ic ' + cls + '" viewBox="0 0 24 24">' + (art[k] || art.file) + '</svg>';
@@ -857,6 +858,7 @@ function toolbar() {
     switchHtml + '</div></div>' +
     '<div class="tabbar">' + tabsHtml + '<div class="options">' +
     '<button class="control" data-act="pdfSchedule" aria-label="استيراد جدول PDF">' + icon('file') + '<span>جدول PDF</span></button>' +
+    '<button type="button" class="control" data-act="imageOcr" aria-label="مسح صورة">' + icon('camera') + '<span>مسح صورة</span></button>' +
     (viewMode === 'list' ? '<button class="control" data-act="sort" aria-label="ترتيب المهام">' + icon('sort') + '<span>' + ({ time: 'حسب الوقت', subject: 'حسب المادة', reverse: 'الأبعد أولًا' })[sort] + '</span>' + icon('down', 'tiny') + '</button>' : '') +
     '<button data-act="filter" aria-label="تصفية المهام" class="control ' + (hasFilter() ? 'on' : '') + '">' + icon('filter') + '<span>تصفية</span></button>' +
     '</div></div>' + chips();
@@ -877,6 +879,18 @@ function chips() {
     : '';
 }
 
+function locationPillHTML(t) {
+  const loc = String(t?.location || '').trim();
+  const seat = String(t?.seatNumber || '').trim();
+  if (!loc && !seat) return '';
+  const codeMatch = loc.match(/\b([A-Za-z]-\d-[A-Za-z0-9]+)\b/);
+  const shortLoc = codeMatch ? codeMatch[1] : (loc.length > 26 ? loc.slice(0, 26) + '…' : loc);
+  const parts = [];
+  if (shortLoc) parts.push(shortLoc);
+  if (seat) parts.push('مقعد ' + seat);
+  return '<span class="loc-pill" title="' + esc([loc, seat ? 'رقم المقعد: ' + seat : ''].filter(Boolean).join(' — ')) + '"><bdi>' + esc(parts.join(' · ')) + '</bdi></span>';
+}
+
 function taskHTML(t, highId) {
   const cObj = courseById(t.courseId);
   const ci = getCourseIdentity(cObj);
@@ -893,6 +907,7 @@ function taskHTML(t, highId) {
     (sender ? '<bdi class="subname">' + esc(sender) + '</bdi><i class="sep"></i>' : '') +
     (!showTaskFirst ? '<bdi class="task-msg-preview">' + esc(t.title) + '</bdi><i class="sep"></i>' : '') +
     '<span>' + typeLabel(t.type) + '</span>' +
+    (locationPillHTML(t) ? '<i class="sep"></i>' + locationPillHTML(t) : '') +
     (attCount ? '<i class="sep"></i><span class="files" aria-label="مرفقات ' + attCount + '">' + icon('clip') + attCount + '</span>' : '') +
     '</div>';
 
@@ -940,6 +955,7 @@ function kanbanCardHTML(t) {
     '<div class="k-top"><span class="k-chip"><bdi>' + esc(ci.alias) + '</bdi></span>' +
     '<span class="k-type">' + typeLabel(t.type) + '</span></div>' +
     '<button type="button" class="k-title" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(t.title) + '</bdi></button>' +
+    locationPillHTML(t) +
     (showBar ? '<div class="k-progress"><div><small>التقدّم</small><small dir="ltr">' + pct + '%</small></div><span class="k-bar"><i style="width:' + pct + '%"></i></span></div>' : '') +
     '<div class="k-foot"><span class="k-due">' + icon(p.hasDate ? 'calendar' : 'clock') +
     (p.hasDate ? esc(fullDate(p.day)) : 'بدون موعد') + '</span>' +
@@ -1533,9 +1549,220 @@ let toastTimer;
 let undo = null;
 let origin = null;
 
+let ocrState = { file: null, previewUrl: '', rawText: '', confidence: 0, busy: false, progress: 0, statusLabel: '', parsed: null, matches: [], rows: [], mode: 'create', targetTaskId: '', error: '' };
+function revokeOcrPreview() {
+  if (ocrState.previewUrl) {
+    try { URL.revokeObjectURL(ocrState.previewUrl); } catch {}
+    ocrState.previewUrl = '';
+  }
+}
+function resetOcrState() {
+  revokeOcrPreview();
+  ocrState = { file: null, previewUrl: '', rawText: '', confidence: 0, busy: false, progress: 0, statusLabel: '', parsed: null, matches: [], rows: [], mode: 'create', targetTaskId: '', error: '' };
+}
+function renderOcrBatchHTML() {
+  const rows = ocrState.rows || [];
+  if (rows.length < 2) return '';
+  const allSemTasks = semesterTasks().filter((x) => !isMaterial(x) && !isGrade(x));
+  const matchedCount = rows.filter((r) => r.matchedTaskId).length;
+  const itemsHTML = rows.map((r, idx) => {
+    const opts = [
+      ...(r.matchedTaskId ? ['<option value="' + esc(r.matchedTaskId) + '" selected>★ تحديث (' + Math.round(r.matchScore * 100) + '%): ' + esc(r.matchedTaskTitle) + '</option>'] : []),
+      ...allSemTasks.filter((x) => x.id !== r.matchedTaskId).map((x) => '<option value="' + esc(x.id) + '">' + esc(x.title) + '</option>'),
+      '<option value=""' + (!r.matchedTaskId ? ' selected' : '') + '>+ إضافة كامتحان جديد</option>',
+    ].join('');
+    const timeTxt = r.dueTime ? (timeStr(r.dueTime) + (r.endTime ? ' – ' + timeStr(r.endTime) : '')) : '';
+    return '<div class="ocr-batch-row">' +
+      '<div class="ocr-batch-head">' +
+      '<label class="ocr-batch-check"><input type="checkbox" name="inc_' + idx + '" checked><strong><bdi>' + esc(r.courseName) + '</bdi></strong></label>' +
+      '<span class="k-chip" dir="ltr">' + esc(r.dueDay) + (r.courseCode ? ' · ' + esc(r.courseCode) : '') + '</span>' +
+      '</div>' +
+      (timeTxt ? '<small class="quiet">الوقت: ' + esc(timeTxt) + '</small>' : '') +
+      '<label>المهمة المستهدفة<select name="target_' + idx + '">' + opts + '</select></label>' +
+      '<div class="ocr-batch-fields">' +
+      '<label>القاعة / المكان<input name="loc_' + idx + '" dir="auto" value="' + esc(r.location || '') + '" placeholder="مثال: D-2-L4"></label>' +
+      '<label>رقم المقعد<input name="seat_' + idx + '" dir="ltr" value="' + esc(r.seatNumber || '') + '" placeholder="8177"></label>' +
+      '</div></div>';
+  }).join('');
+  return '<form id="ocrBatchForm" class="secondary">' +
+    '<div class="ocr-diff-box"><strong>تم اكتشاف ' + rows.length + ' امتحانات في الجدول</strong>' +
+    '<span>' + matchedCount + ' مطابقة لامتحانات موجودة — جاهزة لإضافة القاعة والمقعد تلقائياً بدون تكرار.</span></div>' +
+    '<div class="ocr-batch-list">' + itemsHTML + '</div>' +
+    '<div class="actions"><button type="submit" class="primary">' + icon('check') + 'تحديث ودمج الكل (' + rows.length + ' امتحانات)</button>' + btn('close', 'إلغاء') + '</div></form>';
+}
+function renderOcrDiffHTML() {
+  if (ocrState.mode !== 'merge' || !ocrState.targetTaskId || !ocrState.parsed) return '';
+  const target = byId(ocrState.targetTaskId);
+  if (!target) return '';
+  const f = $('#ocrForm');
+  const edited = {
+    title: f ? String(f.querySelector('[name="title"]')?.value || ocrState.parsed.title) : ocrState.parsed.title,
+    courseId: f ? String(f.querySelector('[name="course"]')?.value || '') : ocrState.parsed.courseId,
+    type: f ? String(f.querySelector('[name="type"]')?.value || ocrState.parsed.type) : ocrState.parsed.type,
+    dueAt: (() => {
+      if (!f) return ocrState.parsed.dueAt;
+      const w = String(f.querySelector('[name="when"]')?.value || '').trim();
+      const h = String(f.querySelector('[name="hour"]')?.value || '23:59').trim() || '23:59';
+      if (!w) return '';
+      const d = new Date(w + 'T' + h);
+      return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+    })(),
+    notes: f ? String(f.querySelector('[name="notes"]')?.value || '') : ocrState.parsed.notes,
+    requirements: ocrState.parsed.requirements || [],
+  };
+  const pv = window.MasarImageOcr.computeMergePreview(target, ocrState.parsed, edited);
+  if (!pv.hasChanges) {
+    return '<div class="ocr-diff-box"><strong>لا توجد معلومات جديدة مختلفة عن المهمة الحالية.</strong></div>';
+  }
+  const items = [];
+  if (pv.deadlineUpdatedFrom) {
+    const oldD = new Date(pv.previousDueAt), newD = new Date(pv.nextDueAt);
+    items.push('<li class="ocr-diff-warn">تحديث الموعد: ' + esc(Number.isNaN(oldD.getTime()) ? pv.previousDueAt : oldD.toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' })) + ' ← <strong>' + esc(Number.isNaN(newD.getTime()) ? pv.nextDueAt : newD.toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' })) + '</strong></li>');
+  } else if (pv.deadlineChanged) {
+    const newD = new Date(pv.nextDueAt);
+    items.push('<li>إضافة موعد تسليم جديد: <strong>' + esc(Number.isNaN(newD.getTime()) ? pv.nextDueAt : newD.toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' })) + '</strong></li>');
+  }
+  if (pv.courseFilled) items.push('<li>ربط المهمة بالمادة المستخرجة</li>');
+  if (pv.typeFilled) items.push('<li>تحديث نوع المهمة إلى: <strong>' + esc(typeLabel(pv.patch.type)) + '</strong></li>');
+  if (pv.extraNotesLines.length) items.push('<li>إضافة <strong>' + pv.extraNotesLines.length + '</strong> سطر معلومات جديدة للملاحظات (بدون حذف الملاحظات القديمة)</li>');
+  if (pv.newRequirements.length) items.push('<li>إضافة <strong>' + pv.newRequirements.length + '</strong> نقطة جديدة لقائمة المطلوب</li>');
+  return '<div class="ocr-diff-box"><strong>ملخص التعديلات التي ستُضاف إلى «' + esc(target.title) + '»:</strong><ul>' + items.join('') + '</ul></div>';
+}
+function imageOcrDialog(keepState = false) {
+  if (!keepState) resetOcrState();
+  const courses = semesterCourses();
+  const allSemTasks = semesterTasks();
+  const p = ocrState.parsed;
+  const defType = p?.type || (screen === 'materials' ? 'material' : screen === 'grades' ? 'grade' : 'assignment');
+  const isNoDue = defType === 'material' || defType === 'grade';
+  const matchIds = new Set((ocrState.matches || []).map((m) => m.task.id));
+  const otherTasks = allSemTasks.filter((x) => !matchIds.has(x.id));
+  const targetOptions = [
+    ...(ocrState.matches || []).map((m) => '<option value="' + esc(m.task.id) + '" ' + (ocrState.targetTaskId === m.task.id ? 'selected' : '') + '>★ ' + Math.round(m.score * 100) + '% تطابق — ' + esc(m.task.title) + '</option>'),
+    ...otherTasks.map((x) => '<option value="' + esc(x.id) + '" ' + (ocrState.targetTaskId === x.id ? 'selected' : '') + '>' + esc(x.title) + '</option>'),
+  ].join('');
+  show(
+    'ocr',
+    'مسح صورة (OCR) والدمج الذكي',
+    '<div class="secondary">' +
+    '<label class="ocr-dropzone" id="ocrDropzone">' + icon('camera') +
+    '<strong>' + (ocrState.file ? 'تغيير الصورة (' + esc(ocrState.file.name || 'صورة') + ')' : 'اسحب صورة هنا أو اضغط لاختيارها') + '</strong>' +
+    '<small>يعمل بالعربي والإنجليزي بدون مفتاح API — يمكنك أيضاً لصق صورة (Ctrl+V)</small>' +
+    '<input type="file" id="ocrImageInput" accept="image/*"></label>' +
+    (ocrState.previewUrl ? '<div class="ocr-preview-wrap"><img class="ocr-preview-img" src="' + esc(ocrState.previewUrl) + '" alt="معاينة الصورة">' +
+      (ocrState.file && !ocrState.busy ? btn('ocrRun', 'إعادة استخراج النص', 'reset', 'control') : '') + '</div>' : '') +
+    (ocrState.busy ? '<div class="ocr-progress"><div class="between"><small>' + esc(ocrState.statusLabel || 'جاري المعالجة...') + '</small><small dir="ltr">' + ocrState.progress + '%</small></div><div class="ocr-progress-bar"><i class="ocr-progress-fill" style="width:' + ocrState.progress + '%"></i></div></div>' : '') +
+    (ocrState.error ? '<p class="warn" style="font-size:.84rem">' + esc(ocrState.error) + '</p>' : '') +
+    '<label>النص المستخرج (يمكنك تعديله قبل التحليل)<textarea id="ocrTextArea" dir="auto" rows="4" placeholder="سيظهر النص المكتوب في الصورة هنا...">' + esc(ocrState.rawText) + '</textarea></label>' +
+    '<div class="actions">' + btn('ocrReparse', 'تحليل النص ومطابقة الموجود', 'bolt', 'control') + '</div>' +
+    ((ocrState.rows || []).length >= 2 ? renderOcrBatchHTML() : (p ? '<form id="ocrForm" class="secondary">' +
+      '<div class="ocr-mode-switch" role="group" aria-label="طريقة الحفظ">' +
+      '<button type="button" class="ocr-mode-btn ' + (ocrState.mode === 'create' ? 'active' : '') + '" data-act="ocrMode" data-v="create">' + icon('plus') + 'إضافة مهمة جديدة</button>' +
+      '<button type="button" class="ocr-mode-btn ' + (ocrState.mode === 'merge' ? 'active' : '') + '" data-act="ocrMode" data-v="merge">' + icon('edit') + 'تعديل ودمج مع موجودة' + (ocrState.matches.length ? ' (' + ocrState.matches.length + ')' : '') + '</button></div>' +
+      (ocrState.mode === 'merge'
+        ? '<label>اختر المهمة التي تريد تعديلها ودمج المعلومات فيها<select id="ocrTargetSelect">' + (targetOptions || '<option value="">لا توجد مهام بعد</option>') + '</select></label>' +
+          '<div id="ocrDiffSlot">' + renderOcrDiffHTML() + '</div>'
+        : '') +
+      '<label>العنوان<input name="title" dir="auto" value="' + esc(p.title || '') + '" required maxlength="180"></label>' +
+      '<label>المادة<select name="course"><option value="">— عام —</option>' + courses.map((c) => '<option value="' + esc(c.id) + '" ' + ((p.courseId || '') === c.id ? 'selected' : '') + '>' + esc(c.name) + '</option>').join('') + '</select></label>' +
+      '<label>النوع<select name="type">' + TYPE_META.map((tm) => '<option value="' + tm.key + '" ' + (defType === tm.key ? 'selected' : '') + '>' + tm.label + '</option>').join('') + '</select></label>' +
+      '<div class="fields" id="ocrDateFields"' + (isNoDue ? ' hidden' : '') + '><label>التاريخ<input name="when" type="date" value="' + esc(isNoDue ? '' : (p.dueDay || '')) + '"></label><label>الوقت<input name="hour" dir="ltr" type="time" value="' + esc(p.dueTime || '23:59') + '"></label></div>' +
+      '<div class="fields"><label>القاعة / المكان<input name="location" dir="auto" value="' + esc(p.location || '') + '" maxlength="240" placeholder="مثال: D-2-L4"></label><label>رقم المقعد<input name="seatNumber" dir="ltr" value="' + esc(p.seatNumber || '') + '" maxlength="40" placeholder="8177"></label></div>' +
+      '<label>المعلومات / الملاحظات<textarea name="notes" dir="auto" rows="3" maxlength="4000">' + esc(p.notes || '') + '</textarea></label>' +
+      '<div class="actions"><button type="submit" class="primary">' + icon('check') + (ocrState.mode === 'merge' ? 'تحديث ودمج المعلومات' : 'إضافة المهمة') + '</button>' + btn('close', 'إلغاء') + '</div></form>'
+      : '')) +
+    '</div>'
+  );
+  $('#ocrForm [name="type"]')?.addEventListener('change', (e) => {
+    const hide = e.target.value === 'material' || e.target.value === 'grade';
+    const df = $('#ocrDateFields');
+    if (df) df.hidden = hide;
+    refreshOcrDiffSlot();
+  });
+  ['input', 'change'].forEach((evt) => {
+    $('#ocrForm')?.addEventListener(evt, () => refreshOcrDiffSlot());
+  });
+  const dz = $('#ocrDropzone');
+  if (dz) {
+    dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('drag-over'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('drag-over'));
+    dz.addEventListener('drop', (e) => {
+      e.preventDefault(); dz.classList.remove('drag-over');
+      const f = e.dataTransfer?.files?.[0];
+      if (f) void runImageOcrFile(f);
+    });
+  }
+}
+function refreshOcrDiffSlot() {
+  const slot = $('#ocrDiffSlot');
+  if (slot) slot.innerHTML = renderOcrDiffHTML();
+}
+function applyOcrParse(rawText) {
+  ocrState.rawText = String(rawText || '').trim();
+  if (!ocrState.rawText) {
+    ocrState.parsed = null; ocrState.matches = []; ocrState.rows = []; ocrState.error = 'لم يُعثر على نص — عدّل أو الصق النص يدوياً.';
+    imageOcrDialog(true); return;
+  }
+  const ocr = window.MasarImageOcr;
+  if (!ocr) { ocrState.error = 'وحدة قراءة الصور غير محمّلة.'; imageOcrDialog(true); return; }
+  ocrState.error = '';
+  const semId = activeSemester()?.id || '';
+  const tableRows = typeof ocr.parseExamTable === 'function'
+    ? ocr.parseExamTable(ocrState.rawText, semesterCourses(), semesterTasks(), semId, new Date())
+    : [];
+  ocrState.rows = tableRows.length >= 2 ? tableRows : [];
+  ocrState.parsed = ocr.parseAcademicText(ocrState.rawText, semesterCourses(), new Date());
+  ocrState.matches = ocr.findBestMatches(ocrState.parsed, semesterTasks(), semId);
+  if (ocrState.matches.length && ocrState.matches[0].score >= 0.45) {
+    ocrState.mode = 'merge';
+    ocrState.targetTaskId = ocrState.matches[0].task.id;
+  } else {
+    ocrState.mode = 'create';
+    ocrState.targetTaskId = ocrState.matches[0]?.task.id || semesterTasks()[0]?.id || '';
+  }
+  imageOcrDialog(true);
+}
+async function runImageOcrFile(file) {
+  if (!file) return;
+  const ocr = window.MasarImageOcr;
+  if (!ocr) { toast('وحدة قراءة الصور غير جاهزة'); return; }
+  revokeOcrPreview();
+  ocrState.file = file;
+  ocrState.previewUrl = URL.createObjectURL(file);
+  ocrState.busy = true;
+  ocrState.error = '';
+  ocrState.progress = 5;
+  ocrState.statusLabel = 'جاري تجهيز الصورة...';
+  imageOcrDialog(true);
+  try {
+    const res = await ocr.extractTextFromImage(file, {
+      langs: 'ara+eng',
+      onProgress: (info) => {
+        ocrState.progress = info.progress || 0;
+        ocrState.statusLabel = info.label || '';
+        const fill = dlg.querySelector('.ocr-progress-fill');
+        const lbl = dlg.querySelector('.ocr-progress small');
+        const pct = dlg.querySelector('.ocr-progress small[dir="ltr"]');
+        if (fill) fill.style.width = ocrState.progress + '%';
+        if (lbl) lbl.textContent = ocrState.statusLabel;
+        if (pct) pct.textContent = ocrState.progress + '%';
+      }
+    });
+    ocrState.busy = false;
+    ocrState.confidence = res.confidence || 0;
+    applyOcrParse(res.text);
+    toast(res.text ? 'تم استخراج النص ومطابقة المهام الموجودة ✓' : 'لم يُقرأ نص واضح — يمكنك كتابته أو لصقه يدوياً');
+  } catch (err) {
+    ocrState.busy = false;
+    ocrState.error = err?.message || 'تعذر استخراج النص من الصورة';
+    imageOcrDialog(true);
+  }
+}
+
 const close = () => {
   popup = '';
   popupTaskId = '';
+  revokeOcrPreview();
   if (dlg.open) dlg.close();
 };
 
@@ -1556,6 +1783,7 @@ dlg.addEventListener('close', () => {
   if (!dlg.open) {
     popup = '';
     popupTaskId = '';
+    revokeOcrPreview();
     if (origin?.isConnected) origin.focus({ preventScroll: true });
   }
 });
@@ -1624,6 +1852,7 @@ function showEdit(t = null) {
     'edit',
     dialogHeading,
     (!t ? '<div class="between panel" style="padding:10px 12px"><span style="font-size:.86rem;font-weight:600">عندك جدول الفاينال PDF؟</span>' + btn('pdfSchedule', 'استيراد جدول الفاينال من PDF', 'file', 'control') + '</div>' : '') +
+    (!t ? '<div class="between panel" style="padding:10px 12px"><span style="font-size:.86rem;font-weight:600">عندك صورة أو سكرين شوت لموعد؟</span>' + btn('imageOcr', 'مسح صورة (OCR)', 'camera', 'control') + '</div>' : '') +
     (!t ? '<details class="panel"><summary style="cursor:pointer;font-weight:600;color:var(--accent);font-size:.9rem">✨ استخراج ذكي من رسالة (Teams / واتساب)</summary><div class="smart-paste-box" style="margin-top:12px"><textarea id="smartPasteInput" dir="auto" placeholder="الصق رسالة الدكتور هنا لاستخراج العنوان والموعد والنقاط تلقائيًا (يعمل بدون إنترنت وبـ Gemini)..."></textarea><button type="button" class="control" id="runExtractBtn" data-act="smartExtract">' + icon('bolt') + 'استخراج ومراجعة التفاصيل</button></div></details>' : '') +
     '<form class="secondary" id="edit" data-id="' + esc(t?.id || '') + '">' +
     '<label>العنوان<input dir="auto" name="title" value="' + esc(t?.title || '') + '" required maxlength="180" placeholder="' + titlePlaceholder + '" autofocus></label>' +
@@ -1631,6 +1860,7 @@ function showEdit(t = null) {
     typeSelectHTML(defType) +
     '<div class="fields" id="editDateFields"' + (isNoDue ? ' hidden' : '') + '><label>التاريخ (اتركه فارغًا لبدون موعد)<input name="when" type="date" value="' + esc(defDay) + '" min="1900-01-01" max="9999-12-31"></label>' +
     '<label>الوقت<input name="hour" dir="ltr" type="time" value="' + esc(defTime) + '"></label></div>' +
+    (!isNoDue ? '<div class="fields"><label>مكان القاعة / اللجنة<input name="location" dir="auto" value="' + esc(t?.location || '') + '" maxlength="240" placeholder="اختياري — مثال: D-2-L4"></label><label>رقم المقعد<input name="seatNumber" dir="ltr" value="' + esc(t?.seatNumber || '') + '" maxlength="40" placeholder="اختياري — مثال: 8177"></label></div>' : '') +
     '<label>ملاحظات وتفاصيل<textarea dir="auto" name="notes" maxlength="5000" placeholder="التفاصيل أو الروابط">' + esc(t?.notes || '') + '</textarea></label>' +
     '<div class="actions"><button class="primary" type="submit">' + icon('check') + submitLabel + '</button>' + btn('close', 'إلغاء') + '</div></form>'
   );
@@ -1774,6 +2004,10 @@ function showDetail(t) {
     '<h3 class="bigtitle"><bdi>' + esc(t.title) + '</bdi></h3>' +
     moveBarHTML +
     (noDue ? '' : deadlinePanel) +
+    ((t.location || t.seatNumber) ? '<div class="detail-loc-card">' +
+      (t.location ? '<div><small>المكان / اللجنة</small><strong dir="auto">' + esc(t.location) + '</strong></div>' : '') +
+      (t.seatNumber ? '<div><small>رقم المقعد</small><strong dir="ltr">' + esc(t.seatNumber) + '</strong></div>' : '') +
+      '</div>' : '') +
     inlinePreviewHTML +
     (t.notes ? '<div class="secondary"><h3>التفاصيل والملاحظات</h3><p class="notes" dir="auto">' + esc(t.notes) + '</p></div>' : '') +
     (noDue ? '' : reqsHTML) +
@@ -3377,6 +3611,24 @@ async function action(a, v) {
     case 'smartExtract':
       await runSmartExtractInModal();
       break;
+    case 'imageOcr':
+      imageOcrDialog(false);
+      break;
+    case 'ocrRun':
+      if (ocrState.file) void runImageOcrFile(ocrState.file);
+      break;
+    case 'ocrReparse': {
+      const txt = $('#ocrTextArea')?.value ?? ocrState.rawText;
+      applyOcrParse(txt);
+      break;
+    }
+    case 'ocrMode':
+      ocrState.mode = v === 'merge' ? 'merge' : 'create';
+      if (ocrState.mode === 'merge' && !ocrState.targetTaskId) {
+        ocrState.targetTaskId = ocrState.matches[0]?.task.id || semesterTasks()[0]?.id || '';
+      }
+      imageOcrDialog(true);
+      break;
     case 'detail':
       showDetail(t);
       break;
@@ -3734,6 +3986,13 @@ document.addEventListener('change', async (e) => {
       toast('تم حفظ الملف على جهازك وربطه بالمهمة');
     } catch (err) { toast('فشل إرفاق الملف: ' + err.message); }
     el.value = '';
+  } else if (el.id === 'ocrImageInput') {
+    const file = el.files?.[0];
+    if (file) void runImageOcrFile(file);
+    el.value = '';
+  } else if (el.id === 'ocrTargetSelect') {
+    ocrState.targetTaskId = String(el.value || '');
+    refreshOcrDiffSlot();
   } else if (el.id === 'schedulePdfInput') {
     const file = el.files?.[0];
     if (!file) return;
@@ -3875,6 +4134,8 @@ document.addEventListener('submit', async (e) => {
       courseId: String(fd.get('course') || ''),
       type: typeVal,
       dueAt,
+      location: String(fd.get('location') || '').trim().slice(0, 240),
+      seatNumber: String(fd.get('seatNumber') || '').trim().slice(0, 40),
       notes: String(fd.get('notes') || '').trim()
     };
 
@@ -4091,6 +4352,121 @@ document.addEventListener('submit', async (e) => {
       render();
       toast('تمت إضافة الدرجة وحساب الفاينال المطلوب ✓');
     } catch (err) { toast(err.message); }
+  } else if (f.id === 'ocrBatchForm') {
+    const rows = ocrState.rows || [];
+    let updatedCnt = 0;
+    let createdCnt = 0;
+    try {
+      for (let idx = 0; idx < rows.length; idx++) {
+        if (!fd.get('inc_' + idx)) continue;
+        const base = rows[idx];
+        const targetId = String(fd.get('target_' + idx) || '').trim();
+        const locVal = String(fd.get('loc_' + idx) || '').trim().slice(0, 240);
+        const seatVal = String(fd.get('seat_' + idx) || '').trim().slice(0, 40);
+        const editedRow = { ...base, location: locVal, seatNumber: seatVal };
+        if (targetId) {
+          const target = byId(targetId);
+          if (!target) continue;
+          const pv = window.MasarImageOcr.computeRowMergePreview(target, editedRow);
+          const upd = {
+            courseId: pv.patch.courseId,
+            location: pv.patch.location,
+            seatNumber: pv.patch.seatNumber,
+            notes: pv.patch.notes,
+          };
+          if (pv.patch.dueAt) upd.dueAt = pv.patch.dueAt;
+          const res = await api('/api/tasks/' + encodeURIComponent(target.id) + '/update', 'POST', upd);
+          const ti = dbState.tasks.findIndex((x) => x.id === res.task.id);
+          if (ti >= 0) dbState.tasks[ti] = res.task;
+          updatedCnt++;
+        } else {
+          const res = await api('/api/tasks', 'POST', {
+            semesterId: activeSemester()?.id,
+            title: editedRow.title,
+            courseId: editedRow.courseId,
+            type: 'exam',
+            dueAt: editedRow.dueAt,
+            location: editedRow.location,
+            seatNumber: editedRow.seatNumber,
+            notes: editedRow.notes,
+            sourceType: 'ocr',
+            sourceName: 'مسح جدول امتحانات (OCR)',
+          });
+          dbState.tasks.push(res.task);
+          createdCnt++;
+        }
+      }
+      close(); render(true);
+      toast('تم تحديث ' + updatedCnt + ' امتحان (القاعة والمقعد)' + (createdCnt ? ' وإضافة ' + createdCnt + ' جديد' : '') + ' ✓');
+    } catch (err) { toast('تعذر حفظ الجدول: ' + err.message); }
+  } else if (f.id === 'ocrForm') {
+    const title = String(fd.get('title') || '').trim();
+    if (!title) return;
+    const typeVal = String(fd.get('type') || 'assignment');
+    const courseVal = String(fd.get('course') || '');
+    const when = String(fd.get('when') || '').trim();
+    const hour = String(fd.get('hour') || '23:59').trim() || '23:59';
+    let dueAt = '';
+    if (when && typeVal !== 'material' && typeVal !== 'grade') {
+      const d = new Date(when + 'T' + hour);
+      if (!Number.isNaN(d.getTime())) dueAt = d.toISOString();
+    }
+    const notesVal = String(fd.get('notes') || '').trim();
+    const locVal = String(fd.get('location') || '').trim().slice(0, 240);
+    const seatVal = String(fd.get('seatNumber') || '').trim().slice(0, 40);
+    try {
+      if (ocrState.mode === 'merge' && ocrState.targetTaskId) {
+        const target = byId(ocrState.targetTaskId);
+        if (!target) { toast('اختر المهمة المطلوب تحديثها'); return; }
+        const pv = window.MasarImageOcr.computeMergePreview(target, ocrState.parsed, {
+          title, courseId: courseVal, type: typeVal, dueAt, notes: notesVal, location: locVal, seatNumber: seatVal, requirements: ocrState.parsed?.requirements || []
+        });
+        const updatePayload = {
+          courseId: pv.patch.courseId,
+          type: pv.patch.type,
+          notes: pv.patch.notes,
+        };
+        if (pv.patch.dueAt) updatePayload.dueAt = pv.patch.dueAt;
+        if (pv.patch.location) updatePayload.location = pv.patch.location;
+        if (pv.patch.seatNumber) updatePayload.seatNumber = pv.patch.seatNumber;
+        if (pv.newRequirements.length) {
+          updatePayload.requirements = [
+            ...(target.requirements || []),
+            ...pv.newRequirements.map((txt, idx) => ({ id: 'req_' + Date.now() + '_' + idx + '_' + Math.random().toString(36).slice(2, 6), text: txt, done: false }))
+          ];
+        }
+        const res = await api('/api/tasks/' + encodeURIComponent(target.id) + '/update', 'POST', updatePayload);
+        const idx = dbState.tasks.findIndex((x) => x.id === res.task.id);
+        if (idx >= 0) dbState.tasks[idx] = res.task;
+        close(); render(true);
+        toast('تم تحديث المهمة ودمج المعلومات الجديدة ✓');
+      } else {
+        const payload = {
+          semesterId: activeSemester()?.id,
+          title, courseId: courseVal, type: typeVal, dueAt, location: locVal, seatNumber: seatVal, notes: notesVal,
+          requirements: ocrState.parsed?.requirements || [],
+          sourceType: 'ocr', sourceName: 'مسح صورة (OCR)'
+        };
+        const res = await api('/api/tasks', 'POST', payload);
+        dbState.tasks.push(res.task);
+        close();
+        if (isMaterial(res.task)) screen = 'materials';
+        else if (isGrade(res.task)) screen = 'grades';
+        render(true);
+        toast('تمت إضافة المهمة من الصورة ✓');
+      }
+    } catch (err) { toast('تعذر الحفظ: ' + err.message); }
+  }
+});
+
+// Paste image directly into OCR dialog (Ctrl+V)
+document.addEventListener('paste', (e) => {
+  if (!dlg.open || popup !== 'ocr') return;
+  const items = [...(e.clipboardData?.items || [])];
+  const imgItem = items.find((it) => it.kind === 'file' && /^image\//i.test(it.type));
+  if (imgItem) {
+    const file = imgItem.getAsFile();
+    if (file) { e.preventDefault(); void runImageOcrFile(file); }
   }
 });
 

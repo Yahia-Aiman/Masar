@@ -1,5 +1,5 @@
 // Masar Mobile PWA Service Worker — Offline App Shell + Android Notifications
-const CACHE_NAME = 'masar-pwa-v16';
+const CACHE_NAME = 'masar-pwa-v18';
 const ALERTS_CACHE_NAME = 'masar-alerts-v1';
 const ALERTS_STATE_KEY = '/__masar_alerts_state.json';
 const ALERTS_SENT_KEY = '/__masar_alerts_sent.json';
@@ -12,6 +12,7 @@ const APP_SHELL = [
   './mobile-pwa.css',
   './firebase-config.js',
   './mobile-app.js',
+  './image-ocr.js',
   './masar.svg',
   './icon-192.png',
   './icon-512.png',
@@ -46,8 +47,9 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
 
-  // Never cache Firebase Auth / Firestore API calls or live version.json check
+  // Never cache Firebase Auth / Firestore API calls, live version.json check, or private alert cache entries
   if (
+    url.pathname.startsWith('/__masar_alerts_') ||
     url.pathname.endsWith('/version.json') ||
     url.hostname.includes('googleapis.com') ||
     url.hostname.includes('firebaseio.com') ||
@@ -80,21 +82,28 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Cache-first for fonts, icons & Firebase SDK CDN (fast offline launch!)
-  if (url.origin === self.location.origin || url.hostname === 'www.gstatic.com') {
+  // Cache-first for fonts, icons, Firebase SDK CDN & pinned Tesseract.js OCR assets (fast offline launch!)
+  const isPinnedOcrCdn = url.hostname === 'cdn.jsdelivr.net' && (
+    url.pathname.startsWith('/npm/tesseract.js@5/') ||
+    url.pathname.startsWith('/npm/@tesseract.js-data/')
+  );
+  if (url.origin === self.location.origin || url.hostname === 'www.gstatic.com' || isPinnedOcrCdn) {
     event.respondWith(
-      caches.match(req).then((cached) => {
-        const net = fetch(req)
-          .then((resp) => {
-            if (resp && resp.status === 200) {
-              const copy = resp.clone();
-              caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
-            }
-            return resp;
-          })
-          .catch(() => cached);
-        return cached || net;
-      })
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(req).then((cached) => {
+          const net = fetch(req)
+            .then((resp) => {
+              const okType = url.origin === self.location.origin ? resp.type === 'basic' : resp.type === 'cors';
+              if (resp && resp.ok && !resp.redirected && okType) {
+                const copy = resp.clone();
+                cache.put(req, copy).catch(() => {});
+              }
+              return resp;
+            })
+            .catch(() => cached);
+          return cached || net;
+        })
+      )
     );
   }
 });
