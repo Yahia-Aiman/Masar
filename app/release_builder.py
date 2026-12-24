@@ -50,6 +50,8 @@ ALLOWED_UI_EXTS = {
     ".svg",
     ".woff2",
     ".png",
+    ".jpg",
+    ".jpeg",
     ".ico",
     ".txt",
     ".json",

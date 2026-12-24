@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#141321">
+<meta name="theme-color" content="#0b0b12">
 <title>مسار — نظرة عامة</title>
 <link rel="icon" type="image/svg+xml" href="masar.svg">
 <link rel="preload" href="ibm-plex-arabic-400.woff2" as="font" type="font/woff2" crossorigin>
@@ -24,7 +24,7 @@
   <div class="topinner">
     <div class="headtitle">
       <div class="mobile-mark" aria-hidden="true"><img src="masar.svg" alt=""></div>
-      <div><p class="page-kicker">مساحتك الدراسية</p><h1 id="heading">نظرة عامة</h1></div>
+      <div><p class="page-kicker">مساحة الدراسة</p><h1 id="heading">نظرة عامة</h1></div>
     </div>
     <div class="tools">
       <button id="search" class="control" data-act="search" aria-label="البحث في المهام" data-icon="search"><span>ابحث عن مهمة...</span><kbd dir="ltr">Ctrl K</kbd></button>
@@ -35,7 +35,10 @@
 </header>
 <div class="layout">
  <section id="overview" aria-label="ملخص الفصل الدراسي" hidden></section>
- <main id="main" tabindex="-1"></main>
+ <div class="main-stack">
+  <main id="main" tabindex="-1"></main>
+  <div id="quickAccess" hidden></div>
+ </div>
  <aside class="side" aria-label="التقويم والمواد">
   <section id="quickTools" class="surface"></section>
   <section id="upcoming" class="surface"></section>

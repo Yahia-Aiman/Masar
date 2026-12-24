@@ -3826,6 +3826,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
             ".woff2": "font/woff2",
             ".txt": "text/plain; charset=utf-8",
             ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
             ".ico": "image/x-icon",
         }
         rel_name = p.lstrip("/")
@@ -3833,7 +3835,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
             ui_root = UI_DIR.resolve()
             cand = (ui_root / rel_name).resolve()
             if cand.is_relative_to(ui_root) and cand.is_file() and cand.suffix.lower() in ui_static_mimes:
-                cache_hdr = {"Cache-Control": "public, max-age=86400"} if cand.suffix.lower() == ".woff2" else {"Cache-Control": "no-store"}
+                cache_hdr = {"Cache-Control": "public, max-age=86400"} if cand.suffix.lower() in {".woff2", ".jpg", ".jpeg"} else {"Cache-Control": "no-store"}
                 self._send_bytes(cand.read_bytes(), ui_static_mimes[cand.suffix.lower()], extra_headers=cache_hdr)
                 return
 

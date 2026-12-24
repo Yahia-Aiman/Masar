@@ -29,7 +29,8 @@ class TestDesktopRedesignAndPwaV15(unittest.TestCase):
     def test_desktop_app_js_has_redesign_and_rtl_settings_keyboard_nav(self):
         js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
         for token in (
-            "plannerArt",
+            "dotDigits",
+            "dotChart",
             "function dashboard()",
             "rail-account",
             "rail-label",
@@ -66,9 +67,11 @@ class TestDesktopRedesignAndPwaV15(unittest.TestCase):
     def test_desktop_extras_css_has_figma_tokens_and_preserves_desktop_classes(self):
         css = (ROOT / "app" / "ui" / "desktop-extras.css").read_text(encoding="utf-8")
         for token in (
-            "--railW:228px",
+            "--railW:216px",
             ".planner-hero",
-            ".planner-art",
+            ".hero-clock",
+            ".dot-digits",
+            ".dot-chart",
             ".metrics",
             ".metric",
             ".agenda-board",
