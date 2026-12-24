@@ -21,6 +21,7 @@
     lastSyncMsg: '',
     adminSelectedCourseId: '',
     localSources: [],
+    localSourcesError: '',
     selectedLocalCourseIds: new Set(),
     adminFilter: 'all', // 'all' | 'published' | 'draft'
     pubIncludeMaterials: true,
@@ -1419,12 +1420,20 @@
         cache: 'no-cache',
         headers: apiHeaders(),
       });
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        state.localSourcesError = 'تعذر تحميل موادك المحلية من الخادم — أعد تشغيل تطبيق مسار ثم اضغط تحديث.';
+        return;
+      }
       const data = await resp.json().catch(() => ({}));
       if (data && Array.isArray(data.courses)) {
         state.localSources = data.courses;
+        state.localSourcesError = '';
+      } else {
+        state.localSourcesError = 'تعذر قراءة قائمة المواد المحلية من الخادم.';
       }
-    } catch {}
+    } catch {
+      state.localSourcesError = 'تعذر تحميل موادك المحلية من الخادم — أعد تشغيل تطبيق مسار ثم اضغط تحديث.';
+    }
   }
 
   async function handlePublishFromLocal(publishedFlag) {
@@ -1725,10 +1734,12 @@
               <div class="mc-toolbar">
                 <h4>نشر من موادي الحالية (بدون كتابة يدوية)</h4>
                 <div class="mc-row-actions">
+                  <button type="button" class="mc-btn" data-action="refresh-local-sources">تحديث</button>
                   <button type="button" class="mc-btn" data-action="local-select-all">تحديد الكل</button>
                   <button type="button" class="mc-btn" data-action="local-select-none">إلغاء الكل</button>
                 </div>
               </div>
+              ${state.localSourcesError ? `<div class="mc-err-msg" style="margin-bottom:10px;">${esc(state.localSourcesError)}</div>` : ''}
               <div class="mc-row-actions" style="margin-bottom:10px;flex-wrap:wrap;">
                 <label class="mc-check-lbl">
                   <input type="checkbox" id="mcPubIncMaterials" ${state.pubIncludeMaterials ? 'checked' : ''}>
@@ -1949,6 +1960,9 @@
         state.tab = b.getAttribute('data-tab') || 'picker';
         if (state.tab === 'admin') {
           await fetchAdminStatus();
+          if (state.adminStatus.unlocked) {
+            await Promise.all([loadCatalog(true), fetchLocalSources()]);
+          }
         }
         renderDialog();
       })
@@ -2055,6 +2069,10 @@
         renderDialog();
       })
     );
+    dlg.querySelector('[data-action="refresh-local-sources"]')?.addEventListener('click', async () => {
+      await Promise.all([loadCatalog(true), fetchLocalSources()]);
+      renderDialog();
+    });
     dlg.querySelector('[data-action="local-select-all"]')?.addEventListener('click', () => {
       state.selectedLocalCourseIds = new Set((state.localSources || []).map((c) => c.id));
       renderDialog();
