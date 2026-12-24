@@ -7,6 +7,6 @@ output=.make-static-preview
 rm -rf -- "$output"
 mkdir -- "$output"
 cp mobile/index.html mobile/mobile-app.js mobile/*.css mobile/*.woff2 \
-  mobile/LICENSE-*.txt mobile/masar.svg mobile/icon-*.png \
+  mobile/LICENSE-*.txt mobile/masar.svg mobile/masar-night.jpg mobile/icon-*.png \
   mobile/sw.js mobile/manifest.webmanifest mobile/version.json "$output/"
 exec figma make deploy-preview --build-dir "$output"

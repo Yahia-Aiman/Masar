@@ -42,6 +42,7 @@ ALLOWED_DEPLOY_FILES = {
     "version.json",
     "firebase-config.js",
     "masar.svg",
+    "masar-night.jpg",
     "arabic.woff2",
     "inter-bold.woff2",
     "inter-regular.woff2",
