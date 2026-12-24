@@ -453,6 +453,12 @@ let matKindFilter = 'all'; // 'all' | 'lecture' | 'lab' | 'section'
 let gradeKindFilter = 'all'; // 'all' | 'quiz' | 'exam' | 'other'
 let waGroupFilter = '';
 let waCatFilter = 'all';
+let waViewMode = 'chat';
+let waChatSearch = '';
+let waChatSearchOpen = false;
+let waChatLoading = false;
+let waAutoScrollPending = true;
+const waExpandedMsgs = new Set();
 let chosen = ''; // YYYY-MM-DD
 let courseFilter = ''; // courseId or ''
 let typeFilter = ''; // task type key or ''
@@ -788,16 +794,20 @@ function aside() {
   }
   if (screen === 'whatsapp') {
     const waItems = semesterWhatsApp();
-    const groups = [...new Set([...(dbState.settings.monitoredWhatsAppGroups || []), ...waItems.map(waGroupName)])].filter(Boolean);
+    const chatMap = dbState.whatsappChats || {};
+    const groups = [...new Set([...(dbState.settings.monitoredWhatsAppGroups || []), ...Object.keys(chatMap), ...waItems.map(waGroupName)])].filter(Boolean);
+    const activeGrp = waGroupFilter || (waViewMode === 'chat' ? (groups[0] || '') : '');
     $('#courses').innerHTML =
       '<div class="between"><h2>جروبات واتساب</h2><div style="display:flex;gap:10px">' +
-      (waGroupFilter ? btn('waGroup', 'الكل', '', 'link', '') : '') +
+      (waGroupFilter && waViewMode === 'cards' ? btn('waGroup', 'الكل', '', 'link', '') : '') +
       btn('autosync', 'إدارة الجروبات', '', 'link') +
       '</div></div>' +
       (groups.length
         ? groups.map((g) => {
-            const cnt = waItems.filter((x) => waGroupName(x) === g).length;
-            return '<button class="course ' + (waGroupFilter === g ? 'active' : '') + '" data-act="waGroup" data-v="' + esc(g) + '"><i class="dot" style="--tint:#59daba"></i><bdi>' + esc(g) + '</bdi><span class="count">' + cnt + '</span></button>';
+            const cnt = window.MasarWhatsAppChat
+              ? window.MasarWhatsAppChat.buildGroupMessages(g, chatMap, waItems).length
+              : waItems.filter((x) => waGroupName(x) === g).length;
+            return '<button class="course ' + (activeGrp === g ? 'active' : '') + '" data-act="waGroup" data-v="' + esc(g) + '"><i class="dot" style="--tint:#00a884"></i><bdi>' + esc(g) + '</bdi><span class="count">' + cnt + '</span></button>';
           }).join('')
         : '<p class="quiet" style="font-size:.85rem">لم تضف جروبات واتساب بعد. اضغط «إدارة الجروبات» لإضافة جروب الدفعة.</p>');
     return;
@@ -1461,21 +1471,103 @@ function waCardHTML(t) {
     '</div></article>';
 }
 
+let waChatFetchSeq = 0;
+async function loadWaGroupChat(groupName) {
+  const grp = String(groupName || '').trim().slice(0, 120);
+  if (!grp || ['__proto__', 'constructor', 'prototype'].includes(grp.toLowerCase())) return;
+  const seq = ++waChatFetchSeq;
+  waChatLoading = true;
+  if (screen === 'whatsapp' && waViewMode === 'chat') render();
+  try {
+    const res = await api('/api/whatsapp/chat?group=' + encodeURIComponent(grp));
+    if (seq !== waChatFetchSeq) return;
+    if (res && res.ok && res.chat) {
+      const targetKey = String(res.groupName || grp).trim().slice(0, 120);
+      if (targetKey && !['__proto__', 'constructor', 'prototype'].includes(targetKey.toLowerCase())) {
+        dbState.whatsappChats = { ...(dbState.whatsappChats || {}), [targetKey]: res.chat };
+      }
+    }
+  } catch (err) {
+    if (seq === waChatFetchSeq) toast('تعذر تحديث رسائل الجروب: ' + (err?.message || err));
+  } finally {
+    if (seq === waChatFetchSeq) {
+      waChatLoading = false;
+      waAutoScrollPending = true;
+      if (screen === 'whatsapp') render();
+    }
+  }
+}
+
+function renderDesktopWaAttachment(att, msg) {
+  const name = String(att?.name || 'مرفق');
+  const isPdf = /\.pdf(\?|$)/i.test(name);
+  const badge = isPdf ? 'PDF' : 'FILE';
+  const pv = buildAttachmentPreview(att);
+  const pvBtn = (pv && msg?.linkedTaskId)
+    ? '<button type="button" class="wa-att-btn" data-act="previewModal" data-v="' + esc(msg.linkedTaskId + '|' + att.id) + '">معاينة</button>'
+    : '';
+  const dlHref = att?.localFileId
+    ? apiDirectUrl('/api/files/' + encodeURIComponent(att.localFileId) + '?download=1')
+    : safeHttpUrl(att?.originalUrl || '');
+  const dlBtn = dlHref
+    ? '<a class="wa-att-btn" href="' + esc(dlHref) + '" ' + (att?.localFileId ? ('download="' + esc(name) + '"') : 'target="_blank" rel="noopener noreferrer"') + '>تحميل</a>'
+    : '';
+  return '<div class="wa-att-card"><span class="wa-att-badge">' + badge + '</span>' +
+    '<span class="wa-att-name"><bdi>' + esc(name) + '</bdi></span>' +
+    '<span class="wa-att-acts">' + pvBtn + dlBtn + '</span></div>';
+}
+
 function whatsappView() {
-  if (loadState === 'loading') return '<div class="empty">' + icon('clock') + '<h2>جاري تحميل رسائل واتساب...</h2></div>';
+  if (loadState === 'loading') {
+    return window.MasarWhatsAppChat
+      ? window.MasarWhatsAppChat.renderChatShell({ groupName: waGroupFilter || 'واتساب', loading: true, isLight: dbState.settings?.theme === 'light', allowComposer: false })
+      : '<div class="empty">' + icon('clock') + '<h2>جاري تحميل رسائل واتساب...</h2></div>';
+  }
   const allWa = semesterWhatsApp();
-  const groups = [...new Set([...(dbState.settings.monitoredWhatsAppGroups || []), ...allWa.map(waGroupName)])].filter(Boolean);
-  const byGroup = waGroupFilter ? allWa.filter((t) => waGroupName(t) === waGroupFilter) : allWa;
+  const chatMap = dbState.whatsappChats || {};
+  const groups = [...new Set([...(dbState.settings.monitoredWhatsAppGroups || []), ...Object.keys(chatMap), ...allWa.map(waGroupName)])].filter(Boolean);
+  const activeGroup = waGroupFilter || (waViewMode === 'chat' ? (groups[0] || '') : '');
+  const byGroup = activeGroup ? allWa.filter((t) => waGroupName(t) === activeGroup) : allWa;
   const shown = waCatFilter === 'all' ? byGroup : byGroup.filter((t) => waCategory(t) === waCatFilter);
 
   const grpBar = '<div class="wa-groups-bar">' +
-    '<button class="wa-chip ' + (!waGroupFilter ? 'active' : '') + '" data-act="waGroup" data-v="">كل الجروبات (' + allWa.length + ')</button>' +
+    (waViewMode === 'cards'
+      ? '<button class="wa-chip ' + (!waGroupFilter ? 'active' : '') + '" data-act="waGroup" data-v="">كل الجروبات (' + allWa.length + ')</button>'
+      : '') +
     groups.map((g) => {
-      const cnt = allWa.filter((t) => waGroupName(t) === g).length;
-      return '<button class="wa-chip ' + (waGroupFilter === g ? 'active' : '') + '" data-act="waGroup" data-v="' + esc(g) + '"><bdi>' + esc(g) + '</bdi> (' + cnt + ')</button>';
+      const cnt = window.MasarWhatsAppChat
+        ? window.MasarWhatsAppChat.buildGroupMessages(g, chatMap, allWa).length
+        : allWa.filter((t) => waGroupName(t) === g).length;
+      return '<button class="wa-chip ' + (activeGroup === g ? 'active' : '') + '" data-act="waGroup" data-v="' + esc(g) + '"><bdi>' + esc(g) + '</bdi> (' + cnt + ')</button>';
     }).join('') +
     btn('autosync', '+ إدارة الجروبات', '', 'link') +
     '</div>';
+
+  const modeSwitch = '<div class="view-switch" role="group" aria-label="طريقة عرض واتساب">' +
+    '<button type="button" class="' + (waViewMode === 'chat' ? 'active' : '') + '" data-act="waViewMode" data-v="chat" aria-pressed="' + (waViewMode === 'chat') + '">' + icon('whatsapp') + '<span>محادثة واتساب</span></button>' +
+    '<button type="button" class="' + (waViewMode === 'cards' ? 'active' : '') + '" data-act="waViewMode" data-v="cards" aria-pressed="' + (waViewMode === 'cards') + '">' + icon('materials') + '<span>البطاقات والملفات</span></button></div>';
+
+  const topRow = '<div class="wa-view-bar">' + grpBar + modeSwitch + '</div>';
+
+  if (waViewMode === 'chat' && window.MasarWhatsAppChat) {
+    if (!activeGroup) {
+      return topRow + '<div class="empty">' + icon('whatsapp') + '<h2>لم تضف جروبات واتساب بعد</h2>' +
+        '<p class="quiet">أضف اسم جروب الدفعة في «إدارة الجروبات» وافتح WhatsApp Web — ستظهر المحادثة كاملة هنا بنفس شكل واتساب!</p>' +
+        '<div class="actions" style="width:min(380px,100%)">' + btn('autosync', 'إضافة جروبات واتساب للمراقبة', 'bolt', 'primary') + btn('new', 'إضافة تنبيه يدوي', 'plus', 'control') + '</div></div>';
+    }
+    return topRow + window.MasarWhatsAppChat.renderChatShell({
+      groupName: activeGroup,
+      whatsappChats: chatMap,
+      waTasks: allWa,
+      isLight: dbState.settings?.theme === 'light',
+      loading: waChatLoading,
+      searchQuery: waChatSearch,
+      searchOpen: waChatSearchOpen,
+      expandedIds: waExpandedMsgs,
+      allowComposer: true,
+      renderAttachment: renderDesktopWaAttachment,
+    });
+  }
 
   const tabsBar = '<div class="tabbar"><div class="tabs">' +
     WA_CATS.map((ck) => {
@@ -1484,12 +1576,12 @@ function whatsappView() {
     }).join('') + '</div></div>';
 
   if (!shown.length) {
-    return grpBar + tabsBar + '<div class="empty">' + icon('whatsapp') + '<h2>' +
+    return topRow + tabsBar + '<div class="empty">' + icon('whatsapp') + '<h2>' +
       (waGroupFilter || waCatFilter !== 'all' ? 'لا توجد رسائل أو ملفات مطابقة في هذا الجروب' : 'لم يتم سحب تنبيهات من واتساب بعد') +
       '</h2><p class="quiet">أضف اسم جروب الدفعة في «إدارة الجروبات» وافتح WhatsApp Web — مسار هيسحب التنبيهات المهمة والصور والملفات (زي جدول الفاينل) تلقائياً للمعاينة والتحميل هنا!</p>' +
       '<div class="actions" style="width:min(380px,100%)">' + btn('autosync', 'إضافة جروبات واتساب للمراقبة', 'bolt', 'primary') + btn('new', 'إضافة تنبيه يدوي', 'plus', 'control') + '</div></div>';
   }
-  return grpBar + tabsBar + '<div class="mat-list" style="margin-top:16px">' + shown.map(waCardHTML).join('') + '</div>';
+  return topRow + tabsBar + '<div class="mat-list" style="margin-top:16px">' + shown.map(waCardHTML).join('') + '</div>';
 }
 
 function webUpdateBannerHTML() {
@@ -1533,7 +1625,11 @@ function render(top = false) {
         : screen === 'whatsapp'
           ? whatsappView()
           : agenda());
-  if (before && actionName && !before.isConnected && ['tab', 'prev', 'next', 'now', 'fold', 'course', 'done', 'matKind', 'gradeKind', 'waCat', 'waGroup', 'viewMode', 'pickMonth', 'day'].includes(actionName)) {
+  if (screen === 'whatsapp' && waViewMode === 'chat' && window.MasarWhatsAppChat) {
+    window.MasarWhatsAppChat.afterRender($('#main'), { scroll: waAutoScrollPending, smooth: false });
+    waAutoScrollPending = false;
+  }
+  if (before && actionName && !before.isConnected && ['tab', 'prev', 'next', 'now', 'fold', 'course', 'done', 'matKind', 'gradeKind', 'waCat', 'waGroup', 'waViewMode', 'viewMode', 'pickMonth', 'day'].includes(actionName)) {
     $$('[data-act]').find((node) => node.dataset.act === actionName && node.dataset.v === actionValue && node.getClientRects().length)?.focus({ preventScroll: true });
   }
   if (top) window.scrollTo({ top: 0 });
@@ -2980,11 +3076,54 @@ async function action(a, v) {
       chosen = '';
       typeFilter = '';
       screen = 'whatsapp';
+      waAutoScrollPending = true;
       render(true);
       break;
     case 'waGroup':
-      waGroupFilter = waGroupFilter === v ? '' : v;
+      if (waViewMode === 'chat') {
+        waGroupFilter = v || '';
+        waChatSearch = '';
+        waChatSearchOpen = false;
+        waAutoScrollPending = true;
+        if (v) void loadWaGroupChat(v);
+        else render(true);
+      } else {
+        waGroupFilter = waGroupFilter === v ? '' : v;
+        render(true);
+      }
+      break;
+    case 'waViewMode':
+      waViewMode = v === 'cards' ? 'cards' : 'chat';
+      waAutoScrollPending = waViewMode === 'chat';
       render(true);
+      break;
+    case 'waChatRefresh': {
+      const chatMap = dbState.whatsappChats || {};
+      const groups = [...new Set([...(dbState.settings.monitoredWhatsAppGroups || []), ...Object.keys(chatMap), ...semesterWhatsApp().map(waGroupName)])].filter(Boolean);
+      const activeG = waGroupFilter || groups[0] || '';
+      if (activeG) void loadWaGroupChat(activeG);
+      else render();
+      break;
+    }
+    case 'waChatToggleSearch':
+      waChatSearchOpen = !waChatSearchOpen;
+      if (!waChatSearchOpen) waChatSearch = '';
+      render();
+      if (waChatSearchOpen) setTimeout(() => $('#waChatSearchInput')?.focus(), 20);
+      break;
+    case 'waChatClearSearch':
+      waChatSearch = '';
+      waChatSearchOpen = false;
+      waAutoScrollPending = true;
+      render();
+      break;
+    case 'waChatScrollBottom':
+      window.MasarWhatsAppChat?.scrollToBottom($('#main'), true);
+      break;
+    case 'waMsgExpand':
+      if (waExpandedMsgs.has(v)) waExpandedMsgs.delete(v);
+      else waExpandedMsgs.add(v);
+      render();
       break;
     case 'waCat':
       waCatFilter = v || 'all';
@@ -4108,6 +4247,34 @@ document.addEventListener('dragend', () => {
   $$('.kanban-col.drag-over').forEach((el) => el.classList.remove('drag-over'));
 });
 
+let waSearchDeb = null;
+document.addEventListener('input', (e) => {
+  if (e.target && e.target.id === 'waChatSearchInput') {
+    waChatSearch = String(e.target.value || '');
+    clearTimeout(waSearchDeb);
+    waSearchDeb = setTimeout(() => {
+      if (window.MasarWhatsAppChat?.updateSearchResults) {
+        const allWa = semesterWhatsApp();
+        const chatMap = dbState.whatsappChats || {};
+        const groups = [...new Set([...(dbState.settings.monitoredWhatsAppGroups || []), ...Object.keys(chatMap), ...allWa.map(waGroupName)])].filter(Boolean);
+        const activeGroup = waGroupFilter || groups[0] || '';
+        window.MasarWhatsAppChat.updateSearchResults($('#main'), {
+          groupName: activeGroup,
+          whatsappChats: chatMap,
+          waTasks: allWa,
+          isLight: dbState.settings?.theme === 'light',
+          loading: waChatLoading,
+          searchQuery: waChatSearch,
+          searchOpen: waChatSearchOpen,
+          expandedIds: waExpandedMsgs,
+          allowComposer: true,
+          renderAttachment: renderDesktopWaAttachment,
+        });
+      }
+    }, 60);
+  }
+});
+
 document.addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = e.target;
@@ -4230,6 +4397,22 @@ document.addEventListener('submit', async (e) => {
       Object.assign(target, res.task);
       showDetail(target);
     } catch (err) { toast('تعذرت إضافة المتطلب: ' + err.message); }
+  } else if (f.id === 'waChatComposerForm') {
+    const grp = String(fd.get('groupName') || '').trim().slice(0, 120);
+    const txt = String(fd.get('text') || '').trim().slice(0, 2000);
+    if (!grp || !txt || ['__proto__', 'constructor', 'prototype'].includes(grp.toLowerCase())) return;
+    try {
+      const res = await api('/api/whatsapp/chat/message', 'POST', { groupName: grp, text: txt });
+      if (res && res.ok && res.chat) {
+        const targetKey = String(res.chat.groupName || grp).trim().slice(0, 120);
+        if (targetKey && !['__proto__', 'constructor', 'prototype'].includes(targetKey.toLowerCase())) {
+          dbState.whatsappChats = { ...(dbState.whatsappChats || {}), [targetKey]: res.chat };
+        }
+        waAutoScrollPending = true;
+        render();
+        $('#waChatComposerForm input[name="text"]')?.focus();
+      }
+    } catch (err) { toast('تعذر إرسال الملاحظة: ' + err.message); }
   } else if (f.id === 'addWaGroupForm') {
     const g = String(fd.get('waGroup') || '').trim();
     if (!g) return;

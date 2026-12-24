@@ -156,6 +156,202 @@ def firestore_patch_doc(project_id: str, doc_path: str, id_token: str, fields: d
         raise RuntimeError(f"Firestore PATCH {e.code}: {detail}")
 
 
+_WA_FORBIDDEN_KEYS = frozenset(("__proto__", "constructor", "prototype"))
+_WA_CLOUD_BYTE_BUDGET = 220_000
+
+
+def _safe_members_count(val) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(100000, n))
+
+
+def _sanitize_cloud_url(u: str) -> str:
+    s = str(u or "").strip()[:240]
+    if not s.lower().startswith(("https://", "http://")):
+        return ""
+    try:
+        p = urllib.parse.urlparse(s)
+        if p.scheme in ("https", "http") and p.hostname and not p.username and not p.password:
+            return s
+    except Exception:
+        pass
+    return ""
+
+
+def _compact_wa_msg(m: dict, group_name: str, text_cap: int = 800) -> dict | None:
+    if not isinstance(m, dict):
+        return None
+    direction = "out" if m.get("direction") == "out" else "in"
+    st_raw = str(m.get("status") or "").lower()
+    status = st_raw if (direction == "out" and st_raw in ("sent", "delivered", "read")) else ("delivered" if direction == "out" else "")
+    text = str(m.get("text") or "").strip()[:text_cap]
+    atts = []
+    for a in (m.get("attachments") or [])[:4]:
+        if not isinstance(a, dict):
+            continue
+        atts.append({
+            "id": str(a.get("id") or "")[:60],
+            "name": str(a.get("name") or "مرفق").strip()[:100],
+            "originalUrl": _sanitize_cloud_url(a.get("originalUrl") or ""),
+            **({"localFileId": str(a["localFileId"])[:80]} if a.get("localFileId") else {}),
+        })
+    if not text and not atts:
+        return None
+    return {
+        "id": str(m.get("id") or "")[:80],
+        "externalMessageId": str(m.get("externalMessageId") or "").strip()[:160],
+        "groupName": group_name[:120],
+        "sender": str(m.get("sender") or ("أنت" if direction == "out" else "عضو في الجروب")).strip()[:80],
+        "direction": direction,
+        "status": status,
+        "text": text,
+        "timestamp": str(m.get("timestamp") or "").strip()[:60],
+        "quotedSender": str(m.get("quotedSender") or "").strip()[:60],
+        "quotedText": str(m.get("quotedText") or "").strip()[:160],
+        "attachments": atts,
+        "linkedTaskId": str(m.get("linkedTaskId") or "").strip()[:80],
+    }
+
+
+def _compact_whatsapp_chats_for_cloud(raw_chats: dict) -> dict:
+    if not isinstance(raw_chats, dict):
+        return {}
+    out = {}
+    keys = sorted(
+        (k for k in raw_chats.keys() if str(k).strip().lower() not in _WA_FORBIDDEN_KEYS),
+        key=lambda k: str((raw_chats.get(k) or {}).get("lastSyncedAt") or ""),
+        reverse=True,
+    )[:20]
+    for k in keys:
+        entry = raw_chats.get(k)
+        if not isinstance(entry, dict):
+            continue
+        clean_k = str(k).strip()[:120]
+        if not clean_k:
+            continue
+        msgs = []
+        for m in (entry.get("messages") or [])[-60:]:
+            cm = _compact_wa_msg(m, clean_k, text_cap=1000)
+            if cm:
+                msgs.append(cm)
+        out[clean_k] = {
+            "groupName": str(entry.get("groupName") or clean_k)[:120],
+            "subtitle": str(entry.get("subtitle") or "")[:120],
+            "membersCount": _safe_members_count(entry.get("membersCount")),
+            "lastSyncedAt": str(entry.get("lastSyncedAt") or "")[:60],
+            "messages": msgs,
+        }
+    # Enforce hard byte budget so Firestore 1 MiB document limit is never exceeded
+    while len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > _WA_CLOUD_BYTE_BUDGET:
+        dropped = False
+        for k in list(out.keys()):
+            if len(out[k]["messages"]) > 10:
+                out[k]["messages"] = out[k]["messages"][10:]
+                dropped = True
+            elif out[k]["messages"]:
+                out[k]["messages"] = out[k]["messages"][1:]
+                dropped = True
+        if not dropped:
+            break
+    return out
+
+
+def _merge_whatsapp_chats(local_chats: dict, cloud_chats: dict) -> tuple:
+    loc_map = local_chats if isinstance(local_chats, dict) else {}
+    cld_map = cloud_chats if isinstance(cloud_chats, dict) else {}
+
+    # Case-insensitive key normalization + prototype key rejection
+    canonical = {}
+    loc_by_low = {}
+    cld_by_low = {}
+    for k, v in loc_map.items():
+        ck = str(k or "").strip()[:120]
+        if not ck or ck.lower() in _WA_FORBIDDEN_KEYS or not isinstance(v, dict):
+            continue
+        low = ck.lower()
+        canonical.setdefault(low, ck)
+        loc_by_low[low] = v
+    for k, v in cld_map.items():
+        ck = str(k or "").strip()[:120]
+        if not ck or ck.lower() in _WA_FORBIDDEN_KEYS or not isinstance(v, dict):
+            continue
+        low = ck.lower()
+        canonical.setdefault(low, ck)
+        cld_by_low[low] = v
+
+    merged = {}
+    pulled = 0
+    local_newer = False
+    status_rank = {"sent": 1, "delivered": 2, "read": 3}
+
+    all_lows = sorted(
+        canonical.keys(),
+        key=lambda low: max(
+            parse_iso_ts((loc_by_low.get(low) or {}).get("lastSyncedAt") or ""),
+            parse_iso_ts((cld_by_low.get(low) or {}).get("lastSyncedAt") or ""),
+        ),
+        reverse=True,
+    )[:25]
+
+    for low in all_lows:
+        k = canonical[low]
+        le = loc_by_low.get(low)
+        ce = cld_by_low.get(low)
+        l_msgs = [_compact_wa_msg(m, k, text_cap=3000) for m in ((le or {}).get("messages") or [])[-150:]]
+        l_msgs = [m for m in l_msgs if m]
+        c_msgs = [_compact_wa_msg(m, k, text_cap=3000) for m in ((ce or {}).get("messages") or [])[-150:]]
+        c_msgs = [m for m in c_msgs if m]
+
+        if le is not None and ce is None:
+            merged[k] = {
+                "groupName": k,
+                "subtitle": str(le.get("subtitle") or "")[:120],
+                "membersCount": _safe_members_count(le.get("membersCount")),
+                "lastSyncedAt": str(le.get("lastSyncedAt") or "")[:60],
+                "messages": l_msgs,
+            }
+            local_newer = True
+            continue
+
+        by_key = {}
+        order = []
+        for src_label, lst in (("local", l_msgs), ("cloud", c_msgs)):
+            for m in lst:
+                mk = str(m.get("externalMessageId") or m.get("id") or "")
+                if not mk:
+                    continue
+                if mk not in by_key:
+                    by_key[mk] = dict(m)
+                    order.append(mk)
+                    if src_label == "cloud":
+                        pulled += 1
+                else:
+                    ex = by_key[mk]
+                    if src_label == "cloud":
+                        if status_rank.get(str(m.get("status") or ""), 0) > status_rank.get(str(ex.get("status") or ""), 0):
+                            ex["status"] = m["status"]
+                            pulled += 1
+        c_keys = {str(m.get("externalMessageId") or m.get("id") or "") for m in c_msgs}
+        if any(str(m.get("externalMessageId") or m.get("id") or "") not in c_keys for m in l_msgs):
+            local_newer = True
+        final_msgs = sorted((by_key[x] for x in order), key=lambda x: parse_iso_ts(x.get("timestamp") or ""))[-150:]
+        l_ts = parse_iso_ts((le or {}).get("lastSyncedAt") or "")
+        c_ts = parse_iso_ts((ce or {}).get("lastSyncedAt") or "")
+        merged[k] = {
+            "groupName": k,
+            "subtitle": str((ce or {}).get("subtitle") or (le or {}).get("subtitle") or "")[:120] if c_ts > l_ts else str((le or {}).get("subtitle") or (ce or {}).get("subtitle") or "")[:120],
+            "membersCount": max(_safe_members_count((le or {}).get("membersCount")), _safe_members_count((ce or {}).get("membersCount"))),
+            "lastSyncedAt": str((ce or {}).get("lastSyncedAt") if c_ts > l_ts else (le or {}).get("lastSyncedAt") or "")[:60],
+            "messages": final_msgs,
+        }
+    return merged, pulled, local_newer
+
+
 def build_cloud_snapshot(db: dict) -> dict:
     """Produces a clean, compact, secret-free JSON snapshot suitable for Cloud Firestore & Mobile PWA."""
     safe_settings = {k: db.get("settings", {}).get(k) for k in SYNCABLE_SETTINGS_KEYS if k in db.get("settings", {})}
@@ -177,6 +373,7 @@ def build_cloud_snapshot(db: dict) -> dict:
         "courses": list(db.get("courses") or []),
         "tasks": compact_tasks,
         "courseGrades": list(db.get("courseGrades") or []),
+        "whatsappChats": _compact_whatsapp_chats_for_cloud(db.get("whatsappChats") or {}),
         "deletedIds": dict(db.get("deletedIds") or {}),
     }
 
@@ -257,6 +454,7 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     courses, p2, n2 = _merge_collection_by_id(local_db.get("courses") or [], cloud_snap.get("courses") or [], merged_del)
     tasks, p3, n3 = _merge_collection_by_id(local_db.get("tasks") or [], cloud_snap.get("tasks") or [], merged_del)
     course_grades, p4, n4 = _merge_collection_by_id(local_db.get("courseGrades") or [], cloud_snap.get("courseGrades") or [], merged_del)
+    wa_chats, p5, n5 = _merge_whatsapp_chats(local_db.get("whatsappChats") or {}, cloud_snap.get("whatsappChats") or {})
 
     # Ensure at least 1 semester exists
     if not sems:
@@ -283,10 +481,11 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     merged_db["courses"] = courses
     merged_db["tasks"] = tasks
     merged_db["courseGrades"] = course_grades
+    merged_db["whatsappChats"] = wa_chats
     merged_db["deletedIds"] = merged_del
 
-    pulled_total = p1 + p2 + p3 + p4 + pulled_settings
-    need_push = bool(n1 or n2 or n3 or n4 or (merged_del != (cloud_snap.get("deletedIds") or {})) or (loc_set_ts > cld_set_ts + 0.5))
+    pulled_total = p1 + p2 + p3 + p4 + p5 + pulled_settings
+    need_push = bool(n1 or n2 or n3 or n4 or n5 or (merged_del != (cloud_snap.get("deletedIds") or {})) or (loc_set_ts > cld_set_ts + 0.5))
     return merged_db, pulled_total, need_push
 
 

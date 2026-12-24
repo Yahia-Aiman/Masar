@@ -415,10 +415,85 @@ def default_db() -> dict:
         "tasks": [],
         "courseGrades": [],
         "reviewInbox": [],
+        "whatsappChats": {},
         "filesMeta": {},
         "deletedIds": {},
         "cloudSyncedFileIds": [],
     }
+
+
+_WA_FORBIDDEN_KEYS = frozenset(("__proto__", "constructor", "prototype"))
+
+
+def _safe_wa_members_count(val) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(100000, n))
+
+
+def normalize_whatsapp_chats(raw_chats) -> dict:
+    """Normalizes the DB['whatsappChats'] map cleanly (newest 25 groups, 150 msgs/group)."""
+    if not isinstance(raw_chats, dict):
+        return {}
+    out = {}
+    sorted_items = sorted(
+        raw_chats.items(),
+        key=lambda kv: str((kv[1] or {}).get("lastSyncedAt") or "") if isinstance(kv[1], dict) else "",
+        reverse=True,
+    )
+    for gname, entry in sorted_items:
+        if len(out) >= 25:
+            break
+        clean_g = str(gname or "").strip()[:120]
+        if not clean_g or clean_g.lower() in _WA_FORBIDDEN_KEYS or not isinstance(entry, dict):
+            continue
+        msgs = []
+        for m in (entry.get("messages") or [])[-150:]:
+            if not isinstance(m, dict):
+                continue
+            direction = "out" if m.get("direction") == "out" else "in"
+            status_raw = str(m.get("status") or "").lower()
+            status = status_raw if (direction == "out" and status_raw in ("sent", "delivered", "read")) else ("delivered" if direction == "out" else "")
+            text = str(m.get("text") or "").strip()[:3000]
+            raw_atts = m.get("attachments") if isinstance(m.get("attachments"), list) else []
+            clean_atts = []
+            for a in raw_atts[:8]:
+                if not isinstance(a, dict):
+                    continue
+                clean_atts.append({
+                    "id": str(a.get("id") or safe_id("att"))[:60],
+                    "name": str(a.get("name") or "مرفق").strip()[:140],
+                    "originalUrl": sanitize_url(str(a.get("originalUrl") or "")),
+                    **({"localFileId": str(a["localFileId"])[:80]} if a.get("localFileId") else {}),
+                })
+            if not text and not clean_atts:
+                continue
+            msgs.append({
+                "id": str(m.get("id") or safe_id("wam"))[:80],
+                "externalMessageId": str(m.get("externalMessageId") or "").strip()[:240],
+                "groupName": clean_g,
+                "sender": str(m.get("sender") or ("أنت" if direction == "out" else "عضو في الجروب")).strip()[:100],
+                "direction": direction,
+                "status": status,
+                "text": text,
+                "timestamp": str(m.get("timestamp") or "").strip()[:60],
+                "quotedSender": str(m.get("quotedSender") or "").strip()[:100],
+                "quotedText": str(m.get("quotedText") or "").strip()[:300],
+                "attachments": clean_atts,
+                "linkedTaskId": str(m.get("linkedTaskId") or "").strip()[:80],
+            })
+        out[clean_g] = {
+            "groupName": clean_g,
+            "subtitle": str(entry.get("subtitle") or "").strip()[:240],
+            "membersCount": _safe_wa_members_count(entry.get("membersCount")),
+            "lastSyncedAt": str(entry.get("lastSyncedAt") or "").strip()[:60],
+            "messages": msgs,
+        }
+    return out
 
 
 def normalize_db(data: dict) -> dict:
@@ -478,6 +553,7 @@ def normalize_db(data: dict) -> dict:
         "tasks": tasks,
         "courseGrades": data.get("courseGrades") if isinstance(data.get("courseGrades"), list) else [],
         "reviewInbox": data.get("reviewInbox") if isinstance(data.get("reviewInbox"), list) else [],
+        "whatsappChats": normalize_whatsapp_chats(data.get("whatsappChats")),
         "filesMeta": files_meta,
         "deletedIds": data.get("deletedIds") if isinstance(data.get("deletedIds"), dict) else {},
         "cloudSyncedFileIds": data.get("cloudSyncedFileIds") if isinstance(data.get("cloudSyncedFileIds"), list) else [],
@@ -665,6 +741,7 @@ def run_cloud_sync_once() -> dict:
             DB["courses"] = merged["courses"]
             DB["tasks"] = merged["tasks"]
             DB["courseGrades"] = merged.get("courseGrades") if isinstance(merged.get("courseGrades"), list) else []
+            DB["whatsappChats"] = normalize_whatsapp_chats(merged.get("whatsappChats"))
             DB["deletedIds"] = merged.get("deletedIds") or {}
             DB["cloudSyncedFileIds"] = list(dict.fromkeys([*(DB.get("cloudSyncedFileIds") or []), *(merged.get("cloudSyncedFileIds") or [])]))
             for k in firebase_sync.SYNCABLE_SETTINGS_KEYS:
@@ -1833,6 +1910,191 @@ def process_synced_pdf_upload(payload: dict) -> dict:
     }
 
 
+def _extract_sender_from_pre_meta(pre_meta: str) -> str:
+    s = str(pre_meta or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"\]\s*([^:\]]{1,80}):\s*$", s)
+    if m:
+        return m.group(1).strip()[:100]
+    return ""
+
+
+def upsert_whatsapp_chat_messages(
+    db: dict,
+    group_name: str,
+    raw_messages: list,
+    subtitle: str = "",
+    members_count: int = 0,
+    now_iso: str = "",
+    skip_sig_dedup: bool = False,
+) -> tuple:
+    """Upserts WhatsApp chat messages into db['whatsappChats'][group_name] with deduplication.
+    Returns (changes_count, chat_entry, last_message_or_none).
+    """
+    clean_g = str(group_name or "").strip()[:120]
+    if not clean_g or clean_g.lower() in _WA_FORBIDDEN_KEYS:
+        return 0, None, None
+    now_s = now_iso or iso_now()
+    chats = db.setdefault("whatsappChats", {})
+    if not isinstance(chats, dict):
+        chats = {}
+        db["whatsappChats"] = chats
+
+    # Case-insensitive reuse of existing group key
+    actual_key = clean_g
+    for k in list(chats.keys()):
+        if str(k).strip().lower() == clean_g.lower():
+            actual_key = k
+            break
+
+    entry = chats.get(actual_key)
+    if not isinstance(entry, dict):
+        entry = {
+            "groupName": actual_key,
+            "subtitle": "",
+            "membersCount": 0,
+            "lastSyncedAt": now_s,
+            "messages": [],
+        }
+        chats[actual_key] = entry
+
+    changes = 0
+    clean_sub = str(subtitle or "").strip()[:240]
+    if clean_sub and clean_sub != entry.get("subtitle"):
+        entry["subtitle"] = clean_sub
+        changes += 1
+    mc_int = _safe_wa_members_count(members_count)
+    if mc_int > 0 and mc_int != _safe_wa_members_count(entry.get("membersCount")):
+        entry["membersCount"] = mc_int
+        changes += 1
+
+    msgs = list(entry.get("messages") or [])
+    ext_idx = {}
+    sig_idx = {}
+    for i, ex in enumerate(msgs):
+        ext_id = str(ex.get("externalMessageId") or "").strip()
+        if ext_id:
+            ext_idx[ext_id] = i
+        sig = (
+            str(ex.get("direction") or "in"),
+            str(ex.get("sender") or "").strip().lower(),
+            re.sub(r"\s+", " ", str(ex.get("text") or "")).strip().lower()[:120],
+            str(ex.get("timestamp") or "")[:16],
+        )
+        sig_idx[sig] = i
+
+    status_rank = {"sent": 1, "delivered": 2, "read": 3}
+    last_msg = None
+
+    for raw in (raw_messages or [])[:100]:
+        if not isinstance(raw, dict):
+            continue
+        direction = "out" if raw.get("direction") == "out" else "in"
+        pre_meta = str(raw.get("preMeta") or "").strip()
+        text = str(raw.get("text") or "").strip()
+        if not text and raw.get("rawText"):
+            rt = str(raw.get("rawText") or "").strip()
+            m_pm = re.match(r"^\[Posted:\s*([^\]]+)\]\s*", rt, re.I)
+            if m_pm:
+                if not pre_meta:
+                    pre_meta = m_pm.group(1).strip()
+                text = rt[m_pm.end():].strip()
+            else:
+                text = rt
+        text = text[:3000]
+
+        raw_atts = raw.get("attachments") if isinstance(raw.get("attachments"), list) else []
+        clean_atts = []
+        for a in raw_atts[:8]:
+            if not isinstance(a, dict):
+                continue
+            clean_atts.append({
+                "id": str(a.get("id") or safe_id("att"))[:60],
+                "name": str(a.get("name") or "مرفق").strip()[:140],
+                "originalUrl": sanitize_url(str(a.get("originalUrl") or "")),
+                **({"localFileId": str(a["localFileId"])[:80]} if a.get("localFileId") else {}),
+            })
+        if not text and not clean_atts:
+            continue
+
+        sender = str(raw.get("sender") or _extract_sender_from_pre_meta(pre_meta) or ("أنت" if direction == "out" else "عضو في الجروب")).strip()[:100]
+        raw_status = str(raw.get("status") or "").lower()
+        status = raw_status if (direction == "out" and raw_status in status_rank) else ("delivered" if direction == "out" else "")
+        ts_raw = str(raw.get("timestamp") or "").strip()
+        ts_parsed = parse_iso(ts_raw) if ts_raw else None
+        if ts_parsed:
+            ts_iso = ts_parsed.isoformat().replace("+00:00", "Z")
+        elif pre_meta:
+            ph_dt, _rest = sync_engine.parse_posted_header(f"[Posted: {pre_meta}] ")
+            ts_iso = ph_dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z") if ph_dt else now_s
+        else:
+            ts_iso = now_s
+
+        ext_id = str(raw.get("externalMessageId") or "").strip()[:240]
+        q_sender = str(raw.get("quotedSender") or "").strip()[:100]
+        q_text = str(raw.get("quotedText") or "").strip()[:300]
+        linked_tid = str(raw.get("linkedTaskId") or "").strip()[:80]
+        sig = (direction, sender.lower(), re.sub(r"\s+", " ", text).strip().lower()[:120], ts_iso[:16])
+
+        hit_i = None
+        if not skip_sig_dedup:
+            hit_i = ext_idx.get(ext_id) if (ext_id and ext_id in ext_idx) else sig_idx.get(sig)
+        elif ext_id and ext_id in ext_idx:
+            hit_i = ext_idx[ext_id]
+        if hit_i is not None:
+            ex = msgs[hit_i]
+            updated = False
+            if direction == "out" and status_rank.get(status, 0) > status_rank.get(str(ex.get("status") or ""), 0):
+                ex["status"] = status
+                updated = True
+            if linked_tid and not ex.get("linkedTaskId"):
+                ex["linkedTaskId"] = linked_tid
+                updated = True
+            if clean_atts and not ex.get("attachments"):
+                ex["attachments"] = clean_atts
+                updated = True
+            if updated:
+                changes += 1
+            last_msg = ex
+            continue
+
+        new_msg = {
+            "id": str(raw.get("id") or safe_id("wam"))[:80],
+            "externalMessageId": ext_id,
+            "groupName": actual_key,
+            "sender": sender,
+            "direction": direction,
+            "status": status,
+            "text": text,
+            "timestamp": ts_iso,
+            "quotedSender": q_sender,
+            "quotedText": q_text,
+            "attachments": clean_atts,
+            "linkedTaskId": linked_tid,
+        }
+        new_idx = len(msgs)
+        msgs.append(new_msg)
+        if ext_id:
+            ext_idx[ext_id] = new_idx
+        sig_idx[sig] = new_idx
+        changes += 1
+        last_msg = new_msg
+
+    # Keep chronologically sorted and capped at 150 latest messages per group
+    msgs.sort(key=lambda x: str(x.get("timestamp") or ""))
+    entry["messages"] = msgs[-150:]
+    if changes > 0:
+        entry["lastSyncedAt"] = now_s
+
+    # Enforce max 25 groups
+    if len(chats) > 25:
+        keep_keys = sorted(chats.keys(), key=lambda k: str((chats[k] or {}).get("lastSyncedAt") or ""), reverse=True)[:25]
+        db["whatsappChats"] = {k: chats[k] for k in keep_keys}
+
+    return changes, entry, last_msg
+
+
 def ingest_synced_payload(payload: dict) -> dict:
     """Core Auto-Sync ingest pipeline (used by Teams/WhatsApp Extension AND Telegram Polling)."""
     global SYNC_VERSION
@@ -2438,7 +2700,34 @@ def ingest_synced_payload(payload: dict) -> dict:
                 if len(duplicate_titles) < 10:
                     duplicate_titles.append(fname)
 
-        if courses_added > 0 or added_count > 0 or updated_count > 0 or review_queued_count > 0:
+        wa_chat_changes = 0
+        if source_type == "whatsapp":
+            wa_grp_name = active_course or source_name
+            raw_chat_msgs = list(payload.get("chatMessages") or [])[:100]
+            if not raw_chat_msgs and raw_items:
+                for ri in raw_items:
+                    if not isinstance(ri, dict):
+                        continue
+                    raw_chat_msgs.append({
+                        "externalMessageId": ri.get("externalMessageId") or "",
+                        "direction": "out" if ri.get("direction") == "out" else "in",
+                        "status": ri.get("status") or "",
+                        "sender": ri.get("sender") or ri.get("author") or "",
+                        "preMeta": ri.get("preMeta") or "",
+                        "rawText": ri.get("rawText") or "",
+                        "timestamp": ri.get("timestamp") or "",
+                    })
+            if wa_grp_name and (raw_chat_msgs or payload.get("groupSubtitle") or payload.get("membersCount")):
+                wa_chat_changes, _entry, _last = upsert_whatsapp_chat_messages(
+                    DB,
+                    wa_grp_name,
+                    raw_chat_msgs,
+                    subtitle=str(payload.get("groupSubtitle") or ""),
+                    members_count=payload.get("membersCount") or 0,
+                    now_iso=now,
+                )
+
+        if courses_added > 0 or added_count > 0 or updated_count > 0 or review_queued_count > 0 or wa_chat_changes > 0:
             DB["settings"]["lastSyncAt"] = now
             SYNC_VERSION += 1
             save_db(DB)
@@ -3037,6 +3326,31 @@ class MasarHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "pendingCount": len(pending), "items": summary, "pdfCount": pdf_cnt})
             return
 
+        if p == "/api/whatsapp/chat":
+            qs = parse_qs(parsed.query)
+            grp = str((qs.get("group") or [""])[0] or "").strip()[:120]
+            with DB_LOCK:
+                chats = DB.get("whatsappChats") or {}
+                found = None
+                actual_grp = grp
+                if grp and grp.lower() not in _WA_FORBIDDEN_KEYS:
+                    if grp in chats:
+                        found = chats[grp]
+                    else:
+                        low_g = grp.lower()
+                        for k, v in chats.items():
+                            if str(k).strip().lower() == low_g:
+                                actual_grp = k
+                                found = v
+                                break
+                self._send_json({
+                    "ok": True,
+                    "groupName": actual_grp,
+                    "chat": found,
+                    "groups": list(chats.keys()),
+                })
+            return
+
         if p == "/api/review-inbox":
             with DB_LOCK:
                 items = [r for r in (DB.get("reviewInbox") or []) if r.get("status", "pending") == "pending"]
@@ -3298,6 +3612,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "tasks": DB["tasks"],
                     "courseGrades": DB.get("courseGrades") or [],
                     "reviewInbox": [r for r in (DB.get("reviewInbox") or []) if r.get("status", "pending") == "pending"],
+                    "whatsappChats": DB.get("whatsappChats") or {},
                     "pdfStats": build_pdf_stats(DB.get("filesMeta") or {}),
                     "system": {
                         "startupEnabled": is_startup_enabled(),
@@ -3813,6 +4128,39 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     SYNC_VERSION += 1
                     save_db(DB)
             self._send_json({"ok": True})
+            return
+
+        if p == "/api/whatsapp/chat/message":
+            grp = str(body.get("groupName") or "").strip()[:120]
+            txt = str(body.get("text") or "").strip()[:2000]
+            if not grp or grp.lower() in _WA_FORBIDDEN_KEYS:
+                self._send_json({"error": "Valid groupName is required"}, 400)
+                return
+            if not txt:
+                self._send_json({"error": "Message text cannot be empty"}, 400)
+                return
+            now = iso_now()
+            msg_id = safe_id("wam")
+            with DB_LOCK:
+                chg, entry, last_msg = upsert_whatsapp_chat_messages(
+                    DB,
+                    grp,
+                    [{
+                        "id": msg_id,
+                        "externalMessageId": f"local:{msg_id}",
+                        "sender": "أنت",
+                        "direction": "out",
+                        "status": "read",
+                        "text": txt,
+                        "timestamp": now,
+                    }],
+                    now_iso=now,
+                    skip_sig_dedup=True,
+                )
+                if chg > 0:
+                    SYNC_VERSION += 1
+                    save_db(DB)
+            self._send_json({"ok": True, "message": last_msg, "chat": entry})
             return
 
         if p == "/api/pdfs/open-folder":

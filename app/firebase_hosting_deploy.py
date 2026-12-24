@@ -40,6 +40,8 @@ ALLOWED_DEPLOY_FILES = {
     "index.html",
     "mobile-app.js",
     "image-ocr.js",
+    "whatsapp-chat.js",
+    "whatsapp-chat.css",
     "mobile-pwa.css",
     "style.css",
     "desktop-extras.css",

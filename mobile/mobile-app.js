@@ -245,6 +245,7 @@ function defaultState() {
     courses: [],
     tasks: [],
     courseGrades: [],
+    whatsappChats: {},
     deletedIds: {}
   };
 }
@@ -260,6 +261,7 @@ function loadLocalState() {
         semesters: raw.semesters?.length ? raw.semesters : defaultState().semesters,
         courses: Array.isArray(raw.courses) ? raw.courses : [],
         tasks: Array.isArray(raw.tasks) ? raw.tasks : [],
+        whatsappChats: (raw.whatsappChats && typeof raw.whatsappChats === 'object') ? raw.whatsappChats : {},
         deletedIds: (raw.deletedIds && typeof raw.deletedIds === 'object') ? raw.deletedIds : {}
       };
     }
@@ -405,7 +407,87 @@ function mergeCloudSnapshot(cloudSnap) {
   dbState.semesters = sRes.list.length ? sRes.list : dbState.semesters;
   dbState.courses = cRes.list;
   dbState.tasks = tRes.list;
+  const WA_FORBIDDEN = new Set(['__proto__', 'constructor', 'prototype']);
+  const isSafeWaKey = (k) => { const s = String(k || '').trim(); return Boolean(s) && !WA_FORBIDDEN.has(s.toLowerCase()); };
+  const safeMembersInt = (v) => { if (typeof v === 'boolean' || v == null) return 0; const n = Number(v); return Number.isFinite(n) ? Math.max(0, Math.min(100000, Math.floor(n))) : 0; };
+  const normWaMsg = (m, grp, txtCap = 3000) => {
+    if (!m || typeof m !== 'object') return null;
+    const dir = m.direction === 'out' ? 'out' : 'in';
+    const stRaw = String(m.status || '').toLowerCase();
+    const status = dir === 'out' && ['sent', 'delivered', 'read'].includes(stRaw) ? stRaw : (dir === 'out' ? 'delivered' : '');
+    const text = String(m.text || '').trim().slice(0, txtCap);
+    const atts = (Array.isArray(m.attachments) ? m.attachments : []).slice(0, 4).filter((a) => a && typeof a === 'object').map((a) => ({
+      id: String(a.id || '').slice(0, 60),
+      name: String(a.name || 'مرفق').trim().slice(0, 100),
+      originalUrl: safeHttpUrl(a.originalUrl || '').slice(0, 240),
+      ...(a.localFileId ? { localFileId: String(a.localFileId).slice(0, 80) } : {})
+    }));
+    if (!text && !atts.length) return null;
+    return {
+      id: String(m.id || '').slice(0, 80),
+      externalMessageId: String(m.externalMessageId || '').trim().slice(0, 160),
+      groupName: grp,
+      sender: String(m.sender || (dir === 'out' ? 'أنت' : 'عضو في الجروب')).trim().slice(0, 80),
+      direction: dir, status, text,
+      timestamp: String(m.timestamp || '').trim().slice(0, 60),
+      quotedSender: String(m.quotedSender || '').trim().slice(0, 60),
+      quotedText: String(m.quotedText || '').trim().slice(0, 160),
+      attachments: atts,
+      linkedTaskId: String(m.linkedTaskId || '').trim().slice(0, 80)
+    };
+  };
+  const locChatsMap = new Map(), cldChatsMap = new Map(), canonChats = new Map();
+  for (const [grp, le] of Object.entries(dbState.whatsappChats || {})) {
+    const cg = String(grp || '').trim().slice(0, 120);
+    if (!isSafeWaKey(cg) || !le || typeof le !== 'object') continue;
+    const low = cg.toLowerCase(); if (!canonChats.has(low)) canonChats.set(low, cg);
+    locChatsMap.set(low, le);
+  }
+  for (const [grp, ce] of Object.entries(cloudSnap.whatsappChats || {})) {
+    const cg = String(grp || '').trim().slice(0, 120);
+    if (!isSafeWaKey(cg) || !ce || typeof ce !== 'object') continue;
+    const low = cg.toLowerCase(); if (!canonChats.has(low)) canonChats.set(low, cg);
+    cldChatsMap.set(low, ce);
+  }
+  const mergedChats = {};
+  let chatsNeedPush = false;
+  const statusRank = Object.assign(Object.create(null), { sent: 1, delivered: 2, read: 3 });
+  const sortedLows = [...canonChats.keys()].sort((a, b) =>
+    Math.max(parseTs(locChatsMap.get(b)?.lastSyncedAt), parseTs(cldChatsMap.get(b)?.lastSyncedAt)) -
+    Math.max(parseTs(locChatsMap.get(a)?.lastSyncedAt), parseTs(cldChatsMap.get(a)?.lastSyncedAt))
+  ).slice(0, 25);
+  for (const low of sortedLows) {
+    const grp = canonChats.get(low);
+    const le = locChatsMap.get(low), ce = cldChatsMap.get(low);
+    const lMsgs = (Array.isArray(le?.messages) ? le.messages : []).slice(-150).map((m) => normWaMsg(m, grp, 3000)).filter(Boolean);
+    const cMsgs = (Array.isArray(ce?.messages) ? ce.messages : []).slice(-150).map((m) => normWaMsg(m, grp, 3000)).filter(Boolean);
+    if (le && !ce) {
+      mergedChats[grp] = { groupName: grp, subtitle: String(le.subtitle || '').slice(0, 120), membersCount: safeMembersInt(le.membersCount), lastSyncedAt: String(le.lastSyncedAt || '').slice(0, 60), messages: lMsgs };
+      chatsNeedPush = true; continue;
+    }
+    const byKey = new Map();
+    for (const m of lMsgs) { const k = m.externalMessageId || m.id; if (k) byKey.set(k, { ...m }); }
+    for (const m of cMsgs) {
+      const k = m.externalMessageId || m.id; if (!k) continue;
+      if (!byKey.has(k)) byKey.set(k, { ...m });
+      else {
+        const ex = byKey.get(k);
+        if ((statusRank[m.status] || 0) > (statusRank[ex.status] || 0)) ex.status = m.status;
+      }
+    }
+    const cKeys = new Set(cMsgs.map((m) => m.externalMessageId || m.id));
+    if (lMsgs.some((m) => !cKeys.has(m.externalMessageId || m.id))) chatsNeedPush = true;
+    const cTs = parseTs(ce?.lastSyncedAt), lTs = parseTs(le?.lastSyncedAt);
+    mergedChats[grp] = {
+      groupName: grp,
+      subtitle: (cTs > lTs ? String(ce?.subtitle || le?.subtitle || '') : String(le?.subtitle || ce?.subtitle || '')).slice(0, 120),
+      membersCount: Math.max(safeMembersInt(le?.membersCount), safeMembersInt(ce?.membersCount)),
+      lastSyncedAt: String(cTs > lTs ? (ce?.lastSyncedAt || '') : (le?.lastSyncedAt || '')).slice(0, 60),
+      messages: [...byKey.values()].sort((a, b) => parseTs(a.timestamp) - parseTs(b.timestamp)).slice(-150)
+    };
+  }
   dbState.courseGrades = gRes.list;
+  dbState.whatsappChats = mergedChats;
   dbState.deletedIds = mergedDel;
   if (parseTs(cloudSnap.settings?.updatedAt) > parseTs(dbState.settings?.updatedAt) + 500) {
     dbState.settings = { ...dbState.settings, ...cloudSnap.settings };
@@ -418,7 +500,7 @@ function mergeCloudSnapshot(cloudSnap) {
   saveLocalState(false);
   const delChanged = JSON.stringify(mergedDel) !== JSON.stringify(cloudSnap.deletedIds || {});
   const settingsNewer = parseTs(dbState.settings?.updatedAt) > parseTs(cloudSnap.settings?.updatedAt) + 500;
-  return { needPush: sRes.needPush || cRes.needPush || tRes.needPush || gRes.needPush || delChanged || settingsNewer || localStorage.getItem(LS_PENDING) === '1', newlyArrived };
+  return { needPush: sRes.needPush || cRes.needPush || tRes.needPush || gRes.needPush || chatsNeedPush || delChanged || settingsNewer || localStorage.getItem(LS_PENDING) === '1', newlyArrived };
 }
 
 let pushTimer = null;
@@ -430,6 +512,61 @@ function scheduleCloudPush() {
   }
   clearTimeout(pushTimer);
   pushTimer = setTimeout(() => { void pushStateToCloud(); }, 900);
+}
+
+function compactWhatsAppChatsForCloud(rawChats) {
+  if (!rawChats || typeof rawChats !== 'object') return {};
+  const bad = new Set(['__proto__', 'constructor', 'prototype']);
+  const out = {};
+  const keys = Object.keys(rawChats)
+    .filter((k) => k && !bad.has(String(k).toLowerCase()))
+    .sort((a, b) => parseTs(rawChats[b]?.lastSyncedAt) - parseTs(rawChats[a]?.lastSyncedAt))
+    .slice(0, 20);
+  for (const k of keys) {
+    const e = rawChats[k];
+    if (!e || typeof e !== 'object') continue;
+    const msgs = (Array.isArray(e.messages) ? e.messages : []).slice(-60).map((m) => {
+      if (!m || typeof m !== 'object') return null;
+      const dir = m.direction === 'out' ? 'out' : 'in';
+      const atts = (Array.isArray(m.attachments) ? m.attachments : []).slice(0, 4).filter((a) => a && typeof a === 'object').map((a) => ({
+        id: String(a.id || '').slice(0, 60),
+        name: String(a.name || 'مرفق').slice(0, 100),
+        originalUrl: safeHttpUrl(a.originalUrl || '').slice(0, 240),
+        ...(a.localFileId ? { localFileId: String(a.localFileId).slice(0, 80) } : {})
+      }));
+      return {
+        id: String(m.id || '').slice(0, 80),
+        externalMessageId: String(m.externalMessageId || '').slice(0, 160),
+        groupName: String(k).slice(0, 120),
+        sender: String(m.sender || '').slice(0, 80),
+        direction: dir,
+        status: dir === 'out' && ['sent', 'delivered', 'read'].includes(m.status) ? m.status : (dir === 'out' ? 'delivered' : ''),
+        text: String(m.text || '').slice(0, 1000),
+        timestamp: String(m.timestamp || '').slice(0, 60),
+        quotedSender: String(m.quotedSender || '').slice(0, 60),
+        quotedText: String(m.quotedText || '').slice(0, 160),
+        attachments: atts,
+        linkedTaskId: String(m.linkedTaskId || '').slice(0, 80)
+      };
+    }).filter(Boolean);
+    out[String(k).slice(0, 120)] = {
+      groupName: String(e.groupName || k).slice(0, 120),
+      subtitle: String(e.subtitle || '').slice(0, 120),
+      membersCount: Number.isFinite(Number(e.membersCount)) ? Math.max(0, Math.min(100000, Math.floor(Number(e.membersCount)))) : 0,
+      lastSyncedAt: String(e.lastSyncedAt || '').slice(0, 60),
+      messages: msgs
+    };
+  }
+  const byteLen = (obj) => new TextEncoder().encode(JSON.stringify(obj)).length;
+  while (byteLen(out) > 220000) {
+    let dropped = false;
+    for (const k of Object.keys(out)) {
+      if (out[k].messages.length > 10) { out[k].messages = out[k].messages.slice(10); dropped = true; }
+      else if (out[k].messages.length) { out[k].messages = out[k].messages.slice(1); dropped = true; }
+    }
+    if (!dropped) break;
+  }
+  return out;
 }
 
 async function pushStateToCloud() {
@@ -446,6 +583,7 @@ async function pushStateToCloud() {
       courses: dbState.courses,
       tasks: dbState.tasks,
       courseGrades: dbState.courseGrades || [],
+      whatsappChats: compactWhatsAppChatsForCloud(dbState.whatsappChats || {}),
       deletedIds: dbState.deletedIds || {}
     };
     await fbModules.setDoc(ref, {
@@ -854,6 +992,12 @@ let matKindFilter = 'all';
 let gradeKindFilter = 'all';
 let waGroupFilter = '';
 let waCatFilter = 'all';
+let waViewMode = 'chat';
+let waChatSearch = '';
+let waChatSearchOpen = false;
+let waChatLoading = false;
+let waAutoScrollPending = true;
+const waExpandedMsgs = new Set();
 let draftReminderRules = null;
 let chosen = '';
 let courseFilter = '';
@@ -1517,20 +1661,62 @@ function specialListView(kind) {
   return html;
 }
 
+function renderMobileWaAttachment(att, msg) {
+  const name = String(att?.name || 'مرفق');
+  const isPdf = /\.pdf(\?|$)/i.test(name);
+  const badge = isPdf ? 'PDF' : 'FILE';
+  const pv = buildMobilePreview(att);
+  const pvBtn = (pv && msg?.linkedTaskId)
+    ? '<button type="button" class="wa-att-btn" data-act="previewModal" data-v="' + esc(msg.linkedTaskId + '|' + att.id) + '">معاينة</button>'
+    : '';
+  const dlBtn = att?.localFileId
+    ? '<button type="button" class="wa-att-btn" data-act="openCloudFile" data-v="' + esc(att.localFileId + '|' + name) + '">تحميل</button>'
+    : (safeHttpUrl(att?.originalUrl || '') ? '<a class="wa-att-btn" href="' + esc(safeHttpUrl(att.originalUrl)) + '" target="_blank" rel="noopener noreferrer">فتح</a>' : '');
+  return '<div class="wa-att-card"><span class="wa-att-badge">' + badge + '</span>' +
+    '<span class="wa-att-name"><bdi>' + esc(name) + '</bdi></span>' +
+    '<span class="wa-att-acts">' + pvBtn + dlBtn + '</span></div>';
+}
+
 function whatsappView() {
   const allWa = semesterWhatsApp();
-  const groups = [...new Set([...(dbState.settings.monitoredWhatsAppGroups || []), ...allWa.map(waGroupName)])].filter(Boolean);
-  const byGroup = waGroupFilter ? allWa.filter((t) => waGroupName(t) === waGroupFilter) : allWa;
+  const chatMap = dbState.whatsappChats || {};
+  const groups = [...new Set([...(dbState.settings.monitoredWhatsAppGroups || []), ...Object.keys(chatMap), ...allWa.map(waGroupName)])].filter(Boolean);
+  const activeGroup = waGroupFilter || (waViewMode === 'chat' ? (groups[0] || '') : '');
+  const byGroup = activeGroup ? allWa.filter((t) => waGroupName(t) === activeGroup) : allWa;
   const shown = waCatFilter === 'all' ? byGroup : byGroup.filter((t) => waCategory(t) === waCatFilter);
-  const grpBar = topBanners() + '<div class="wa-groups-bar">' +
-    '<button class="wa-chip ' + (!waGroupFilter ? 'active' : '') + '" data-act="waGroup" data-v="">الكل (' + allWa.length + ')</button>' +
-    groups.map((g) => '<button class="wa-chip ' + (waGroupFilter === g ? 'active' : '') + '" data-act="waGroup" data-v="' + esc(g) + '"><bdi>' + esc(g) + '</bdi> (' + allWa.filter((t) => waGroupName(t) === g).length + ')</button>').join('') + '</div>';
+  const grpBar = '<div class="wa-groups-bar">' +
+    (waViewMode === 'cards' ? '<button class="wa-chip ' + (!waGroupFilter ? 'active' : '') + '" data-act="waGroup" data-v="">الكل (' + allWa.length + ')</button>' : '') +
+    groups.map((g) => {
+      const cnt = window.MasarWhatsAppChat
+        ? window.MasarWhatsAppChat.buildGroupMessages(g, chatMap, allWa).length
+        : allWa.filter((t) => waGroupName(t) === g).length;
+      return '<button class="wa-chip ' + (activeGroup === g ? 'active' : '') + '" data-act="waGroup" data-v="' + esc(g) + '"><bdi>' + esc(g) + '</bdi> (' + cnt + ')</button>';
+    }).join('') + '</div>';
+  const modeSwitch = '<div class="view-switch" role="group" aria-label="طريقة عرض واتساب">' +
+    '<button type="button" class="' + (waViewMode === 'chat' ? 'active' : '') + '" data-act="waViewMode" data-v="chat" aria-pressed="' + (waViewMode === 'chat') + '">' + icon('whatsapp') + '<span>محادثة</span></button>' +
+    '<button type="button" class="' + (waViewMode === 'cards' ? 'active' : '') + '" data-act="waViewMode" data-v="cards" aria-pressed="' + (waViewMode === 'cards') + '">' + icon('materials') + '<span>البطاقات</span></button></div>';
+  const topBar = topBanners() + '<div class="wa-view-bar">' + grpBar + modeSwitch + '</div>';
+  if (waViewMode === 'chat' && window.MasarWhatsAppChat) {
+    if (!activeGroup) return topBar + '<div class="empty">' + icon('whatsapp') + '<h2>لا توجد جروبات واتساب بعد</h2><p class="quiet">أي جروب متزامن من الكمبيوتر هيظهر هنا بنفس شكل محادثة واتساب الأصلية.</p></div>';
+    return topBar + window.MasarWhatsAppChat.renderChatShell({
+      groupName: activeGroup,
+      whatsappChats: chatMap,
+      waTasks: allWa,
+      isLight: dbState.settings?.theme === 'light',
+      loading: waChatLoading,
+      searchQuery: waChatSearch,
+      searchOpen: waChatSearchOpen,
+      expandedIds: waExpandedMsgs,
+      allowComposer: true,
+      renderAttachment: renderMobileWaAttachment,
+    });
+  }
   const tabsBar = '<div class="tabbar"><div class="tabs">' + WA_CATS.map((ck) => {
     const cnt = ck.key === 'all' ? byGroup.length : byGroup.filter((t) => waCategory(t) === ck.key).length;
     return '<button data-act="waCat" data-v="' + ck.key + '" class="tab ' + (waCatFilter === ck.key ? 'active' : '') + '">' + ck.label + '<span class="count">' + cnt + '</span></button>';
   }).join('') + '</div></div>';
-  if (!shown.length) return grpBar + tabsBar + '<div class="empty">' + icon('whatsapp') + '<h2>لا توجد تنبيهات أو ملفات واتساب بعد</h2><p class="quiet">أي جدول فاينل أو ملف أو إعلان مهم يتسحب من جروبات واتساب على الكمبيوتر هيظهر هنا فوراً للمعاينة والتحميل.</p></div>';
-  return grpBar + tabsBar + '<div class="mat-list" style="margin-top:14px">' + shown.map((t) => {
+  if (!shown.length) return topBar + tabsBar + '<div class="empty">' + icon('whatsapp') + '<h2>لا توجد تنبيهات أو ملفات واتساب بعد</h2><p class="quiet">أي جدول فاينل أو ملف أو إعلان مهم يتسحب من جروبات واتساب على الكمبيوتر هيظهر هنا فوراً للمعاينة والتحميل.</p></div>';
+  return topBar + tabsBar + '<div class="mat-list" style="margin-top:14px">' + shown.map((t) => {
     const atts = t.attachments || [];
     const pills = atts.length ? '<div class="mat-files">' + atts.map((a) => {
       const pv = buildMobilePreview(a);
@@ -1569,6 +1755,10 @@ function render(top = false) {
     : agenda();
   const we = $('#workspaceExtras');
   if (we) we.innerHTML = screen === 'agenda' ? topBanners(false) : '';
+  if (screen === 'whatsapp' && waViewMode === 'chat' && window.MasarWhatsAppChat) {
+    window.MasarWhatsAppChat.afterRender($('#main'), { scroll: waAutoScrollPending, smooth: false });
+    waAutoScrollPending = false;
+  }
   if (before && actionName && !before.isConnected && ['tab', 'prev', 'next', 'now', 'fold', 'course', 'done'].includes(actionName)) {
     $$('[data-act]').find((node) => node.dataset.act === actionName && node.dataset.v === actionValue && node.getClientRects().length)?.focus({ preventScroll: true });
   }
@@ -2050,8 +2240,17 @@ async function action(a, v) {
     case 'grades': chosen = ''; typeFilter = ''; screen = 'grades'; folded.clear(); close(); render(true); break;
     case 'matKind': matKindFilter = v || 'all'; render(); break;
     case 'gradeKind': gradeKindFilter = v || 'all'; render(); break;
-    case 'whatsapp': chosen = ''; typeFilter = ''; screen = 'whatsapp'; close(); render(true); break;
-    case 'waGroup': waGroupFilter = waGroupFilter === v ? '' : v; render(true); break;
+    case 'whatsapp': chosen = ''; typeFilter = ''; screen = 'whatsapp'; waAutoScrollPending = true; close(); render(true); break;
+    case 'waGroup':
+      if (waViewMode === 'chat') { waGroupFilter = v || ''; waChatSearch = ''; waChatSearchOpen = false; waAutoScrollPending = true; }
+      else waGroupFilter = waGroupFilter === v ? '' : v;
+      render(true); break;
+    case 'waViewMode': waViewMode = v === 'cards' ? 'cards' : 'chat'; waAutoScrollPending = waViewMode === 'chat'; render(true); break;
+    case 'waChatRefresh': waAutoScrollPending = true; render(); toast('تم تحديث المحادثة'); break;
+    case 'waChatToggleSearch': waChatSearchOpen = !waChatSearchOpen; if (!waChatSearchOpen) waChatSearch = ''; render(); if (waChatSearchOpen) setTimeout(() => $('#waChatSearchInput')?.focus(), 20); break;
+    case 'waChatClearSearch': waChatSearch = ''; waChatSearchOpen = false; waAutoScrollPending = true; render(); break;
+    case 'waChatScrollBottom': window.MasarWhatsAppChat?.scrollToBottom($('#main'), true); break;
+    case 'waMsgExpand': waExpandedMsgs.has(v) ? waExpandedMsgs.delete(v) : waExpandedMsgs.add(v); render(); break;
     case 'waCat': waCatFilter = v || 'all'; render(); break;
     case 'reminderRules': reminderRulesDialog(false); break;
     case 'addRuleStage': readDraftRulesFromDOM(); draftReminderRules.stages.push({ id: 'st_' + Date.now(), label: 'قبل 3 أيام', withinDays: 3, everyHours: 12, enabled: true }); reminderRulesDialog(true); break;
@@ -2477,6 +2676,34 @@ document.addEventListener('change', async (e) => {
   }
 });
 
+let waSearchDeb = null;
+document.addEventListener('input', (e) => {
+  if (e.target && e.target.id === 'waChatSearchInput') {
+    waChatSearch = String(e.target.value || '');
+    clearTimeout(waSearchDeb);
+    waSearchDeb = setTimeout(() => {
+      if (window.MasarWhatsAppChat?.updateSearchResults) {
+        const allWa = semesterWhatsApp();
+        const chatMap = dbState.whatsappChats || {};
+        const groups = [...new Set([...(dbState.settings.monitoredWhatsAppGroups || []), ...Object.keys(chatMap), ...allWa.map(waGroupName)])].filter(Boolean);
+        const activeGroup = waGroupFilter || groups[0] || '';
+        window.MasarWhatsAppChat.updateSearchResults($('#main'), {
+          groupName: activeGroup,
+          whatsappChats: chatMap,
+          waTasks: allWa,
+          isLight: dbState.settings?.theme === 'light',
+          loading: waChatLoading,
+          searchQuery: waChatSearch,
+          searchOpen: waChatSearchOpen,
+          expandedIds: waExpandedMsgs,
+          allowComposer: true,
+          renderAttachment: renderMobileWaAttachment,
+        });
+      }
+    }, 60);
+  }
+});
+
 document.addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = e.target, fd = new FormData(f);
@@ -2638,6 +2865,21 @@ document.addEventListener('submit', async (e) => {
       render(true);
       toast('تمت إضافة المهمة من الصورة ✓');
     }
+  } else if (f.id === 'waChatComposerForm') {
+    const grp = String(fd.get('groupName') || '').trim().slice(0, 120);
+    const txt = String(fd.get('text') || '').trim().slice(0, 2000);
+    if (!grp || !txt || ['__proto__', 'constructor', 'prototype'].includes(grp.toLowerCase())) return;
+    const now = isoNow();
+    const chats = { ...(dbState.whatsappChats || {}) };
+    const existing = Object.hasOwn(chats, grp) ? chats[grp] : { groupName: grp, subtitle: '', membersCount: 0, lastSyncedAt: now, messages: [] };
+    const msgId = uid('wam');
+    const msgObj = { id: msgId, externalMessageId: 'local:' + msgId, groupName: grp, sender: 'أنت', direction: 'out', status: 'read', text: txt, timestamp: now, quotedSender: '', quotedText: '', attachments: [], linkedTaskId: '' };
+    chats[grp] = { ...existing, lastSyncedAt: now, messages: [...(existing.messages || []), msgObj].slice(-150) };
+    dbState.whatsappChats = chats;
+    saveLocalState(true);
+    waAutoScrollPending = true;
+    render();
+    $('#waChatComposerForm input[name="text"]')?.focus();
   } else if (f.id === 'fbCfgForm') {
     const parsed = parseFirebaseConfigInput(fd.get('cfgText'));
     if (!parsed) { toast('تأكد من لصق apiKey و projectId بشكل صحيح'); return; }

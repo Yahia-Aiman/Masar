@@ -13,6 +13,8 @@ const APP_SHELL = [
   './firebase-config.js',
   './mobile-app.js',
   './image-ocr.js',
+  './whatsapp-chat.js',
+  './whatsapp-chat.css',
   './masar.svg',
   './masar-night.jpg',
   './icon-192.png',
