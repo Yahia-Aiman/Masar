@@ -97,7 +97,7 @@ class TestDesktopRedesignAndPwaV15(unittest.TestCase):
 
     def test_mobile_pwa_sw_version_and_build_metadata_synced_to_v15(self):
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
-        self.assertRegex(sw, r"const CACHE_NAME = 'masar-pwa-v1[5-9]';")
+        self.assertRegex(sw, r"const CACHE_NAME = 'masar-pwa-v(1[5-9]|[2-9]\d)';")
 
         ver_json = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_json.get("version"), "4.0.0")

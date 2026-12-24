@@ -19,6 +19,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import catalog_engine
+
 SECURE_TOKEN_URL = "https://securetoken.googleapis.com/v1/token"
 FIRESTORE_BASE = "https://firestore.googleapis.com/v1"
 
@@ -515,6 +517,8 @@ def build_cloud_snapshot(db: dict) -> dict:
         "courseGrades": list(db.get("courseGrades") or []),
         "whatsappChats": _compact_whatsapp_chats_for_cloud(db.get("whatsappChats") or {}),
         "studyNotes": _compact_study_notes_for_cloud(db.get("studyNotes") or {}),
+        "catalog": catalog_engine.normalize_catalog(db.get("catalog")),
+        "enrolledCourseIds": catalog_engine.normalize_enrolled_course_ids(db.get("enrolledCourseIds")),
         "deletedIds": dict(db.get("deletedIds") or {}),
     }
 
@@ -597,6 +601,11 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     course_grades, p4, n4 = _merge_collection_by_id(local_db.get("courseGrades") or [], cloud_snap.get("courseGrades") or [], merged_del)
     wa_chats, p5, n5 = _merge_whatsapp_chats(local_db.get("whatsappChats") or {}, cloud_snap.get("whatsappChats") or {})
     study_notes, p6, n6 = _merge_study_notes(local_db.get("studyNotes") or {}, cloud_snap.get("studyNotes") or {})
+    has_cloud_cat = isinstance(cloud_snap.get("catalog"), dict)
+    merged_cat, p7, n7 = catalog_engine.merge_catalog_objects(local_db.get("catalog"), cloud_snap.get("catalog") if has_cloud_cat else None)
+    loc_enrolled = catalog_engine.normalize_enrolled_course_ids(local_db.get("enrolledCourseIds"))
+    has_cloud_enr = isinstance(cloud_snap.get("enrolledCourseIds"), list)
+    cld_enrolled = catalog_engine.normalize_enrolled_course_ids(cloud_snap.get("enrolledCourseIds")) if has_cloud_enr else None
 
     # Ensure at least 1 semester exists
     if not sems:
@@ -620,6 +629,23 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
                     loc_set[k] = cld_set[k]
         pulled_settings = 1
 
+    if cld_enrolled is None:
+        merged_enrolled = loc_enrolled
+        enr_pulled = 0
+        enr_local_newer = bool(loc_enrolled)
+    elif cld_set_ts > loc_set_ts + 0.5 and cld_enrolled != loc_enrolled:
+        merged_enrolled = cld_enrolled
+        enr_pulled = 1
+        enr_local_newer = False
+    elif loc_set_ts > cld_set_ts + 0.5 and cld_enrolled != loc_enrolled:
+        merged_enrolled = loc_enrolled
+        enr_pulled = 0
+        enr_local_newer = True
+    else:
+        merged_enrolled = loc_enrolled if (loc_enrolled or not cld_enrolled) else cld_enrolled
+        enr_pulled = 1 if (not loc_enrolled and cld_enrolled) else 0
+        enr_local_newer = bool(loc_enrolled and not cld_enrolled)
+
     if not any(s.get("id") == loc_set.get("activeSemesterId") for s in sems) and sems:
         loc_set["activeSemesterId"] = sems[0]["id"]
 
@@ -631,10 +657,16 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     merged_db["courseGrades"] = course_grades
     merged_db["whatsappChats"] = wa_chats
     merged_db["studyNotes"] = study_notes
+    merged_db["catalog"] = merged_cat
+    merged_db["enrolledCourseIds"] = merged_enrolled
     merged_db["deletedIds"] = merged_del
 
-    pulled_total = p1 + p2 + p3 + p4 + p5 + p6 + pulled_settings
-    need_push = bool(n1 or n2 or n3 or n4 or n5 or n6 or (merged_del != (cloud_snap.get("deletedIds") or {})) or (loc_set_ts > cld_set_ts + 0.5))
+    pulled_total = p1 + p2 + p3 + p4 + p5 + p6 + (1 if p7 else 0) + enr_pulled + pulled_settings
+    need_push = bool(
+        n1 or n2 or n3 or n4 or n5 or n6 or n7 or enr_local_newer
+        or (merged_del != (cloud_snap.get("deletedIds") or {}))
+        or (loc_set_ts > cld_set_ts + 0.5)
+    )
     return merged_db, pulled_total, need_push
 
 

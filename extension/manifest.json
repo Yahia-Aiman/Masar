@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Masar Auto-Sync — Microsoft Teams & WhatsApp Web",
-  "version": "4.0.0",
-  "description": "Automatically syncs Microsoft Teams courses, Assignments, Calendar, deadlines, Shared lectures/labs/sections, auto-downloaded PDF library & WhatsApp Web announcements straight to Masar Desktop.",
+  "version": "4.1.0",
+  "description": "Resilient background sync for Microsoft Teams multi-channel courses, Assignments, Calendar, Shared PDFs, WhatsApp Web & chunked diff-publish to Masar Central Catalog.",
   "permissions": [
     "storage",
     "activeTab",
     "scripting",
     "tabs",
-    "contextMenus"
+    "contextMenus",
+    "sidePanel"
   ],
   "host_permissions": [
     "https://teams.microsoft.com/*",
@@ -21,10 +22,18 @@
     "https://assignments.onenote.com/*",
     "https://web.whatsapp.com/*",
     "http://127.0.0.1:47821/*",
-    "http://localhost:47821/*"
+    "http://localhost:47821/*",
+    "http://127.0.0.1:3000/*",
+    "http://localhost:3000/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
   ],
   "background": {
     "service_worker": "background.js"
+  },
+  "side_panel": {
+    "default_path": "popup.html"
   },
   "action": {
     "default_popup": "popup.html",

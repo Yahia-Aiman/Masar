@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.24.19';
+const APP_BUILD = '2026.12.24.20';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   return /^https?:\/\//i.test(s) ? s : '';
@@ -323,6 +323,8 @@ function defaultState() {
     courseGrades: [],
     whatsappChats: {},
     studyNotes: {},
+    catalog: { version: 1, updatedAt: now, courses: [] },
+    enrolledCourseIds: [],
     deletedIds: {}
   };
 }
@@ -344,6 +346,10 @@ function loadLocalState() {
         tasks: Array.isArray(raw.tasks) ? raw.tasks : [],
         whatsappChats: (raw.whatsappChats && typeof raw.whatsappChats === 'object') ? raw.whatsappChats : {},
         studyNotes: normalizeMobileStudyNotes(raw.studyNotes),
+        catalog: (raw.catalog && typeof raw.catalog === 'object' && Array.isArray(raw.catalog.courses))
+          ? raw.catalog
+          : { version: 1, updatedAt: def.updatedAt, courses: [] },
+        enrolledCourseIds: Array.isArray(raw.enrolledCourseIds) ? raw.enrolledCourseIds : [],
         deletedIds: (raw.deletedIds && typeof raw.deletedIds === 'object') ? raw.deletedIds : {}
       };
     }
@@ -595,10 +601,34 @@ function mergeCloudSnapshot(cloudSnap) {
   }
   compact = Boolean(dbState.settings.compact);
   sort = ['time', 'subject', 'reverse'].includes(dbState.settings.sort) ? dbState.settings.sort : 'time';
-  saveLocalState(false);
   const delChanged = JSON.stringify(mergedDel) !== JSON.stringify(cloudSnap.deletedIds || {});
   const settingsNewer = parseTs(dbState.settings?.updatedAt) > parseTs(cloudSnap.settings?.updatedAt) + 500;
-  return { needPush: sRes.needPush || cRes.needPush || tRes.needPush || gRes.needPush || chatsNeedPush || snRes.needPush || delChanged || settingsNewer || localStorage.getItem(LS_PENDING) === '1', newlyArrived };
+  let catPulled = false;
+  let catNeedPush = false;
+  if (cloudSnap.catalog && typeof cloudSnap.catalog === 'object' && Array.isArray(cloudSnap.catalog.courses)) {
+    const locCat = dbState.catalog && Array.isArray(dbState.catalog.courses) ? dbState.catalog : { version: 1, updatedAt: '', courses: [] };
+    const cldCat = cloudSnap.catalog;
+    const locVer = Number(locCat.version) || 1;
+    const cldVer = Number(cldCat.version) || 1;
+    if ((cldCat.courses.length && !locCat.courses.length) || cldVer > locVer || (cldVer === locVer && parseTs(cldCat.updatedAt) > parseTs(locCat.updatedAt) + 500)) {
+      dbState.catalog = cldCat;
+      catPulled = true;
+    } else if ((locCat.courses.length && !cldCat.courses.length) || locVer > cldVer || (locVer === cldVer && parseTs(locCat.updatedAt) > parseTs(cldCat.updatedAt) + 500)) {
+      catNeedPush = true;
+    }
+  } else if (dbState.catalog?.courses?.length) {
+    catNeedPush = true;
+  }
+  if (Array.isArray(cloudSnap.enrolledCourseIds)) {
+    const locEnr = Array.isArray(dbState.enrolledCourseIds) ? dbState.enrolledCourseIds : [];
+    if (parseTs(cloudSnap.settings?.updatedAt) > parseTs(dbState.settings?.updatedAt) + 500 || (!locEnr.length && cloudSnap.enrolledCourseIds.length)) {
+      dbState.enrolledCourseIds = cloudSnap.enrolledCourseIds;
+    } else if (locEnr.length && !cloudSnap.enrolledCourseIds.length) {
+      catNeedPush = true;
+    }
+  }
+  saveLocalState(false);
+  return { needPush: sRes.needPush || cRes.needPush || tRes.needPush || gRes.needPush || chatsNeedPush || snRes.needPush || catNeedPush || delChanged || settingsNewer || localStorage.getItem(LS_PENDING) === '1', newlyArrived };
 }
 
 let pushTimer = null;
@@ -688,6 +718,10 @@ async function pushStateToCloud() {
       courseGrades: dbState.courseGrades || [],
       whatsappChats: compactWhatsAppChatsForCloud(dbState.whatsappChats || {}),
       studyNotes: compactStudyNotesForCloud(dbState.studyNotes || {}),
+      catalog: (dbState.catalog && typeof dbState.catalog === 'object' && Array.isArray(dbState.catalog.courses))
+        ? dbState.catalog
+        : { version: 1, updatedAt: isoNow(), courses: [] },
+      enrolledCourseIds: Array.isArray(dbState.enrolledCourseIds) ? dbState.enrolledCourseIds : [],
       deletedIds: dbState.deletedIds || {}
     };
     await fbModules.setDoc(ref, {
@@ -3925,6 +3959,11 @@ function openTaskFromHash() {
   } catch {}
 }
 window.addEventListener('hashchange', openTaskFromHash);
+window.addEventListener('masar:catalog-synced', () => {
+  dbState = loadLocalState();
+  render();
+  if (currentUser) scheduleCloudPush();
+});
 
 render();
 void syncAlertsCacheForSW();

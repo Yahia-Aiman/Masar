@@ -544,8 +544,9 @@ class TestExtensionV4AndReleaseBundle(unittest.TestCase):
     def test_extension_v4_manifest_and_modules(self):
         files = extension_builder.build_extension_files("http://127.0.0.1:47821", "msr_test", ["CS101"])
         manifest = json.loads(files["manifest.json"])
-        self.assertEqual(manifest["version"], "4.0.0")
+        self.assertEqual(manifest["version"], "4.1.0")
         self.assertIn("contextMenus", manifest["permissions"])
+        self.assertIn("sidePanel", manifest["permissions"])
 
         hook_entry = next(
             (cs for cs in manifest["content_scripts"] if "teams-net-hook.js" in (cs.get("js") or [])),
@@ -556,6 +557,7 @@ class TestExtensionV4AndReleaseBundle(unittest.TestCase):
         self.assertEqual(hook_entry.get("run_at"), "document_start")
 
         self.assertIn("teams-net-hook.js", files)
+        self.assertIn("teams-scanners.js", files)
         self.assertIn("PdfDownloadQueue", files["background.js"])
         self.assertIn("chrome.contextMenus", files["background.js"])
         self.assertIn("setBadgeText", files["background.js"])

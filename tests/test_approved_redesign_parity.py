@@ -27,6 +27,8 @@ class TestApprovedRedesignAssetsAndSafety(unittest.TestCase):
         for fname in (
             "masar-redesign.css",
             "masar-ui-core.js",
+            "masar-idb.js",
+            "masar-catalog.js",
             "ar.ttf",
             "arb.ttf",
             "en.ttf",
@@ -51,9 +53,13 @@ class TestApprovedRedesignAssetsAndSafety(unittest.TestCase):
             ROOT / "app" / "ui" / "index.html",
             ROOT / "app" / "ui" / "app.js",
             ROOT / "app" / "ui" / "masar-ui-core.js",
+            ROOT / "app" / "ui" / "masar-idb.js",
+            ROOT / "app" / "ui" / "masar-catalog.js",
             ROOT / "mobile" / "index.html",
             ROOT / "mobile" / "mobile-app.js",
             ROOT / "mobile" / "masar-ui-core.js",
+            ROOT / "mobile" / "masar-idb.js",
+            ROOT / "mobile" / "masar-catalog.js",
         )
         inline_re = re.compile(r"\s(onclick|onchange|oninput|onsubmit|onerror|onload|onkeydown|onkeyup)=", re.I)
         for fp in targets:
@@ -67,8 +73,8 @@ class TestApprovedRedesignAssetsAndSafety(unittest.TestCase):
         py = (ROOT / "app" / "masar_server.py").read_text(encoding="utf-8")
         self.assertIn("media-src 'self' blob:", py)
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("const CACHE_NAME = 'masar-pwa-v19';", sw)
-        for asset in ("./masar-redesign.css", "./masar-ui-core.js", "./ar.ttf", "./evening.svg"):
+        self.assertIn("const CACHE_NAME = 'masar-pwa-v20';", sw)
+        for asset in ("./masar-redesign.css", "./masar-ui-core.js", "./masar-idb.js", "./masar-catalog.js", "./ar.ttf", "./evening.svg"):
             self.assertIn(asset, sw)
 
     def test_no_duplicate_aside_and_all_desktop_and_mobile_js_valid(self):
@@ -78,8 +84,12 @@ class TestApprovedRedesignAssetsAndSafety(unittest.TestCase):
             self.skipTest("node not installed")
         for fp in (
             ROOT / "app" / "ui" / "masar-ui-core.js",
+            ROOT / "app" / "ui" / "masar-idb.js",
+            ROOT / "app" / "ui" / "masar-catalog.js",
             ROOT / "app" / "ui" / "app.js",
             ROOT / "mobile" / "masar-ui-core.js",
+            ROOT / "mobile" / "masar-idb.js",
+            ROOT / "mobile" / "masar-catalog.js",
             ROOT / "mobile" / "mobile-app.js",
             ROOT / "mobile" / "sw.js",
         ):

@@ -1,5 +1,6 @@
-// Masar Mobile PWA Service Worker — Offline App Shell + Android Notifications
-const CACHE_NAME = 'masar-pwa-v19';
+// Masar Mobile PWA Service Worker — Offline App Shell, Catalog & PDF Cache + Android Notifications
+const CACHE_NAME = 'masar-pwa-v20';
+const PDF_CACHE_NAME = 'masar-pdfs-v1';
 const ALERTS_CACHE_NAME = 'masar-alerts-v1';
 const ALERTS_STATE_KEY = '/__masar_alerts_state.json';
 const ALERTS_SENT_KEY = '/__masar_alerts_sent.json';
@@ -9,6 +10,8 @@ const APP_SHELL = [
   './manifest.webmanifest',
   './masar-redesign.css',
   './masar-ui-core.js',
+  './masar-idb.js',
+  './masar-catalog.js',
   './ar.ttf',
   './arb.ttf',
   './en.ttf',
@@ -48,7 +51,11 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME && k !== ALERTS_CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(
+        keys
+          .filter((k) => k !== CACHE_NAME && k !== ALERTS_CACHE_NAME && k !== PDF_CACHE_NAME)
+          .map((k) => caches.delete(k))
+      )
     )
   );
   self.clients.claim();
@@ -90,6 +97,55 @@ self.addEventListener('fetch', (event) => {
           return resp;
         })
         .catch(async () => (await caches.match(req, { ignoreSearch: true })) || (await caches.match('./index.html')) || new Response('Offline', { status: 503 }))
+    );
+    return;
+  }
+
+  // Cache-first for offline PDF/image materials (/api/files/*) with strict MIME & origin checks
+  if (url.origin === self.location.origin && url.pathname.startsWith('/api/files/')) {
+    event.respondWith(
+      caches.open(PDF_CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(req);
+        if (cached) return cached;
+        try {
+          const resp = await fetch(req);
+          const ct = String(resp && resp.headers ? (resp.headers.get('content-type') || '') : '').toLowerCase();
+          const safeType = ct.startsWith('application/pdf') || ct.startsWith('image/');
+          if (resp && resp.ok && resp.type === 'basic' && !resp.redirected && safeType) {
+            cache.put(req, resp.clone()).catch(() => {});
+          }
+          return resp;
+        } catch {
+          return new Response('PDF not cached offline yet', { status: 503 });
+        }
+      })
+    );
+    return;
+  }
+
+  // Stale-while-revalidate for shared Course Catalog index (never cache per-user /api/catalog/meta)
+  if (url.origin === self.location.origin && url.pathname === '/api/catalog') {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(req);
+        const netPromise = fetch(req)
+          .then((resp) => {
+            if (resp && resp.ok && resp.type === 'basic' && !resp.redirected) {
+              cache.put(req, resp.clone()).catch(() => {});
+            }
+            return resp;
+          })
+          .catch(() => null);
+        if (cached) {
+          event.waitUntil(netPromise);
+          return cached;
+        }
+        const net = await netPromise;
+        return net || new Response(JSON.stringify({ ok: false, offline: true }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      })
     );
     return;
   }
@@ -231,5 +287,18 @@ async function runPeriodicDeadlineCheck() {
 self.addEventListener('periodicsync', (event) => {
   if (event.tag === 'masar-deadline-check') {
     event.waitUntil(runPeriodicDeadlineCheck());
+  }
+});
+
+// Background Sync hook: notifies active clients to flush IndexedDB offline outbox & check catalog delta
+self.addEventListener('sync', (event) => {
+  if (event.tag === 'masar-offline-sync') {
+    event.waitUntil(
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+        for (const c of clients) {
+          c.postMessage({ type: 'MASAR_RUN_OFFLINE_SYNC' });
+        }
+      })
+    );
   }
 });

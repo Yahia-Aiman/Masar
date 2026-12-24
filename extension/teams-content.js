@@ -40,8 +40,14 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
       (async () => {
         try {
           const u = String(msg.url || '').trim();
-          if (!isAllowedPdfFetchUrl(u)) { sendResponse({ ok: false }); return; }
+          const restVal = String(msg.restValueUrl || '').trim();
+          if (!isAllowedPdfFetchUrl(u) && !isAllowedPdfFetchUrl(restVal)) { sendResponse({ ok: false }); return; }
           const candidates = [];
+          // 1. Prefer canonical SharePoint REST $value endpoint (most reliable same-origin binary download)
+          if (restVal && isAllowedPdfFetchUrl(restVal)) {
+            candidates.push(restVal);
+          }
+          // 2. SharePoint download.aspx fallback
           if (/sharepoint\.com/i.test(u) && !/download\.aspx/i.test(u)) {
             try {
               const p = new URL(u);
@@ -51,7 +57,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
               }
             } catch {}
           }
-          candidates.push(u);
+          if (u && isAllowedPdfFetchUrl(u)) candidates.push(u);
           for (const cand of candidates) {
             const resp = await fetch(cand, { credentials: 'include' });
             if (!resp.ok) continue;
@@ -210,6 +216,10 @@ function detectActiveCourseAndPosts() {
 }
 
 let autoTimer = null;
+let autoFirstQueuedAt = 0;
+let lastTrackedHref = location.href;
+let lastTrackedCourse = '';
+
 function safeSendExtMsg(payload, cb) {
   try {
     if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) return;
@@ -220,66 +230,107 @@ function safeSendExtMsg(payload, cb) {
   } catch {}
 }
 
-function scheduleTeamsAutoSync() {
+function runTeamsAutoSyncNow() {
+  autoTimer = null;
+  autoFirstQueuedAt = 0;
   if (document.hidden) return;
-  injectTeamsClipBadges();
-  if (autoTimer) clearTimeout(autoTimer);
-  autoTimer = setTimeout(() => {
-    if (document.hidden) return;
-    safeSendExtMsg({ type: 'MASAR_GET_CONFIG' }, (cfg) => {
-      if (!cfg || !cfg.autoSync) return;
-      const confirmed = Array.isArray(cfg.confirmedCourses) ? cfg.confirmedCourses : [];
-      const excluded = new Set((Array.isArray(cfg.excludedCourses) ? cfg.excludedCourses : []).map((x) => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase()).filter(Boolean));
-      if (!confirmed.length) return;
-      const result = detectActiveCourseAndPosts();
-      if (capturedNetItems.channelUrl && capturedNetItems.channelUrl !== location.href) {
-        capturedNetItems.messages = [];
-        capturedNetItems.channelUrl = location.href;
-      }
-      const activeLower = (result.activeCourse || '').replace(/\s+/g, ' ').trim().toLowerCase();
-      if (activeLower && excluded.has(activeLower)) return;
-      const matchedCourse = confirmed.find((c) => {
-        const cl = String(c || '').replace(/\s+/g, ' ').trim().toLowerCase();
-        return cl && !excluded.has(cl) && activeLower && (activeLower.includes(cl) || cl.includes(activeLower));
-      }) || '';
-      const structured = [...capturedNetItems.assignments, ...capturedNetItems.calendar];
-      if (!matchedCourse) {
-        // Never leak channel messages without confirmed course; send only unscoped structured assignments/calendar
-        if (!structured.length) return;
-        capturedNetItems.assignments = [];
-        capturedNetItems.calendar = [];
-        safeSendExtMsg({
-          type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: 'Microsoft Teams', activeCourse: '',
-          channelUrl: location.href, confirmedCoursesOnly: true, courses: [],
-          items: [], structuredItems: structured.map((st) => ({ ...st, courseGuess: st.courseGuess || '' })),
-          sharedFiles: [], pageLinks: [], force: false,
-        });
-        return;
-      }
-      const netMsgItems = capturedNetItems.messages.map((m) => ({
-        externalMessageId: m.externalMessageId || '',
-        lastModifiedAt: m.lastModifiedAt || '',
-        sourceName: matchedCourse,
-        courseGuess: matchedCourse,
-        rawText: (m.postedAt ? '[Posted: ' + m.postedAt + ']\n' : '') + (m.author ? m.author + '\n' : '') + m.body,
-        attachmentMeta: m.attachmentMeta || [],
-        attachmentUrls: (m.attachmentMeta || []).map((x) => x.url).filter(Boolean),
-      }));
-      const mergedItems = [...netMsgItems, ...result.items].slice(0, 30);
-      if (!mergedItems.length && !result.sharedFiles.length && !structured.length) return;
+  safeSendExtMsg({ type: 'MASAR_GET_CONFIG' }, (cfg) => {
+    if (!cfg || !cfg.autoSync) return;
+    const confirmed = Array.isArray(cfg.confirmedCourses) ? cfg.confirmedCourses : [];
+    const excluded = new Set((Array.isArray(cfg.excludedCourses) ? cfg.excludedCourses : []).map((x) => String(x || '').replace(/\s+/g, ' ').trim().toLowerCase()).filter(Boolean));
+    if (!confirmed.length) return;
+    const result = detectActiveCourseAndPosts();
+    const courseChanged = Boolean(result.activeCourse && lastTrackedCourse && result.activeCourse !== lastTrackedCourse);
+    if ((capturedNetItems.channelUrl && capturedNetItems.channelUrl !== location.href) || courseChanged) {
+      capturedNetItems.messages = [];
+      capturedNetItems.channelUrl = location.href;
+    }
+    if (result.activeCourse) lastTrackedCourse = result.activeCourse;
+    const activeLower = (result.activeCourse || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (activeLower && excluded.has(activeLower)) return;
+    const matchedCourse = confirmed.find((c) => {
+      const cl = String(c || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      return cl && !excluded.has(cl) && activeLower && (activeLower.includes(cl) || cl.includes(activeLower));
+    }) || '';
+    const structured = [...capturedNetItems.assignments, ...capturedNetItems.calendar];
+    if (!matchedCourse) {
+      if (!structured.length) return;
       capturedNetItems.assignments = [];
       capturedNetItems.calendar = [];
       safeSendExtMsg({
-        type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: matchedCourse, activeCourse: matchedCourse,
-        channelUrl: result.channelUrl || location.href, confirmedCoursesOnly: true, courses: [matchedCourse],
-        items: mergedItems.map((it) => ({ ...it, courseGuess: matchedCourse })),
-        structuredItems: structured.map((st) => ({ ...st, courseGuess: st.courseGuess || '' })),
-        sharedFiles: result.sharedFiles.map((sf) => ({ ...sf, courseGuess: matchedCourse })),
-        pageLinks: result.links, force: false,
+        type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: 'Microsoft Teams', activeCourse: '',
+        channelUrl: location.href, confirmedCoursesOnly: true, courses: [],
+        items: [], structuredItems: structured.map((st) => ({ ...st, courseGuess: st.courseGuess || '' })),
+        sharedFiles: [], pageLinks: [], force: false,
       });
+      return;
+    }
+    const netMsgItems = capturedNetItems.messages.map((m) => ({
+      externalMessageId: m.externalMessageId || '',
+      lastModifiedAt: m.lastModifiedAt || '',
+      sourceName: matchedCourse,
+      courseGuess: matchedCourse,
+      rawText: (m.postedAt ? '[Posted: ' + m.postedAt + ']\n' : '') + (m.author ? m.author + '\n' : '') + m.body,
+      attachmentMeta: m.attachmentMeta || [],
+      attachmentUrls: (m.attachmentMeta || []).map((x) => x.url).filter(Boolean),
+    }));
+    const mergedItems = [...netMsgItems, ...result.items].slice(0, 30);
+    if (!mergedItems.length && !result.sharedFiles.length && !structured.length) return;
+    capturedNetItems.assignments = [];
+    capturedNetItems.calendar = [];
+    safeSendExtMsg({
+      type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: matchedCourse, activeCourse: matchedCourse,
+      channelUrl: result.channelUrl || location.href, confirmedCoursesOnly: true, courses: [matchedCourse],
+      items: mergedItems.map((it) => ({ ...it, courseGuess: matchedCourse })),
+      structuredItems: structured.map((st) => ({ ...st, courseGuess: st.courseGuess || '' })),
+      sharedFiles: result.sharedFiles.map((sf) => ({ ...sf, courseGuess: matchedCourse })),
+      pageLinks: result.links, force: false,
     });
-  }, 4500);
+  });
 }
-scheduleTeamsAutoSync();
-const observer = new MutationObserver(() => scheduleTeamsAutoSync());
+
+function scheduleTeamsAutoSync(immediate = false) {
+  if (document.hidden) return;
+  injectTeamsClipBadges();
+  const now = Date.now();
+  if (location.href !== lastTrackedHref) {
+    lastTrackedHref = location.href;
+    capturedNetItems.messages = [];
+    capturedNetItems.channelUrl = location.href;
+    immediate = true;
+  }
+  if (!autoFirstQueuedAt) autoFirstQueuedAt = now;
+  const elapsed = now - autoFirstQueuedAt;
+  // Max-wait cap (6s): prevent noisy Teams DOM mutations from infinitely starving Course #2+ auto-sync
+  if (immediate || elapsed >= 6000) {
+    if (autoTimer) clearTimeout(autoTimer);
+    autoTimer = setTimeout(runTeamsAutoSyncNow, immediate ? 1200 : 150);
+    return;
+  }
+  if (autoTimer) clearTimeout(autoTimer);
+  autoTimer = setTimeout(runTeamsAutoSyncNow, 2500);
+}
+
+// SPA route change listeners so navigating between courses always resets stale state and triggers a fresh scan
+const origPushState = history.pushState;
+if (typeof origPushState === 'function') {
+  history.pushState = function (...args) {
+    const ret = origPushState.apply(this, args);
+    scheduleTeamsAutoSync(true);
+    return ret;
+  };
+}
+const origReplaceState = history.replaceState;
+if (typeof origReplaceState === 'function') {
+  history.replaceState = function (...args) {
+    const ret = origReplaceState.apply(this, args);
+    scheduleTeamsAutoSync(true);
+    return ret;
+  };
+}
+window.addEventListener('popstate', () => scheduleTeamsAutoSync(true));
+window.addEventListener('hashchange', () => scheduleTeamsAutoSync(true));
+
+scheduleTeamsAutoSync(false);
+const observer = new MutationObserver(() => scheduleTeamsAutoSync(false));
 if (document.body) observer.observe(document.body, { childList: true, subtree: true });

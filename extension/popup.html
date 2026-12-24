@@ -12,28 +12,34 @@
     * { box-sizing:border-box; margin:0; padding:0; }
     body {
       font-family:"Segoe UI", Tahoma, sans-serif;
-      width:405px; background:var(--bg); color:var(--text);
+      width:405px; max-width:100%; background:var(--bg); color:var(--text);
       padding:14px; font-size:12.5px; line-height:1.45;
     }
     .topbar {
-      display:flex; align-items:center; justify-content:space-between;
+      display:flex; align-items:center; justify-content:space-between; gap:8px;
       margin-bottom:12px; padding-bottom:11px; border-bottom:1px solid var(--edge);
     }
-    .brand { display:flex; align-items:center; gap:9px; }
+    .brand { display:flex; align-items:center; gap:9px; min-width:0; }
     .logo {
       width:32px; height:32px; border-radius:10px; background:var(--surface);
-      border:1px solid var(--edge); display:grid; place-items:center;
+      border:1px solid var(--edge); display:grid; place-items:center; flex-shrink:0;
     }
-    .brand h1 { font-size:15px; font-weight:700; letter-spacing:-.2px; }
-    .brand small { display:block; font-size:10.5px; color:var(--sub); }
+    .brand h1 { font-size:14.5px; font-weight:700; letter-spacing:-.2px; }
+    .brand small { display:block; font-size:10.3px; color:var(--sub); }
+    .top-actions { display:flex; align-items:center; gap:5px; flex-shrink:0; }
     .conn-pill {
-      display:inline-flex; align-items:center; gap:6px; padding:4px 9px;
-      border-radius:999px; font-size:10.5px; font-weight:600;
+      display:inline-flex; align-items:center; gap:5px; padding:4px 8px;
+      border-radius:999px; font-size:10.2px; font-weight:600;
       background:#1b1f2c; border:1px solid var(--edge); color:var(--sub);
     }
     .conn-pill.ok { background:#112922; border-color:#205745; color:var(--good); }
     .conn-pill.err { background:#2a171f; border-color:#612d3c; color:var(--bad); }
     .dot { width:7px; height:7px; border-radius:50%; background:currentColor; }
+    .side-btn {
+      padding:4px 7px; border-radius:8px; font-size:10.2px; font-weight:600;
+      background:var(--lift); color:var(--accent); border:1px solid var(--edge);
+    }
+    .side-btn:hover { background:#23293a; border-color:#49549c; }
 
     .step-card {
       background:var(--surface); border:1px solid var(--edge); border-radius:13px;
@@ -55,10 +61,11 @@
     .desc { font-size:11px; color:var(--sub); margin-bottom:8px; }
     .btn-row { display:grid; grid-template-columns:1fr auto; gap:6px; }
     .btn-row.single { grid-template-columns:1fr; }
+    .btn-row.tri { grid-template-columns:1fr 1fr auto; gap:5px; }
 
     button {
       font-family:inherit; border:0; border-radius:9px; padding:8px 11px;
-      font-size:11.8px; font-weight:600; cursor:pointer;
+      font-size:11.6px; font-weight:600; cursor:pointer;
       display:inline-flex; align-items:center; justify-content:center; gap:6px;
       transition:background .15s, border-color .15s, opacity .15s;
     }
@@ -73,6 +80,23 @@
     .btn-outline:hover:not(:disabled) { background:#23293a; border-color:#3d445c; }
     .btn-danger { background:#4a1d2a; color:var(--bad); border:1px solid #7d3245; }
     .btn-link { background:transparent; color:var(--accent); padding:2px 6px; font-size:11px; }
+
+    .queue-bar {
+      display:flex; align-items:center; justify-content:space-between; gap:8px;
+      margin-top:8px; padding:6px 9px; border-radius:8px;
+      background:#121625; border:1px solid var(--edge); font-size:10.8px; color:var(--sub);
+    }
+    .queue-bar strong { color:var(--text); }
+    .queue-bar .fail-txt { color:var(--bad); font-weight:700; }
+
+    .diff-box {
+      display:none; margin-top:8px; padding:8px 9px; border-radius:9px;
+      background:#0e1718; border:1px solid #205745; font-size:11px;
+    }
+    .diff-lines {
+      max-height:110px; overflow-y:auto; margin:6px 0 8px;
+      color:#b8e7d6; white-space:pre-line; line-height:1.5;
+    }
 
     .checklist-box {
       margin-top:8px; padding-top:8px; border-top:1px solid var(--edge); display:none;
@@ -106,9 +130,7 @@
       font-size:14px; line-height:1; flex-shrink:0;
     }
     .rm-btn:hover { background:#2a171f; color:var(--bad); }
-    .inline-add-row {
-      display:flex; gap:6px; margin-bottom:8px;
-    }
+    .inline-add-row { display:flex; gap:6px; margin-bottom:8px; }
     .inline-add-row input {
       flex:1; min-width:0; padding:6px 8px; border-radius:8px; border:1px solid var(--edge);
       background:var(--bg); color:var(--text); font-size:11.4px;
@@ -158,22 +180,29 @@
         </svg>
       </div>
       <div>
-        <h1>مسار — المزامنة التلقائية</h1>
-        <small>Microsoft Teams · SharePoint · WhatsApp</small>
+        <h1>مسار — المزامنة v4.1</h1>
+        <small>Teams Multi-Channel · PDF · WhatsApp</small>
       </div>
     </div>
-    <span id="connPill" class="conn-pill"><i class="dot"></i><span>جاري الفحص</span></span>
+    <div class="top-actions">
+      <button id="openSidePanelBtn" type="button" class="side-btn" title="فتح في الشريط الجانبي الدائم للمتصفح">شريط جانبي</button>
+      <span id="connPill" class="conn-pill"><i class="dot"></i><span>فحص</span></span>
+    </div>
   </div>
 
-  <!-- QUICK SMART ALL-IN-ONE SYNC (v4.0) -->
+  <!-- QUICK SMART ALL-IN-ONE SYNC + LIVE PDF QUEUE MONITOR -->
   <section class="step-card" style="border-color:#3c477d;background:linear-gradient(135deg,#191e36,#151822);">
     <div class="step-head">
-      <div class="step-title"><span class="num" style="background:#5d69e6;color:#fff;">★</span>مزامنة ذكية شاملة</div>
+      <div class="step-title"><span class="num" style="background:#5d69e6;color:#fff;">★</span>مزامنة ذكية شاملة (في الخلفية)</div>
       <span id="pdfBadge" class="pill good">0 PDF</span>
     </div>
-    <p class="desc">يسحب المواعيد + الواجبات + ملفات الـ PDF الناقصة تلقائياً في الخلفية إلى مكتبة مسار.</p>
+    <p class="desc">يعمل في الخلفية حتى لو أغلقت النافذة — يمسح General + القنوات الفرعية (Lectures/Labs/Sections) ويحمل الـ PDF.</p>
     <div class="btn-row single">
-      <button id="smartAllBtn" class="btn-primary">مزامنة ذكية شاملة (المواعيد + الواجبات + تحميل الـ PDF)</button>
+      <button id="smartAllBtn" class="btn-primary">مزامنة ذكية شاملة (المواعيد + القنوات الفرعية + PDF)</button>
+    </div>
+    <div id="pdfQueueBar" class="queue-bar">
+      <span id="pdfQueueText">طابور PDF: تم <strong>0</strong> · جاري <strong>0</strong> · فشل <strong>0</strong></span>
+      <button id="retryFailedPdfsBtn" type="button" class="btn-danger" style="display:none;padding:3px 8px;font-size:10.5px;">إعادة الفاشل</button>
     </div>
     <div id="reviewPreviewBar" style="display:none;margin-top:7px;padding:6px 9px;border-radius:8px;background:#2b2114;border:1px solid #6b4e1e;color:#ffd082;font-size:11px;"></div>
   </section>
@@ -209,43 +238,62 @@
     </div>
   </section>
 
-  <!-- STEP 2: Sync Deadlines & Posts -->
+  <!-- STEP 2: Sync Deadlines & Posts (Multi-Channel) -->
   <section class="step-card">
     <div class="step-head">
       <div class="step-title"><span class="num">2</span>سحب المواعيد والمنشورات</div>
-      <span class="pill">امتحانات · تكليفات · درجات</span>
+      <span class="pill">General + القنوات الفرعية</span>
     </div>
-    <p class="desc">يمر على منشورات الدكاترة والمعيدين (بدون ردود الطلبة) ويسحب المواعيد والدرجات.</p>
+    <p class="desc">يمر على منشورات الدكاترة والمعيدين في General وقنوات Lectures/Labs/Sections ويسحب المواعيد والدرجات.</p>
     <div class="btn-row">
       <button id="sweepPostsBtn" class="btn-primary">سحب مواعيد كل موادي</button>
       <button id="scanOpenPostsBtn" class="btn-outline" title="سحب منشورات القناة المفتوحة حالياً فقط">الحالية فقط</button>
     </div>
   </section>
 
-  <!-- STEP 3: Sync Shared Files (Lectures, Labs/Sheets, Sections) -->
+  <!-- STEP 3: Sync Shared Files -->
   <section class="step-card">
     <div class="step-head">
       <div class="step-title"><span class="num">3</span>سحب المحاضرات واللابات (Shared)</div>
-      <span class="pill">كل المجلدات</span>
+      <span class="pill">كل المجلدات + PDF</span>
     </div>
-    <p class="desc">يدخل تبويب Shared ويسحب كل مجلدات المحاضرات واللابات والشيتات والسكاشن والدرجات تحت كل مادة باسمها.</p>
+    <p class="desc">يدخل تبويب Shared ويسحب كل مجلدات المحاضرات واللابات والشيتات والسكاشن وملفات الـ PDF.</p>
     <div class="btn-row">
       <button id="sweepSharedBtn" class="btn-soft">سحب ملفات كل موادي</button>
       <button id="scanOpenSharedBtn" class="btn-outline" title="سحب ملفات Shared للقناة المفتوحة حالياً فقط">الحالية فقط</button>
     </div>
   </section>
 
-  <!-- LIVE PROGRESS BAR -->
+  <!-- STEP 4: Diff Preview + Chunked Publish to Central Admin Course Catalog -->
+  <section class="step-card" style="border-color:#205745;background:linear-gradient(135deg,#11241e,#151822);">
+    <div class="step-head">
+      <div class="step-title"><span class="num" style="background:#197a5a;color:#fff;">4</span>نشر ذكي في كتالوج مسار (للطلاب)</div>
+      <span class="pill good">Diff + مجزّأ</span>
+    </div>
+    <p class="desc">يقارن مع الكتالوج الحالي ويرفع المحاضرات والـ PDF الجديدة فقط على دفعات آمنة (مادة بمادة).</p>
+    <div class="btn-row tri">
+      <button id="previewDiffCatalogBtn" class="btn-soft" title="فحص المواد وعرض الجديد فقط قبل الرفع">معاينة الجديد</button>
+      <button id="publishAllCatalogBtn" class="btn-good">نشر كل الجديد</button>
+      <button id="publishOpenCatalogBtn" class="btn-outline" title="نشر ملفات المادة المفتوحة حالياً فقط">الحالية</button>
+    </div>
+    <div id="diffPreviewBox" class="diff-box">
+      <div id="diffPreviewTitle" style="font-weight:700;color:var(--good);"></div>
+      <div id="diffPreviewLines" class="diff-lines"></div>
+      <button id="confirmDiffPublishBtn" type="button" class="btn-good" style="width:100%;">تأكيد نشر الجديد فقط في الكتالوج ✓</button>
+    </div>
+  </section>
+
+  <!-- LIVE PROGRESS BAR (PERSISTS ACROSS POPUP CLOSE) -->
   <div id="progWrap" class="prog-wrap">
     <div class="prog-top">
-      <span id="progText">جاري المسح...</span>
+      <span id="progText">جاري المسح في الخلفية...</span>
       <button id="stopBtn" type="button" class="btn-danger" style="padding:3px 9px; font-size:10.5px;">إيقاف</button>
     </div>
     <div class="bar-bg"><div id="progBar" class="bar-fill"></div></div>
   </div>
 
   <!-- STATUS OUTPUT -->
-  <div id="status" class="status">جاهز للمزامنة مع برنامج مسار.</div>
+  <div id="status" class="status">جاهز للمزامنة مع مسار.</div>
 
   <div class="footer-row">
     <label class="switch"><input id="autoSync" type="checkbox" checked /> سحب تلقائي في الخلفية عند تصفح Teams وواتساب</label>
@@ -256,15 +304,20 @@
     <div id="syncLogBox" style="max-height:130px;overflow-y:auto;margin-top:6px;font-size:10.5px;color:var(--sub);line-height:1.5;">لا توجد عمليات مسجلة بعد.</div>
   </details>
   <details>
-    <summary>الإعدادات المتقدمة (رابط مسار · جروبات واتساب)</summary>
+    <summary>الإعدادات المتقدمة (رابط الكتالوج · الأدمن · واتساب)</summary>
     <label class="fld" for="appUrl">رابط مسار المحلي</label>
     <input id="appUrl" type="url" value="http://127.0.0.1:47821" />
+    <label class="fld" for="catalogUrl">رابط كتالوج مسار (محلي أو أونلاين للنشر للطلاب)</label>
+    <input id="catalogUrl" type="url" placeholder="http://127.0.0.1:47821 أو https://your-masar-app.run.app" />
+    <label class="fld" for="adminPasscode">كلمة مرور الأدمن (لنشر الكتالوج وزر + كتالوج في واتساب)</label>
+    <input id="adminPasscode" type="password" placeholder="أدخل كلمة مرور الأدمن التي عيّنتها في التطبيق" />
     <label class="fld" for="syncToken">رمز المزامنة (Sync Token)</label>
     <input id="syncToken" type="password" placeholder="msr_..." />
     <label class="fld" for="waGroups">جروبات واتساب المسموح بمراقبتها (سطر لكل جروب)</label>
     <textarea id="waGroups" rows="2" placeholder="جروب الدفعة&#10;CS101"></textarea>
-    <button id="saveCfgBtn" class="btn-soft" style="width:100%; margin-top:8px;">حفظ الإعدادات</button>
+    <button id="saveCfgBtn" class="btn-soft" style="width:100%; margin-top:8px;">حفظ الإعدادات وطلب صلاحية الرابط</button>
   </details>
+  <script src="teams-scanners.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

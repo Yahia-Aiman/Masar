@@ -31,5 +31,38 @@ service cloud.firestore {
         && request.resource.data.updatedAt.size() <= 40;
       allow delete: if request.auth != null && request.auth.uid == userId;
     }
+
+    // Admin-Curated Course Catalog (Centralized Sync)
+    // All students can read the lightweight version index & their enrolled courses;
+    // only the Admin (custom claim `admin == true`) can publish/edit/delete catalog data.
+    match /catalog_meta/{docId} {
+      allow read: if true;
+      allow create, update: if request.auth != null
+        && request.auth.token.admin == true
+        && docId.matches('^[a-zA-Z0-9_-]{1,48}$')
+        && request.resource.data.keys().hasOnly(['version', 'updatedAt', 'courseCount', 'courseVersions'])
+        && request.resource.data.version is int
+        && request.resource.data.updatedAt is string
+        && request.resource.data.updatedAt.size() <= 40;
+      allow delete: if request.auth != null && request.auth.token.admin == true;
+    }
+    match /catalog_courses/{courseId} {
+      allow read: if true;
+      allow create, update: if request.auth != null
+        && request.auth.token.admin == true
+        && courseId.matches('^cat_[a-zA-Z0-9_-]{2,48}$')
+        && request.resource.data.keys().hasOnly([
+          'id', 'code', 'name', 'instructor', 'department', 'color', 'icon',
+          'teamsChannel', 'whatsappGroup', 'scheduleSummary', 'version',
+          'updatedAt', 'lectures', 'schedule'
+        ])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 120
+        && request.resource.data.version is int
+        && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 40))
+        && (!('lectures' in request.resource.data) || (request.resource.data.lectures is list && request.resource.data.lectures.size() <= 80))
+        && (!('schedule' in request.resource.data) || (request.resource.data.schedule is list && request.resource.data.schedule.size() <= 60));
+      allow delete: if request.auth != null && request.auth.token.admin == true;
+    }
   }
 }

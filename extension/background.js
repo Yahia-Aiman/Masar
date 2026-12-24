@@ -1,10 +1,16 @@
-// Masar Desktop MV3 Service Worker v4.0
+// Masar Desktop MV3 Service Worker v4.1 — Resilient Background Runner, Chunked Diff Publish & PDF Retry Queue
+importScripts('teams-scanners.js');
+
 const MAX_SYNC_LOG = 30;
 const PDF_CONCURRENCY = 2;
+const CATALOG_CHUNK_MAX_BYTES = 6 * 1024 * 1024;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function getConfig() {
   const stored = await chrome.storage.local.get([
     'appUrl',
+    'catalogUrl',
+    'adminPasscode',
     'syncToken',
     'waGroups',
     'autoSync',
@@ -23,6 +29,8 @@ async function getConfig() {
 
   const merged = {
     appUrl: (stored.appUrl || bundled.appUrl || 'http://127.0.0.1:47821').replace(/\/+$/, ''),
+    catalogUrl: (stored.catalogUrl || bundled.catalogUrl || '').replace(/\/+$/, ''),
+    adminPasscode: stored.adminPasscode || '',
     syncToken: stored.syncToken || bundled.syncToken || '',
     waGroups: stored.waGroups !== undefined ? stored.waGroups : (bundled.waGroups || ''),
     autoSync: stored.autoSync !== undefined ? stored.autoSync : true,
@@ -30,7 +38,7 @@ async function getConfig() {
     excludedCourses: Array.isArray(stored.excludedCourses) ? stored.excludedCourses : [],
     sentHashes: Array.isArray(stored.sentHashes) ? stored.sentHashes : [],
     sentExtIds: stored.sentExtIds && typeof stored.sentExtIds === 'object' ? stored.sentExtIds : {},
-    pdfQueueStats: stored.pdfQueueStats || { downloaded: 0, skipped: 0, failed: 0, pending: 0 },
+    pdfQueueStats: stored.pdfQueueStats || { downloaded: 0, skipped: 0, failed: 0, pending: 0, failedNames: [] },
     syncLog: Array.isArray(stored.syncLog) ? stored.syncLog : [],
   };
 
@@ -65,6 +73,14 @@ function normCourse(s) {
   return String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
+function normTitleKey(s) {
+  return String(s || '')
+    .replace(/\.[^.]+$/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0600-\u06ff]+/g, ' ')
+    .trim();
+}
+
 function simpleHash(str) {
   let h = 0;
   for (let i = 0; i < str.length; i++) {
@@ -76,7 +92,21 @@ function simpleHash(str) {
 function isAllowedLocalAppUrl(u) {
   try {
     const p = new URL(String(u || '').trim());
-    return p.protocol === 'http:' && (p.hostname === '127.0.0.1' || p.hostname === 'localhost') && p.port === '47821';
+    return (
+      p.protocol === 'http:' &&
+      (p.hostname === '127.0.0.1' || p.hostname === 'localhost') &&
+      (p.port === '47821' || p.port === '3000')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedCatalogUrl(u) {
+  try {
+    const p = new URL(String(u || '').trim());
+    if (p.protocol === 'https:') return true;
+    return isAllowedLocalAppUrl(u);
   } catch {
     return false;
   }
@@ -187,22 +217,67 @@ async function fetchAttachmentPreviewB64(rawUrl, fileName) {
 }
 
 // =========================================================
-// BACKGROUND PDF DOWNLOAD QUEUE (CONCURRENCY = 2)
+// BACKGROUND PDF DOWNLOAD QUEUE (CONCURRENCY = 2 + FAILED RETRY)
 // =========================================================
 const PdfDownloadQueue = {
   items: [],
+  failedJobs: [],
   active: 0,
-  stats: { downloaded: 0, skipped: 0, failed: 0, pending: 0 },
+  stats: { downloaded: 0, skipped: 0, failed: 0, pending: 0, failedNames: [] },
   seenKeys: new Set(),
 
-  async enqueue(candidates, tabId = null) {
+  syncFailedNames() {
+    this.stats.failed = this.failedJobs.length;
+    this.stats.failedNames = this.failedJobs.slice(0, 10).map((j) => j.name || 'PDF');
+  },
+
+  recordFailure(job) {
+    const key = String(job.restValueUrl || job.url || job.name || '').toLowerCase();
+    if (key) this.seenKeys.delete(key);
+    const exists = this.failedJobs.some((f) => String(f.restValueUrl || f.url || f.name || '').toLowerCase() === key);
+    if (!exists) {
+      this.failedJobs.unshift({
+        name: job.name || 'document.pdf',
+        url: job.url || '',
+        restValueUrl: job.restValueUrl || '',
+        course: job.course || 'General',
+        taskId: job.taskId || '',
+        tabId: job.tabId || null,
+        frameId: typeof job.frameId === 'number' ? job.frameId : null,
+      });
+      this.failedJobs = this.failedJobs.slice(0, 30);
+    }
+    this.syncFailedNames();
+  },
+
+  async retryFailed() {
+    if (!this.failedJobs.length) return { ok: true, retried: 0 };
+    const toRetry = [...this.failedJobs];
+    this.failedJobs = [];
+    this.syncFailedNames();
+    let added = 0;
+    for (const job of toRetry) {
+      const k = String(job.restValueUrl || job.url || job.name || '').toLowerCase();
+      if (k) this.seenKeys.delete(k);
+      this.items.push(job);
+      added++;
+    }
+    this.stats.pending = this.items.length + this.active;
+    await this.persistStats();
+    this.pump();
+    return { ok: true, retried: added };
+  },
+
+  async enqueue(candidates, tabId = null, defaultFrameId = null, forceRetry = false) {
     const cfg = await getConfig();
     if (!isAllowedLocalAppUrl(cfg.appUrl) || !cfg.syncToken) return { ok: false, enqueued: 0 };
     const clean = (Array.isArray(candidates) ? candidates : []).filter((c) => {
-      if (!c || !isAllowedPdfFetchUrl(c.url)) return false;
+      if (!c) return false;
+      const hasValidUrl = isAllowedPdfFetchUrl(c.url) || isAllowedPdfFetchUrl(c.restValueUrl);
+      if (!hasValidUrl) return false;
       const nm = String(c.name || '').toLowerCase();
-      const u = String(c.url || '').toLowerCase();
-      return nm.endsWith('.pdf') || u.includes('.pdf') || u.includes('download.aspx');
+      const u = String(c.url || c.restValueUrl || '').toLowerCase();
+      return nm.endsWith('.pdf') || u.includes('.pdf') || u.includes('download.aspx') || u.includes('/$value');
     });
     if (!clean.length) return { ok: true, enqueued: 0 };
 
@@ -222,10 +297,13 @@ const PdfDownloadQueue = {
 
     let added = 0;
     for (const m of missing) {
-      const k = String(m.url || m.name || '').toLowerCase();
-      if (!k || this.seenKeys.has(k)) { this.stats.skipped++; continue; }
+      const k = String(m.restValueUrl || m.url || m.name || '').toLowerCase();
+      if (!k) continue;
+      if (forceRetry) this.seenKeys.delete(k);
+      if (this.seenKeys.has(k)) { this.stats.skipped++; continue; }
       this.seenKeys.add(k);
-      this.items.push({ ...m, tabId });
+      const targetFrameId = typeof m.sharePointFrameId === 'number' ? m.sharePointFrameId : defaultFrameId;
+      this.items.push({ ...m, tabId, frameId: targetFrameId });
       added++;
     }
     this.stats.pending = this.items.length + this.active;
@@ -235,6 +313,7 @@ const PdfDownloadQueue = {
   },
 
   async persistStats() {
+    this.syncFailedNames();
     try { await chrome.storage.local.set({ pdfQueueStats: { ...this.stats } }); } catch {}
   },
 
@@ -254,25 +333,32 @@ const PdfDownloadQueue = {
 
   async runOne(job) {
     const cfg = await getConfig();
-    if (!isAllowedLocalAppUrl(cfg.appUrl) || !cfg.syncToken) { this.stats.failed++; return; }
+    if (!isAllowedLocalAppUrl(cfg.appUrl) || !cfg.syncToken) { this.recordFailure(job); return; }
     let fetched = null;
     if (job.tabId) {
       try {
+        const sendOpts = (typeof job.frameId === 'number' && job.frameId >= 0) ? { frameId: job.frameId } : undefined;
         fetched = await new Promise((resolve) => {
-          chrome.tabs.sendMessage(job.tabId, { type: 'MASAR_FETCH_PDF_BYTES', url: job.url, fileName: job.name }, (r) => {
+          const payload = {
+            type: 'MASAR_FETCH_PDF_BYTES',
+            url: job.url || '',
+            restValueUrl: job.restValueUrl || '',
+            fileName: job.name || 'document.pdf',
+          };
+          const cb = (r) => {
             if (chrome.runtime.lastError) resolve(null);
             else resolve(r || null);
-          });
+          };
+          if (sendOpts) chrome.tabs.sendMessage(job.tabId, payload, sendOpts, cb);
+          else chrome.tabs.sendMessage(job.tabId, payload, cb);
         });
       } catch {}
     }
     if (!fetched || !fetched.ok || !fetched.base64Data) {
-      fetched = await fetchPdfBytesDirect(job.url, 26214400);
+      fetched = await fetchPdfBytesDirect(job.restValueUrl || job.url, 26214400);
     }
     if (!fetched || !fetched.ok || !fetched.base64Data) {
-      this.stats.failed++;
-      const failKey = String(job.url || job.name || '').toLowerCase();
-      if (failKey) this.seenKeys.delete(failKey);
+      this.recordFailure(job);
       await appendSyncLog({ kind: 'pdf_skip', title: job.name || 'PDF', detail: 'تعذر تحميل الملف بالجلسة الحالية' });
       return;
     }
@@ -292,20 +378,1017 @@ const PdfDownloadQueue = {
       const data = await up.json().catch(() => ({}));
       if (up.ok && data.ok) {
         this.stats.downloaded++;
+        const k = String(job.restValueUrl || job.url || job.name || '').toLowerCase();
+        this.failedJobs = this.failedJobs.filter((f) => String(f.restValueUrl || f.url || f.name || '').toLowerCase() !== k);
+        this.syncFailedNames();
         await appendSyncLog({
           kind: 'pdf_ok',
           title: job.name || 'PDF',
           detail: data.scheduleQueued ? 'تم حفظه واكتشاف جدول امتحانات!' : ('تم حفظه (' + (data.pageCount || 0) + ' ص)'),
         });
       } else {
-        this.stats.failed++;
+        this.recordFailure(job);
       }
     } catch {
-      this.stats.failed++;
+      this.recordFailure(job);
     }
   },
 };
 
+// =========================================================
+// CORE PUSH SYNC ENGINE (SHARED BY CONTENT SCRIPTS & BACKGROUND RUNNER)
+// =========================================================
+async function executePushSync(msg, sender) {
+  if (typeof sender !== 'undefined' && sender && sender.id && sender.id !== chrome.runtime.id) {
+    return { ok: false, error: 'مرسل غير موثوق.' };
+  }
+  const cfg = await getConfig();
+  if (!isAllowedLocalAppUrl(cfg.appUrl)) {
+    return { ok: false, error: 'رابط خادم مسار غير مسموح به — تحقق من إعدادات الإضافة.' };
+  }
+  const incomingSourceType = msg.sourceType || 'teams';
+  if (incomingSourceType === 'whatsapp') {
+    const senderUrl = String((sender && sender.url) || '');
+    const fromInternal = !sender || !sender.tab;
+    if (!fromInternal && !senderUrl.startsWith('https://web.whatsapp.com/')) {
+      return { ok: false, error: 'مصدر غير مصرح به لرسائل واتساب.' };
+    }
+    const localWa = String(cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
+    const allowedWa = Array.from(new Set([...localWa, ...(cfg.remoteWaGroups || [])])).map((g) => String(g).toLowerCase()).filter(Boolean);
+    const grpName = String(msg.activeCourse || msg.sourceName || '').trim().toLowerCase();
+    if (!fromInternal && (!grpName || allowedWa.length === 0 || !allowedWa.some((g) => grpName.includes(g)))) {
+      return { ok: true, accepted: 0, skipped: true };
+    }
+  }
+  const excluded = new Set((cfg.excludedCourses || []).map(normCourse).filter(Boolean));
+  const isExcluded = (name) => {
+    const n = normCourse(name);
+    return Boolean(n && excluded.has(n));
+  };
+  const sentSet = new Set(cfg.sentHashes || []);
+  const sentExt = { ...(cfg.sentExtIds || {}) };
+  const activeCourse = typeof msg.activeCourse === 'string' ? msg.activeCourse.trim() : '';
+
+  if (activeCourse && isExcluded(activeCourse) && (msg.sourceType || 'teams') === 'teams') {
+    return { ok: true, accepted: 0, addedCount: 0, updatedCount: 0, duplicateCount: 0, coursesAccepted: 0, skipped: true, skippedExcluded: true };
+  }
+
+  const rawCourses = Array.isArray(msg.courses) ? msg.courses : [];
+  const filteredCourses = rawCourses.filter((c) => !isExcluded(c));
+  const newCourses = msg.force
+    ? filteredCourses
+    : filteredCourses.filter((c) => !sentSet.has('crs:' + simpleHash(normCourse(c))));
+
+  const rawItems = Array.isArray(msg.items) ? msg.items : [];
+  const filteredItems = rawItems.filter((it) => {
+    const guess = String(it.courseGuess || activeCourse || '');
+    if (guess && isExcluded(guess)) return false;
+    if (msg.force || it.manualClip) return true;
+    const extId = String(it.externalMessageId || '').trim();
+    const modAt = String(it.lastModifiedAt || '').trim();
+    if (extId) {
+      if (sentExt[extId] && (!modAt || sentExt[extId] === modAt)) return false;
+      return true;
+    }
+    const fp = 'itm:' + simpleHash((it.rawText || '') + '|' + Boolean(it.completedHint));
+    return !sentSet.has(fp);
+  });
+
+  const rawStructured = Array.isArray(msg.structuredItems) ? msg.structuredItems : [];
+  const filteredStructured = rawStructured.filter((it) => {
+    if (!it || !it.title) return false;
+    const guess = String(it.courseGuess || activeCourse || '');
+    if (guess && isExcluded(guess)) return false;
+    if (msg.force || it.manualClip) return true;
+    const extId = String(it.externalMessageId || '').trim();
+    const modAt = String(it.lastModifiedAt || '').trim();
+    if (extId && sentExt[extId] && (!modAt || sentExt[extId] === modAt)) return false;
+    return true;
+  });
+
+  const rawSharedFiles = Array.isArray(msg.sharedFiles) ? msg.sharedFiles : [];
+  const filteredSharedFiles = rawSharedFiles.filter((sf) => {
+    if (!sf || !sf.name) return false;
+    const guess = String(sf.courseGuess || activeCourse || '');
+    if (guess && isExcluded(guess)) return false;
+    if (msg.force) return true;
+    const fp = 'sf:' + simpleHash(normCourse(guess) + '|' + (sf.folder || '') + '|' + sf.name + '|' + (sf.downloadUrl || ''));
+    return !sentSet.has(fp);
+  });
+
+  const pageText = typeof msg.pageText === 'string' ? msg.pageText.trim() : '';
+  const pageLinks = Array.isArray(msg.pageLinks) ? msg.pageLinks : [];
+  const pageHash = pageText ? 'pg:' + simpleHash(activeCourse + '|' + pageText.slice(0, 4000)) : '';
+  const shouldSendPageText = Boolean(pageText.length >= 20 && (msg.force || !sentSet.has(pageHash)));
+
+  const rawChatMsgs = Array.isArray(msg.chatMessages) ? msg.chatMessages.slice(-80) : [];
+  const sanitizedChatMsgs = (incomingSourceType === 'whatsapp' ? rawChatMsgs : [])
+    .filter((cm) => cm && typeof cm === 'object' && (cm.text || cm.externalMessageId))
+    .map((cm) => ({
+      externalMessageId: String(cm.externalMessageId || '').slice(0, 160),
+      direction: cm.direction === 'out' ? 'out' : 'in',
+      status: cm.direction === 'out' && ['sent', 'delivered', 'read'].includes(String(cm.status || '')) ? String(cm.status) : (cm.direction === 'out' ? 'delivered' : ''),
+      sender: String(cm.sender || '').slice(0, 80),
+      preMeta: String(cm.preMeta || '').slice(0, 160),
+      text: String(cm.text || '').slice(0, 2000),
+      quotedSender: String(cm.quotedSender || '').slice(0, 80),
+      quotedText: String(cm.quotedText || '').slice(0, 240),
+    }));
+
+  if (newCourses.length === 0 && filteredItems.length === 0 && filteredStructured.length === 0 && filteredSharedFiles.length === 0 && sanitizedChatMsgs.length === 0 && !shouldSendPageText) {
+    return { ok: true, accepted: 0, addedCount: 0, updatedCount: 0, duplicateCount: 0, coursesAccepted: 0, skipped: true };
+  }
+
+  if ((msg.sourceType || 'teams') === 'teams' && filteredItems.length > 0) {
+    let enrichLeft = 6;
+    let totalPvB64 = 0;
+    const MAX_TOTAL_B64 = 12000000;
+    for (const it of filteredItems) {
+      if (enrichLeft <= 0 || totalPvB64 >= MAX_TOTAL_B64) break;
+      const metas = Array.isArray(it.attachmentMeta) ? it.attachmentMeta.map((m) => ({ ...m })) : [];
+      for (const m of metas) {
+        if (enrichLeft <= 0 || totalPvB64 >= MAX_TOTAL_B64) break;
+        if (!m || m.base64Data || !m.url) continue;
+        const pv = await fetchAttachmentPreviewB64(m.url, m.name);
+        if (pv && (totalPvB64 + pv.base64Data.length) <= MAX_TOTAL_B64) {
+          m.base64Data = pv.base64Data;
+          m.mimeType = pv.mimeType;
+          totalPvB64 += pv.base64Data.length;
+          enrichLeft--;
+        }
+      }
+      if (metas.length > 0) it.attachmentMeta = metas;
+    }
+  }
+
+  const syncPayload = {
+    sourceType: msg.sourceType || 'teams',
+    sourceName: msg.sourceName || activeCourse || (msg.sourceType === 'whatsapp' ? 'WhatsApp Web' : 'Microsoft Teams'),
+    activeCourse,
+    channelUrl: typeof msg.channelUrl === 'string' ? msg.channelUrl : '',
+    confirmedCoursesOnly: Boolean(msg.confirmedCoursesOnly),
+    courses: newCourses,
+    items: filteredItems,
+    structuredItems: filteredStructured,
+    sharedFiles: filteredSharedFiles,
+    chatMessages: sanitizedChatMsgs,
+    groupSubtitle: incomingSourceType === 'whatsapp' && typeof msg.groupSubtitle === 'string' ? msg.groupSubtitle.slice(0, 120) : '',
+    membersCount: incomingSourceType === 'whatsapp' ? Math.max(0, Math.min(100000, parseInt(msg.membersCount || 0, 10) || 0)) : 0,
+    pageText: shouldSendPageText ? pageText : '',
+    pageLinks,
+    timeZone: (typeof Intl !== 'undefined' && Intl.DateTimeFormat().resolvedOptions().timeZone) || 'Africa/Cairo',
+  };
+
+  try {
+    const resp = await fetch(cfg.appUrl + '/api/sync/ingest', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + cfg.syncToken,
+      },
+      body: JSON.stringify(syncPayload),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return { ok: false, error: data.error || ('خطأ من مسار (' + resp.status + ')') };
+    }
+
+    const latestSt = await chrome.storage.local.get(['sentHashes', 'sentExtIds']);
+    const mergedSentSet = new Set([...(Array.isArray(latestSt.sentHashes) ? latestSt.sentHashes : []), ...sentSet]);
+    const mergedSentExt = { ...(latestSt.sentExtIds && typeof latestSt.sentExtIds === 'object' ? latestSt.sentExtIds : {}), ...sentExt };
+    for (const c of newCourses) mergedSentSet.add('crs:' + simpleHash(normCourse(c)));
+    for (const it of filteredItems) {
+      const extId = String(it.externalMessageId || '').trim();
+      if (extId) mergedSentExt[extId] = String(it.lastModifiedAt || '1');
+      mergedSentSet.add('itm:' + simpleHash((it.rawText || '') + '|' + Boolean(it.completedHint)));
+    }
+    for (const sit of filteredStructured) {
+      const extId = String(sit.externalMessageId || '').trim();
+      if (extId) mergedSentExt[extId] = String(sit.lastModifiedAt || '1');
+    }
+    for (const sf of filteredSharedFiles) {
+      const guess = normCourse(sf.courseGuess || activeCourse || '');
+      mergedSentSet.add('sf:' + simpleHash(guess + '|' + (sf.folder || '') + '|' + sf.name + '|' + (sf.downloadUrl || '')));
+    }
+    if (shouldSendPageText && pageHash) mergedSentSet.add(pageHash);
+
+    const extEntries = Object.entries(mergedSentExt).slice(-2000);
+    await chrome.storage.local.set({
+      sentHashes: Array.from(mergedSentSet).slice(-4000),
+      sentExtIds: Object.fromEntries(extEntries),
+      lastSyncAt: new Date().toISOString(),
+    });
+
+    const addedNow = Number(data.addedCount || 0) + Number(data.updatedCount || 0);
+    if (addedNow > 0 || Number(data.reviewQueuedCount || 0) > 0) {
+      badgeCount += addedNow;
+      const badgeTxt = Number(data.reviewQueuedCount || 0) > 0 ? (badgeCount + '!') : String(badgeCount);
+      updateBadge(badgeTxt, Number(data.reviewQueuedCount || 0) > 0 ? '#d97706' : '#197a5a');
+      await appendSyncLog({
+        kind: 'sync',
+        title: syncPayload.sourceName,
+        detail: '+' + (data.addedCount || 0) + ' جديد · ' + (data.updatedCount || 0) + ' محدّث' + (data.reviewQueuedCount ? (' · ' + data.reviewQueuedCount + ' مراجعة') : ''),
+      });
+    }
+
+    if (cfg.autoDownloadPdfs !== false) {
+      const pdfCands = [];
+      for (const sf of filteredSharedFiles) {
+        if (sf && /\.pdf$/i.test(sf.name || '') && (sf.restValueUrl || sf.downloadUrl || sf.viewUrl)) {
+          pdfCands.push({
+            name: sf.name,
+            url: sf.downloadUrl || sf.viewUrl || sf.restValueUrl,
+            restValueUrl: sf.restValueUrl || '',
+            course: sf.courseGuess || activeCourse || 'General',
+            sharePointFrameId: typeof sf.sharePointFrameId === 'number' ? sf.sharePointFrameId : msg.sharePointFrameId,
+          });
+        }
+      }
+      for (const it of [...filteredItems, ...filteredStructured]) {
+        for (const m of (it.attachmentMeta || [])) {
+          if (m && !m.base64Data && m.url && (/\.pdf/i.test(m.name || '') || /\.pdf/i.test(m.url))) {
+            pdfCands.push({ name: m.name || 'document.pdf', url: m.url, course: it.courseGuess || activeCourse || 'General' });
+          }
+        }
+      }
+      if (pdfCands.length > 0) {
+        const targetTabId = (typeof msg.sourceTabId === 'number' ? msg.sourceTabId : null) || (sender && sender.tab && sender.tab.id) || null;
+        const targetFrameId = typeof msg.sharePointFrameId === 'number' ? msg.sharePointFrameId : ((sender && typeof sender.frameId === 'number') ? sender.frameId : null);
+        void PdfDownloadQueue.enqueue(pdfCands, targetTabId, targetFrameId, Boolean(msg.force));
+      }
+    }
+
+    return {
+      ok: true,
+      via: 'desktop',
+      accepted: data.accepted || 0,
+      addedCount: data.addedCount || 0,
+      updatedCount: data.updatedCount || 0,
+      duplicateCount: data.duplicateCount || 0,
+      reviewQueuedCount: data.reviewQueuedCount || 0,
+      duplicateTitles: Array.isArray(data.duplicateTitles) ? data.duplicateTitles : [],
+      coursesAccepted: data.coursesAccepted || 0,
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'برنامج مسار غير شغال حالياً — افتح Masar.exe ثم أعد المحاولة.',
+    };
+  }
+}
+
+// =========================================================
+// CATALOG DIFF + CHUNKED COURSE-BY-COURSE PUBLISH HELPERS
+// =========================================================
+function computeCatalogDiffLocal(scrapedCourses, existingCatalogCourses) {
+  const existingList = Array.isArray(existingCatalogCourses) ? existingCatalogCourses : [];
+  const courses = [];
+  let totalNewCourses = 0;
+  let totalNewFiles = 0;
+  let totalNewPdfs = 0;
+  let totalAlreadySynced = 0;
+
+  for (const sc of scrapedCourses || []) {
+    if (!sc || !sc.name) continue;
+    const scNameNorm = normTitleKey(sc.name);
+    const scChanNorm = normTitleKey(sc.teamsChannel || sc.name);
+
+    const matched = existingList.find((ec) => {
+      const ecName = normTitleKey(ec.name || '');
+      const ecChan = normTitleKey(ec.teamsChannel || '');
+      const ecCode = normTitleKey(ec.code || '');
+      return (
+        (ecName && (ecName === scNameNorm || ecName.includes(scNameNorm) || scNameNorm.includes(ecName))) ||
+        (ecChan && (ecChan === scChanNorm || ecChan === scNameNorm)) ||
+        (ecCode && ecCode.length >= 3 && scNameNorm.includes(ecCode))
+      );
+    });
+
+    const existingTitles = new Set();
+    const existingFileNames = new Set();
+    if (matched && Array.isArray(matched.lectures)) {
+      for (const lec of matched.lectures) {
+        const tk = normTitleKey(lec.title || '');
+        if (tk) existingTitles.add(tk);
+        for (const f of (lec.files || [])) {
+          const fn = String(f.name || '').trim().toLowerCase();
+          if (fn) existingFileNames.add(fn);
+        }
+      }
+    }
+
+    const newFiles = [];
+    let alreadySyncedCount = 0;
+    let newPdfCount = 0;
+    for (const f of (sc.files || [])) {
+      if (!f || !f.name) continue;
+      const fnLower = f.name.trim().toLowerCase();
+      const titleKey = normTitleKey(f.name);
+      const alreadyExists = existingFileNames.has(fnLower) || (Boolean(titleKey) && existingTitles.has(titleKey));
+      if (alreadyExists) {
+        alreadySyncedCount++;
+        totalAlreadySynced++;
+      } else {
+        newFiles.push(f);
+        totalNewFiles++;
+        if (/\.pdf$/i.test(f.name)) {
+          newPdfCount++;
+          totalNewPdfs++;
+        }
+      }
+    }
+
+    const isNewCourse = !matched;
+    if (isNewCourse) totalNewCourses++;
+    courses.push({
+      name: sc.name,
+      teamsChannel: sc.teamsChannel || sc.name,
+      sharePointFrameId: typeof sc.sharePointFrameId === 'number' ? sc.sharePointFrameId : null,
+      isNewCourse,
+      newFiles,
+      newPdfCount,
+      alreadySyncedCount,
+    });
+  }
+
+  return { courses, totalNewCourses, totalNewFiles, totalNewPdfs, totalAlreadySynced };
+}
+
+function chunkCatalogLecturesLocal(lectures, maxChunkBytes = CATALOG_CHUNK_MAX_BYTES) {
+  const limit = Math.max(256 * 1024, Number(maxChunkBytes) || CATALOG_CHUNK_MAX_BYTES);
+  const chunks = [];
+  let current = [];
+  let currentBytes = 0;
+  for (const lec of (lectures || [])) {
+    if (!lec || !lec.title) continue;
+    let lecBytes = lec.title.length + (lec.notes || '').length + 256;
+    for (const f of (lec.files || [])) {
+      lecBytes += (f.base64Data ? f.base64Data.length : 0) + (f.name ? f.name.length : 0) + (f.url ? f.url.length : 0) + 128;
+    }
+    if (current.length > 0 && (currentBytes + lecBytes > limit || current.length >= 25)) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(lec);
+    currentBytes += lecBytes;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+async function fetchRemoteCatalogCourses(targetBase, cfg) {
+  try {
+    const headers = {};
+    if (cfg && cfg.syncToken && isAllowedLocalAppUrl(targetBase)) {
+      headers.Authorization = 'Bearer ' + cfg.syncToken;
+    }
+    const resp = await fetch(targetBase + '/api/catalog', { method: 'GET', headers });
+    if (!resp.ok) return [];
+    const data = await resp.json().catch(() => ({}));
+    return Array.isArray(data.courses) ? data.courses : (data.catalog && Array.isArray(data.catalog.courses) ? data.catalog.courses : []);
+  } catch {
+    return [];
+  }
+}
+
+async function publishCoursesChunkedToCatalog(rawCourses, sourceTabId, { diffOnly = true, onProgress } = {}) {
+  const cfg = await getConfig();
+  const targetBase = (cfg.catalogUrl || cfg.appUrl || 'http://127.0.0.1:47821').replace(/\/+$/, '');
+  if (!isAllowedCatalogUrl(targetBase)) {
+    return { ok: false, error: 'رابط الكتالوج غير صالح — استخدم https:// أو http://localhost:3000' };
+  }
+  if (!Array.isArray(rawCourses) || !rawCourses.length) {
+    return { ok: false, error: 'لا توجد مواد أو ملفات للنشر في الكتالوج.' };
+  }
+
+  let coursesToUpload = rawCourses;
+  let skippedExisting = 0;
+  if (diffOnly) {
+    if (onProgress) onProgress(5, 'مقارنة الملفات المسحوبة مع الكتالوج الحالي...');
+    const remoteCourses = await fetchRemoteCatalogCourses(targetBase, cfg);
+    const diff = computeCatalogDiffLocal(rawCourses, remoteCourses);
+    skippedExisting = diff.totalAlreadySynced;
+    coursesToUpload = diff.courses
+      .filter((c) => c.newFiles.length > 0 || c.isNewCourse)
+      .map((c) => ({
+        name: c.name,
+        teamsChannel: c.teamsChannel,
+        sharePointFrameId: c.sharePointFrameId,
+        files: c.newFiles,
+      }));
+    if (!coursesToUpload.length) {
+      return {
+        ok: true,
+        alreadyUpToDate: true,
+        skippedExisting,
+        stats: { coursesCreated: 0, coursesUpdated: 0, lecturesAdded: 0, pdfsAdded: 0 },
+      };
+    }
+  }
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (cfg.syncToken && isAllowedLocalAppUrl(targetBase)) {
+    headers.Authorization = 'Bearer ' + cfg.syncToken;
+  }
+  if (cfg.adminPasscode) headers['X-Masar-Admin-Passcode'] = cfg.adminPasscode;
+
+  let totalCoursesCreated = 0;
+  let totalCoursesUpdated = 0;
+  let totalLecturesAdded = 0;
+  let totalPdfsAdded = 0;
+  let lastCatalogVersion = 0;
+  let totalBatchesSent = 0;
+
+  for (let ci = 0; ci < coursesToUpload.slice(0, 30).length; ci++) {
+    if (SweepRunner.stopRequested) break;
+    const c = coursesToUpload[ci];
+    const files = Array.isArray(c.files) ? c.files : [];
+    const lectures = [];
+    let binaryPdfsAttached = 0;
+
+    if (onProgress) {
+      const pct = Math.round(10 + (ci / Math.max(1, coursesToUpload.length)) * 85);
+      onProgress(pct, 'تجهيز ورفع (' + (ci + 1) + '/' + coursesToUpload.length + '): ' + c.name);
+    }
+
+    for (const f of files.slice(0, 120)) {
+      if (SweepRunner.stopRequested) break;
+      const fname = String(f.name || '').trim();
+      if (!fname) continue;
+      const folder = String(f.folder || '').trim();
+      const cleanTitle = fname.replace(/\.[^.]+$/, '');
+      const isPdf = /\.pdf$/i.test(fname);
+      const fileObj = {
+        name: fname,
+        url: f.downloadUrl || f.viewUrl || f.restValueUrl || '',
+        sizeBytes: Number(f.sizeBytes) || 0,
+        mimeType: isPdf ? 'application/pdf' : 'application/octet-stream',
+      };
+
+      if (isPdf && binaryPdfsAttached < 12 && (f.restValueUrl || f.downloadUrl)) {
+        let fetched = null;
+        const frameId = typeof f.sharePointFrameId === 'number' ? f.sharePointFrameId : (typeof c.sharePointFrameId === 'number' ? c.sharePointFrameId : null);
+        if (sourceTabId != null) {
+          try {
+            const sendOpts = typeof frameId === 'number' ? { frameId } : undefined;
+            const r = await chrome.tabs.sendMessage(
+              sourceTabId,
+              { type: 'MASAR_FETCH_PDF_BYTES', url: f.downloadUrl || f.viewUrl, restValueUrl: f.restValueUrl || '', maxBytes: 8 * 1024 * 1024 },
+              sendOpts
+            );
+            if (r && r.ok && r.base64Data) fetched = r;
+          } catch {}
+        }
+        if (!fetched) {
+          const direct = await fetchPdfBytesDirect(f.restValueUrl || f.downloadUrl, 8 * 1024 * 1024);
+          if (direct && direct.ok && direct.base64Data) fetched = direct;
+        }
+        if (fetched && fetched.base64Data) {
+          fileObj.base64Data = fetched.base64Data;
+          fileObj.sizeBytes = fetched.sizeBytes || fileObj.sizeBytes;
+          binaryPdfsAttached += 1;
+        }
+      }
+
+      lectures.push({
+        title: cleanTitle,
+        folder,
+        notes: folder ? ('مجلد SharePoint: ' + folder) : '',
+        files: fileObj.url || fileObj.base64Data ? [fileObj] : [],
+      });
+    }
+
+    const lectureChunks = lectures.length ? chunkCatalogLecturesLocal(lectures, CATALOG_CHUNK_MAX_BYTES) : [[]];
+    for (let bi = 0; bi < lectureChunks.length; bi++) {
+      if (SweepRunner.stopRequested) break;
+      if (onProgress && lectureChunks.length > 1) {
+        const pct = Math.round(10 + ((ci + (bi + 0.5) / lectureChunks.length) / Math.max(1, coursesToUpload.length)) * 85);
+        onProgress(pct, 'رفع ' + c.name + ' (دفعة ' + (bi + 1) + '/' + lectureChunks.length + ')...');
+      }
+      const resp = await fetch(targetBase + '/api/catalog/import-from-extension', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          courses: [{
+            name: String(c.name || '').trim(),
+            teamsChannel: String(c.teamsChannel || c.name || '').trim(),
+            lectures: lectureChunks[bi],
+          }],
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return {
+          ok: false,
+          error: data.error || ('رفض الخادم النشر (' + resp.status + ') — تأكد من كلمة مرور الأدمن وصلاحية رابط الكتالوج.'),
+        };
+      }
+      totalBatchesSent++;
+      totalCoursesCreated += Number(data.stats?.coursesCreated || 0);
+      totalCoursesUpdated += Number(data.stats?.coursesUpdated || 0);
+      totalLecturesAdded += Number(data.stats?.lecturesAdded || 0);
+      totalPdfsAdded += Number(data.stats?.pdfsAdded || 0);
+      if (data.catalogVersion) lastCatalogVersion = data.catalogVersion;
+    }
+  }
+
+  await appendSyncLog({
+    kind: 'catalog',
+    title: 'نشر في كتالوج مسار (v' + (lastCatalogVersion || '?') + ')',
+    detail: '+' + totalLecturesAdded + ' محاضرة · ' + totalPdfsAdded + ' PDF' + (skippedExisting ? ' · تخطي ' + skippedExisting + ' مكرر' : ''),
+  });
+
+  return {
+    ok: true,
+    catalogVersion: lastCatalogVersion,
+    skippedExisting,
+    batchesSent: totalBatchesSent,
+    stats: {
+      coursesCreated: totalCoursesCreated,
+      coursesUpdated: totalCoursesUpdated,
+      lecturesAdded: totalLecturesAdded,
+      pdfsAdded: totalPdfsAdded,
+    },
+  };
+}
+
+// =========================================================
+// RESILIENT BACKGROUND SWEEP RUNNER (SURVIVES POPUP CLOSE!)
+// =========================================================
+const SweepRunner = {
+  stopRequested: false,
+  pendingDiffBatch: null, // { tabId, courses, diff }
+  state: {
+    running: false,
+    kind: '',
+    pct: 0,
+    label: '',
+    statusText: '',
+    statusKind: '',
+    diffPreview: null,
+    updatedAt: '',
+  },
+
+  async updateState(patch) {
+    this.state = { ...this.state, ...patch, updatedAt: new Date().toISOString() };
+    try {
+      await chrome.storage.local.set({ activeJob: this.state });
+    } catch {}
+    try {
+      chrome.runtime.sendMessage({ type: 'MASAR_JOB_PROGRESS', state: this.state, pdfQueueStats: PdfDownloadQueue.stats }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {}
+  },
+
+  async scanActiveTabFrames(tabId, allowedGroups) {
+    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: inlineFrameScanner, args: [allowedGroups] });
+    const allCourses = new Set(), allItems = [], allLinks = new Set(), textChunks = [], allChatMsgs = [];
+    let sourceType = 'teams', sourceName = '', activeCourse = '', channelUrl = '', firstNote = '', groupSubtitle = '', membersCount = 0;
+    for (const frame of frameResults || []) {
+      const r = frame && frame.result;
+      if (!r) continue;
+      if (r.sourceType === 'whatsapp') sourceType = 'whatsapp';
+      if (r.note && !firstNote) firstNote = r.note;
+      if (r.activeCourse && !activeCourse) activeCourse = r.activeCourse;
+      if (r.channelUrl && !channelUrl) channelUrl = r.channelUrl;
+      if (r.sourceName && !sourceName) sourceName = r.sourceName;
+      if (r.groupSubtitle && !groupSubtitle) groupSubtitle = r.groupSubtitle;
+      if (r.membersCount && r.membersCount > membersCount) membersCount = r.membersCount;
+      (r.courses || []).forEach((c) => allCourses.add(c));
+      (r.items || []).forEach((it) => allItems.push(it));
+      (r.chatMessages || []).forEach((cm) => allChatMsgs.push(cm));
+      (r.links || []).forEach((l) => allLinks.add(l));
+      if (r.pageText && r.pageText.length > 30) textChunks.push(r.pageText);
+    }
+    return { sourceType, sourceName: sourceName || activeCourse, activeCourse, channelUrl, courses: Array.from(allCourses), items: allItems, chatMessages: allChatMsgs.slice(-80), groupSubtitle, membersCount, links: Array.from(allLinks), pageText: textChunks.join('\n===\n').slice(0, 12000), note: firstNote };
+  },
+
+  async tryClickCourse(tabId, courseName) {
+    const results = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: clickCourseInTeams, args: [courseName] });
+    for (const r of results || []) if (r && r.result && r.result.clicked) return r.result;
+    return { clicked: false };
+  },
+
+  async tryGoBack(tabId) {
+    const results = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: goBackToAllTeams });
+    for (const r of results || []) if (r && r.result && r.result.navigatedBack) return true;
+    return false;
+  },
+
+  async listChannels(tabId, courseName) {
+    const results = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: listAcademicChannelsForTeam, args: [courseName] });
+    for (const r of results || []) {
+      if (r && Array.isArray(r.result) && r.result.length > 0) return r.result;
+    }
+    return [];
+  },
+
+  async clickChannel(tabId, courseName, channelName) {
+    const results = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: clickChannelInTeam, args: [courseName, channelName] });
+    for (const r of results || []) if (r && r.result && r.result.clicked) return true;
+    return false;
+  },
+
+  async waitForCourseHeader(tabId, targetCourseName, maxTries = 6) {
+    const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, ' ').trim();
+    const targetToks = norm(targetCourseName).split(/\s+/).filter((t) => t.length >= 3 && !['fall', 'spring', '2025', '2026', 'anu', 'fcds', 'intro'].includes(t));
+    for (let t = 0; t < maxTries; t++) {
+      try {
+        const res = await chrome.scripting.executeScript({ target: { tabId }, func: getVisibleTeamsChannelHeader });
+        const hdr = (res && res[0] && res[0].result) || '';
+        if (hdr) {
+          const hNorm = norm(hdr);
+          if (!targetToks.length || targetToks.some((tk) => hNorm.includes(tk))) return hdr;
+        }
+      } catch {}
+      await sleep(750);
+    }
+    return '';
+  },
+
+  async navigateToCourse(tabId, cname) {
+    let ck = await this.tryClickCourse(tabId, cname);
+    if (ck.clicked && !ck.openedChannel) {
+      await sleep(800);
+      if (this.stopRequested) return false;
+      ck = await this.tryClickCourse(tabId, cname);
+    }
+    if (!ck.clicked && await this.tryGoBack(tabId)) {
+      await sleep(1650);
+      if (this.stopRequested) return false;
+      ck = await this.tryClickCourse(tabId, cname);
+      if (ck.clicked && !ck.openedChannel) {
+        await sleep(800);
+        ck = await this.tryClickCourse(tabId, cname);
+      }
+    }
+    if (!ck.clicked) return false;
+    await sleep(1000);
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensurePostsStreamOpen, args: [cname] });
+    await this.waitForCourseHeader(tabId, cname, 7);
+    return true;
+  },
+
+  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = []) {
+    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || []] });
+    const files = [], folders = new Set();
+    const seenFileKeys = new Set();
+    let usedRest = false, activeCourse = courseFallback || '', channelUrl = '', siteUrl = '', sharePointFrameId = null;
+    for (const fr of frameResults || []) {
+      const r = fr && fr.result;
+      if (!r || r.skippedStale || r.skippedMismatch) continue;
+      if (r.usedRest) {
+        usedRest = true;
+        if (typeof fr.frameId === 'number') sharePointFrameId = fr.frameId;
+      }
+      if (r.siteUrl && !siteUrl) {
+        siteUrl = r.siteUrl;
+        if (sharePointFrameId == null && typeof fr.frameId === 'number') sharePointFrameId = fr.frameId;
+      }
+      if (r.activeCourse && !activeCourse) activeCourse = r.activeCourse;
+      if (r.channelUrl && !channelUrl) channelUrl = r.channelUrl;
+      for (const f of (r.files || [])) {
+        const k = (String(f.folder || '') + '|' + String(f.name || '')).toLowerCase();
+        if (!seenFileKeys.has(k)) {
+          seenFileKeys.add(k);
+          files.push({ ...f, sharePointFrameId: typeof fr.frameId === 'number' ? fr.frameId : sharePointFrameId });
+        }
+      }
+      for (const fld of (r.folders || [])) folders.add(fld);
+    }
+    const finalCourse = activeCourse || courseFallback || '';
+    return {
+      usedRest,
+      siteUrl,
+      sharePointFrameId,
+      activeCourse: finalCourse,
+      channelUrl,
+      files: files.map((f) => ({ ...f, courseGuess: finalCourse || f.courseGuess || '' })),
+      folders: Array.from(folders),
+    };
+  },
+
+  async collectSharedForCourse(tabId, courseName, progressLabel, basePct, skipSiteUrls = []) {
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
+    let base = { usedRest: false, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', files: [], folders: [] };
+
+    for (let attempt = 0; attempt < 11; attempt++) {
+      if (this.stopRequested) break;
+      await sleep(1000);
+      if ((attempt === 2 || attempt === 5) && !base.usedRest && base.files.length === 0) {
+        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
+      }
+      base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls);
+      if (base.usedRest && (base.files.length > 0 || attempt >= 2)) break;
+      if (!base.usedRest && base.files.length > 0 && attempt >= 4) break;
+    }
+
+    const resolvedCourse = courseName || base.activeCourse;
+    const allFiles = [...base.files];
+    const seenKeys = new Set(allFiles.map((f) => (String(f.folder || '') + '|' + String(f.name || '')).toLowerCase()));
+
+    if (!base.usedRest && base.folders.length > 0) {
+      for (const fld of base.folders.slice(0, 10)) {
+        if (this.stopRequested) break;
+        await this.updateState({ pct: basePct, label: progressLabel + ' ← مجلد ' + fld });
+        const clickRes = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: clickSharedFolderInFrame, args: [fld] });
+        if (!(clickRes || []).some((r) => r && r.result && r.result.clicked)) continue;
+        await sleep(2200);
+        const sub = await this.scanSharedAcrossFrames(tabId, resolvedCourse, skipSiteUrls);
+        for (const f of sub.files) {
+          const tagged = { ...f, folder: f.folder && f.folder !== 'General' ? f.folder : fld, courseGuess: resolvedCourse || f.courseGuess };
+          const k = (String(tagged.folder) + '|' + String(tagged.name)).toLowerCase();
+          if (!seenKeys.has(k)) { seenKeys.add(k); allFiles.push(tagged); }
+        }
+        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: goBackToGeneralSharedInFrame });
+        await sleep(1400);
+      }
+    }
+    return {
+      siteUrl: base.siteUrl,
+      sharePointFrameId: base.sharePointFrameId,
+      activeCourse: resolvedCourse,
+      channelUrl: base.channelUrl,
+      files: allFiles,
+      folders: base.folders,
+    };
+  },
+
+  async runSweepPosts(tabId, confirmed) {
+    let visited = 0, channelsScanned = 0, added = 0, updated = 0, dupes = 0, errs = [];
+    for (let i = 0; i < confirmed.length; i++) {
+      if (this.stopRequested) break;
+      const cname = confirmed[i];
+      const pct = Math.round(((i + 0.25) / confirmed.length) * 100);
+      await this.updateState({ pct, label: 'المواعيد (' + (i + 1) + '/' + confirmed.length + '): ' + cname });
+      const okNav = await this.navigateToCourse(tabId, cname);
+      if (!okNav) continue;
+      visited++;
+
+      const channels = await this.listChannels(tabId, cname);
+      const targets = channels.length > 0 ? channels : ['General'];
+      for (let ci = 0; ci < targets.length; ci++) {
+        if (this.stopRequested) break;
+        const chName = targets[ci];
+        if (ci > 0) {
+          await this.updateState({ pct: Math.min(98, pct + 5), label: cname + ' ← قناة ' + chName });
+          const clickedCh = await this.clickChannel(tabId, cname, chName);
+          if (!clickedCh) continue;
+          await sleep(1400);
+          await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensurePostsTabSelectedOnly });
+        }
+        await sleep(1500);
+        if (this.stopRequested) break;
+        const scan = await this.scanActiveTabFrames(tabId, []);
+        channelsScanned++;
+        if (scan.items.length > 0 || scan.pageText.length >= 40) {
+          const res = await executePushSync({
+            type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: cname, activeCourse: cname,
+            channelUrl: scan.channelUrl || '', confirmedCoursesOnly: true, courses: [cname],
+            items: scan.items.map((it) => ({ ...it, courseGuess: cname })),
+            sharedFiles: [], pageText: scan.pageText, pageLinks: scan.links, force: true,
+          });
+          if (res.ok) { added += res.addedCount || 0; updated += res.updatedCount || 0; dupes += res.duplicateCount || 0; }
+          else errs.push(res.error);
+        }
+      }
+    }
+    return {
+      ok: !errs.length || added > 0 || updated > 0 || dupes > 0,
+      text: (errs.length ? 'انتهى سحب المواعيد مع أخطاء جزئية ⚠️' : 'انتهى سحب المواعيد والمنشورات ✓') +
+        '\n• تم فحص: ' + visited + ' مادة (' + channelsScanned + ' قناة)' +
+        '\n• جديد: ' + added + (updated ? ' · محدّث: ' + updated : '') + (dupes ? ' · مكرر: ' + dupes : '') +
+        (errs.length ? '\n• أخطاء (' + errs.length + '): ' + errs[0] : ''),
+      kind: errs.length ? 'err' : 'ok',
+    };
+  },
+
+  async runSweepShared(tabId, confirmed, { collectOnly = false } = {}) {
+    let visited = 0, added = 0, updated = 0, dupes = 0, totalLectures = 0, totalPdfs = 0, perCourseLog = [], errs = [];
+    const seenSiteUrls = [];
+    const collectedCourses = [];
+
+    const pushSharedInChunks = async (cname, chUrl, fileList, spFrameId) => {
+      let cAdd = 0, cUpd = 0, cDup = 0;
+      for (let off = 0; off < fileList.length; off += 40) {
+        const chunk = fileList.slice(off, off + 40);
+        const res = await executePushSync({
+          type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: cname, activeCourse: cname,
+          sourceTabId: tabId, sharePointFrameId: spFrameId,
+          channelUrl: chUrl || '', confirmedCoursesOnly: true, courses: [cname],
+          items: [], sharedFiles: chunk, force: true,
+        });
+        if (!res.ok) return { ok: false, error: res.error };
+        cAdd += res.addedCount || 0;
+        cUpd += res.updatedCount || 0;
+        cDup += res.duplicateCount || 0;
+      }
+      return { ok: true, addedCount: cAdd, updatedCount: cUpd, duplicateCount: cDup };
+    };
+
+    for (let i = 0; i < confirmed.length; i++) {
+      if (this.stopRequested) break;
+      const cname = confirmed[i];
+      const pct = Math.round(((i + 0.2) / confirmed.length) * (collectOnly ? 78 : 100));
+      await this.updateState({ pct, label: (collectOnly ? 'مسح للكتالوج' : 'ملفات Shared') + ' (' + (i + 1) + '/' + confirmed.length + '): ' + cname });
+      const okNav = await this.navigateToCourse(tabId, cname);
+      if (!okNav) {
+        perCourseLog.push('⚠️ ' + cname + ': لم يُعثر على المادة في القائمة');
+        continue;
+      }
+      const shared = await this.collectSharedForCourse(tabId, cname, '(' + (i + 1) + '/' + confirmed.length + ') ' + cname, Math.min(95, pct + 8), seenSiteUrls);
+      visited++;
+      if (shared.siteUrl && !seenSiteUrls.includes(shared.siteUrl.toLowerCase())) {
+        seenSiteUrls.push(shared.siteUrl.toLowerCase());
+      }
+      if (shared.files.length > 0) {
+        const coursePdfCount = shared.files.filter((f) => /\.pdf$/i.test(f.name || '')).length;
+        totalLectures += shared.files.length;
+        totalPdfs += coursePdfCount;
+        collectedCourses.push({ name: cname, teamsChannel: cname, files: shared.files, sharePointFrameId: shared.sharePointFrameId });
+        if (!collectOnly) {
+          const res = await pushSharedInChunks(cname, shared.channelUrl || '', shared.files, shared.sharePointFrameId);
+          if (res.ok) {
+            added += res.addedCount || 0;
+            updated += res.updatedCount || 0;
+            dupes += res.duplicateCount || 0;
+            const flds = Array.from(new Set(shared.files.map((f) => f.folder || 'General'))).slice(0, 4).join('، ');
+            perCourseLog.push('✓ ' + cname + ': ' + shared.files.length + ' ملف (' + coursePdfCount + ' PDF · ' + flds + ')');
+          } else {
+            errs.push(res.error);
+            perCourseLog.push('✗ ' + cname + ': ' + res.error);
+          }
+        }
+      } else {
+        perCourseLog.push('• ' + cname + ': لم تُرصد ملفات جديدة في Shared');
+      }
+    }
+    return {
+      collectedCourses,
+      ok: !errs.length || added > 0 || updated > 0 || dupes > 0,
+      text: (errs.length ? 'انتهى سحب ملفات المواد مع أخطاء جزئية ⚠️' : 'انتهى سحب ملفات كل المواد ✓') +
+        '\n• تم فحص ' + visited + ' من ' + confirmed.length + ' مادة · إجمالي: ' + totalLectures + ' ملف (' + totalPdfs + ' PDF)' +
+        '\n• جديد: ' + added + (updated ? ' · محدّث: ' + updated : '') + (dupes ? ' · مكرر: ' + dupes : '') +
+        (errs.length ? '\n• أخطاء (' + errs.length + '): ' + errs[0] : '') +
+        (perCourseLog.length ? '\n' + perCourseLog.join('\n') : ''),
+      kind: errs.length ? 'err' : 'ok',
+    };
+  },
+
+  async start(kind, tabId) {
+    if (this.state.running) return { ok: false, error: 'توجد عملية مسح جارية بالفعل.' };
+    const st = await chrome.storage.local.get(['confirmedCourses', 'excludedCourses']);
+    const excl = new Set((st.excludedCourses || []).map(normCourse).filter(Boolean));
+    const confirmed = (Array.isArray(st.confirmedCourses) ? st.confirmedCourses : []).filter((c) => !excl.has(normCourse(c)));
+    if (kind !== 'publish_catalog_open' && !confirmed.length) {
+      return { ok: false, error: 'فعّل مادة واحدة على الأقل من الخطوة 1 أولاً.' };
+    }
+
+    this.stopRequested = false;
+    await this.updateState({ running: true, kind, pct: 5, label: 'جاري البدء في الخلفية...', statusText: '', statusKind: '', diffPreview: null });
+    updateBadge('...', '#5d69e6');
+
+    void (async () => {
+      try {
+        if (kind === 'sweep_posts') {
+          const r = await this.runSweepPosts(tabId, confirmed);
+          await this.updateState({ running: false, pct: 100, label: 'اكتمل', statusText: r.text, statusKind: r.kind });
+        } else if (kind === 'sweep_shared') {
+          const r = await this.runSweepShared(tabId, confirmed, { collectOnly: false });
+          await this.updateState({ running: false, pct: 100, label: 'اكتمل', statusText: r.text, statusKind: r.kind });
+        } else if (kind === 'smart_all') {
+          const r1 = await this.runSweepPosts(tabId, confirmed);
+          let combined = r1.text;
+          let finalKind = r1.kind;
+          if (!this.stopRequested) {
+            const r2 = await this.runSweepShared(tabId, confirmed, { collectOnly: false });
+            combined += '\n\n' + r2.text;
+            if (r2.kind === 'err') finalKind = 'err';
+          }
+          await this.updateState({ running: false, pct: 100, label: 'اكتمل', statusText: combined, statusKind: finalKind });
+        } else if (kind === 'preview_catalog_diff') {
+          const cfg = await getConfig();
+          const targetBase = (cfg.catalogUrl || cfg.appUrl || 'http://127.0.0.1:47821').replace(/\/+$/, '');
+          const r = await this.runSweepShared(tabId, confirmed, { collectOnly: true });
+          await this.updateState({ pct: 88, label: 'مقارنة الملفات المسحوبة مع الكتالوج الحالي...' });
+          const remoteCourses = isAllowedCatalogUrl(targetBase) ? await fetchRemoteCatalogCourses(targetBase, cfg) : [];
+          const diff = computeCatalogDiffLocal(r.collectedCourses, remoteCourses);
+          this.pendingDiffBatch = { tabId, courses: r.collectedCourses, diff };
+          const summaryLines = diff.courses.map((c) => {
+            const tag = c.isNewCourse ? ' [مادة جديدة]' : '';
+            return '• ' + c.name + tag + ': +' + c.newFiles.length + ' جديد (' + c.newPdfCount + ' PDF)' + (c.alreadySyncedCount ? ' · ' + c.alreadySyncedCount + ' موجود' : '');
+          });
+          await this.updateState({
+            running: false,
+            pct: 100,
+            label: 'معاينة الفروقات جاهزة',
+            diffPreview: {
+              totalNewCourses: diff.totalNewCourses,
+              totalNewFiles: diff.totalNewFiles,
+              totalNewPdfs: diff.totalNewPdfs,
+              totalAlreadySynced: diff.totalAlreadySynced,
+              lines: summaryLines,
+            },
+            statusText: diff.totalNewFiles > 0 || diff.totalNewCourses > 0
+              ? ('جاهز للنشر: +' + diff.totalNewFiles + ' ملف جديد (' + diff.totalNewPdfs + ' PDF) · ' + diff.totalAlreadySynced + ' موجود بالفعل في الكتالوج.')
+              : ('الكتالوج محدّث بالكامل ✓ (' + diff.totalAlreadySynced + ' ملف موجود مسبقاً).'),
+            statusKind: 'ok',
+          });
+        } else if (kind === 'publish_catalog_open') {
+          await this.updateState({ pct: 25, label: 'قراءة المحاضرات والـ PDF من القناة الحالية...' });
+          const shared = await this.collectSharedForCourse(tabId, '', 'نشر للكتالوج', 55);
+          const cname = shared.activeCourse || 'مادة Teams';
+          if (!shared.files.length) {
+            await this.updateState({ running: false, pct: 0, statusText: 'لم يُعثر على ملفات في Shared لهذه المادة للنشر.', statusKind: 'err' });
+          } else {
+            const res = await publishCoursesChunkedToCatalog(
+              [{ name: cname, teamsChannel: cname, files: shared.files, sharePointFrameId: shared.sharePointFrameId }],
+              tabId,
+              { diffOnly: true, onProgress: (pct, label) => { void this.updateState({ pct, label }); } }
+            );
+            if (!res.ok) {
+              await this.updateState({ running: false, pct: 0, statusText: 'فشل النشر في الكتالوج:\n' + res.error, statusKind: 'err' });
+            } else if (res.alreadyUpToDate) {
+              await this.updateState({ running: false, pct: 100, statusText: 'المادة «' + cname + '» محدّثة بالفعل في الكتالوج ✓ (تخطي ' + res.skippedExisting + ' ملف موجود).', statusKind: 'ok' });
+            } else {
+              await this.updateState({
+                running: false,
+                pct: 100,
+                statusText: 'تم النشر في كتالوج مسار بنجاح ✓ (الإصدار v' + (res.catalogVersion || '?') + ')' +
+                  '\n• المادة: ' + cname +
+                  '\n• محاضرات جديدة: ' + (res.stats?.lecturesAdded || 0) + ' · PDF: ' + (res.stats?.pdfsAdded || 0) +
+                  (res.skippedExisting ? '\n• تم تخطي ' + res.skippedExisting + ' ملف موجود مسبقاً' : ''),
+                statusKind: 'ok',
+              });
+            }
+          }
+        } else if (kind === 'publish_catalog_all') {
+          const r = await this.runSweepShared(tabId, confirmed, { collectOnly: true });
+          if (!r.collectedCourses.length) {
+            await this.updateState({ running: false, pct: 0, statusText: 'لم تُرصد ملفات للنشر في الكتالوج.', statusKind: 'err' });
+          } else {
+            const res = await publishCoursesChunkedToCatalog(r.collectedCourses, tabId, {
+              diffOnly: true,
+              onProgress: (pct, label) => { void this.updateState({ pct: Math.min(99, 75 + Math.round(pct * 0.24)), label }); },
+            });
+            if (!res.ok) {
+              await this.updateState({ running: false, pct: 0, statusText: 'فشل النشر في الكتالوج:\n' + res.error, statusKind: 'err' });
+            } else if (res.alreadyUpToDate) {
+              await this.updateState({ running: false, pct: 100, statusText: 'كل المواد محدّثة بالفعل في الكتالوج ✓ (' + res.skippedExisting + ' ملف موجود مسبقاً).', statusKind: 'ok' });
+            } else {
+              await this.updateState({
+                running: false,
+                pct: 100,
+                statusText: 'تم نشر الجديد في كتالوج مسار ✓ (الإصدار v' + (res.catalogVersion || '?') + ')' +
+                  '\n• مواد جديدة: ' + (res.stats?.coursesCreated || 0) + ' · محاضرات جديدة: ' + (res.stats?.lecturesAdded || 0) + ' · PDF: ' + (res.stats?.pdfsAdded || 0) +
+                  (res.skippedExisting ? '\n• تخطي ' + res.skippedExisting + ' ملف موجود مسبقاً · ' + (res.batchesSent || 1) + ' دفعة رفع' : ''),
+                statusKind: 'ok',
+              });
+            }
+          }
+        } else if (kind === 'publish_diff_confirmed') {
+          const batch = this.pendingDiffBatch;
+          if (!batch || !batch.courses || !batch.courses.length) {
+            await this.updateState({ running: false, pct: 0, statusText: 'لا توجد معاينة محفوظة — اضغط «معاينة الجديد» أولاً.', statusKind: 'err' });
+          } else {
+            const res = await publishCoursesChunkedToCatalog(batch.courses, batch.tabId, {
+              diffOnly: true,
+              onProgress: (pct, label) => { void this.updateState({ pct, label }); },
+            });
+            this.pendingDiffBatch = null;
+            if (!res.ok) {
+              await this.updateState({ running: false, pct: 0, diffPreview: null, statusText: 'فشل النشر في الكتالوج:\n' + res.error, statusKind: 'err' });
+            } else if (res.alreadyUpToDate) {
+              await this.updateState({ running: false, pct: 100, diffPreview: null, statusText: 'كل الملفات موجودة بالفعل في الكتالوج ✓', statusKind: 'ok' });
+            } else {
+              await this.updateState({
+                running: false,
+                pct: 100,
+                diffPreview: null,
+                statusText: 'تم نشر الجديد فقط بنجاح ✓ (الإصدار v' + (res.catalogVersion || '?') + ')' +
+                  '\n• محاضرات جديدة: ' + (res.stats?.lecturesAdded || 0) + ' · PDF: ' + (res.stats?.pdfsAdded || 0) +
+                  (res.skippedExisting ? ' · تخطي ' + res.skippedExisting + ' مكرر' : ''),
+                statusKind: 'ok',
+              });
+            }
+          }
+        }
+      } catch (e) {
+        await this.updateState({ running: false, pct: 0, statusText: 'خطأ أثناء التنفيذ: ' + (e && e.message ? e.message : String(e)), statusKind: 'err' });
+      } finally {
+        updateBadge(badgeCount ? String(badgeCount) : '', '#197a5a');
+      }
+    })();
+
+    return { ok: true, started: true };
+  },
+};
+
+// =========================================================
+// CONTEXT MENUS & LIFECYCLE
+// =========================================================
 function setupContextMenus() {
   try {
     chrome.contextMenus.removeAll(() => {
@@ -412,6 +1495,20 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
+// =========================================================
+// MESSAGE ROUTER
+// =========================================================
+function isAuthorizedPopupSender(sender) {
+  const popupUrl = chrome.runtime.getURL('popup.html');
+  return Boolean(
+    sender &&
+    sender.id === chrome.runtime.id &&
+    !sender.tab &&
+    typeof sender.url === 'string' &&
+    sender.url.startsWith(popupUrl)
+  );
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'MASAR_GET_CONFIG') {
     getConfig().then(async (cfg) => {
@@ -437,12 +1534,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           cfg.desktopOnline = false;
         }
       }
-      const safeCfg = { ...cfg };
+      const safeCfg = { ...cfg, hasAdminPasscode: Boolean(cfg.adminPasscode) };
       const popupUrl = chrome.runtime.getURL('popup.html');
-      const isPopup = Boolean(sender && typeof sender.url === 'string' && sender.url.startsWith(popupUrl));
-      if (!isPopup || (sender && sender.tab)) {
+      const isExtensionUi = Boolean(sender && typeof sender.url === 'string' && sender.url.startsWith(popupUrl));
+      // SECURITY: Never expose syncToken or adminPasscode to web page content scripts!
+      if (!isExtensionUi || (sender && sender.tab)) {
         delete safeCfg.syncToken;
+        delete safeCfg.adminPasscode;
       }
+      safeCfg.pdfQueueStats = { ...PdfDownloadQueue.stats };
+      safeCfg.activeJob = { ...SweepRunner.state };
       sendResponse(safeCfg);
     });
     return true;
@@ -452,10 +1553,36 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     getConfig().then((cfg) => {
       sendResponse({
         ok: true,
-        pdfQueueStats: PdfDownloadQueue.stats,
+        pdfQueueStats: { ...PdfDownloadQueue.stats },
+        activeJob: { ...SweepRunner.state },
         syncLog: cfg.syncLog || [],
       });
     });
+    return true;
+  }
+
+  if (msg.type === 'MASAR_RETRY_FAILED_PDFS') {
+    PdfDownloadQueue.retryFailed().then((r) => sendResponse({ ...r, pdfQueueStats: { ...PdfDownloadQueue.stats } }));
+    return true;
+  }
+
+  if (msg.type === 'MASAR_START_JOB') {
+    if (!isAuthorizedPopupSender(sender)) {
+      sendResponse({ ok: false, error: 'غير مصرح ببدء المهمة من خارج نافذة الإضافة.' });
+      return;
+    }
+    SweepRunner.start(msg.kind, msg.tabId).then((r) => sendResponse(r));
+    return true;
+  }
+
+  if (msg.type === 'MASAR_STOP_JOB') {
+    if (!isAuthorizedPopupSender(sender)) {
+      sendResponse({ ok: false, error: 'غير مصرح بإيقاف المهمة من خارج نافذة الإضافة.' });
+      return;
+    }
+    SweepRunner.stopRequested = true;
+    void SweepRunner.updateState({ label: 'جاري الإيقاف...' });
+    sendResponse({ ok: true });
     return true;
   }
 
@@ -519,241 +1646,80 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'MASAR_PUSH_SYNC') {
+    executePushSync(msg, sender).then((res) => sendResponse(res));
+    return true;
+  }
+
+  if (msg.type === 'MASAR_PUBLISH_CATALOG') {
+    if (!isAuthorizedPopupSender(sender)) {
+      sendResponse({ ok: false, error: 'غير مصرح بتنفيذ نشر الكتالوج من خارج نافذة الإضافة.' });
+      return;
+    }
+    const sourceTabId = (typeof msg.sourceTabId === 'number' ? msg.sourceTabId : null) || (sender && sender.tab && sender.tab.id) || null;
+    publishCoursesChunkedToCatalog(msg.courses || [], sourceTabId, { diffOnly: msg.diffOnly !== false })
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ ok: false, error: 'تعذر الاتصال بخادم الكتالوج.' }));
+    return true;
+  }
+
+  if (msg.type === 'MASAR_WA_PUBLISH_TO_CATALOG') {
     (async () => {
-      if (typeof sender !== 'undefined' && sender && sender.id && sender.id !== chrome.runtime.id) {
-        sendResponse({ ok: false, error: 'مرسل غير موثوق.' });
-        return;
-      }
-      const cfg = await getConfig();
-      if (!isAllowedLocalAppUrl(cfg.appUrl)) {
-        sendResponse({ ok: false, error: 'رابط خادم مسار غير مسموح به — تحقق من إعدادات الإضافة.' });
-        return;
-      }
-      const incomingSourceType = msg.sourceType || 'teams';
-      if (incomingSourceType === 'whatsapp') {
-        const senderUrl = String((sender && sender.url) || '');
-        const fromPopup = !sender || !sender.tab;
-        if (!fromPopup && !senderUrl.startsWith('https://web.whatsapp.com/')) {
-          sendResponse({ ok: false, error: 'مصدر غير مصرح به لرسائل واتساب.' });
-          return;
-        }
-        const localWa = String(cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
-        const allowedWa = Array.from(new Set([...localWa, ...(cfg.remoteWaGroups || [])])).map((g) => String(g).toLowerCase()).filter(Boolean);
-        const grpName = String(msg.activeCourse || msg.sourceName || '').trim().toLowerCase();
-        if (!fromPopup && (!grpName || allowedWa.length === 0 || !allowedWa.some((g) => grpName.includes(g)))) {
-          sendResponse({ ok: true, accepted: 0, skipped: true });
-          return;
-        }
-      }
-      const excluded = new Set((cfg.excludedCourses || []).map(normCourse).filter(Boolean));
-      const isExcluded = (name) => {
-        const n = normCourse(name);
-        return Boolean(n && excluded.has(n));
-      };
-      const sentSet = new Set(cfg.sentHashes || []);
-      const sentExt = { ...(cfg.sentExtIds || {}) };
-      const activeCourse = typeof msg.activeCourse === 'string' ? msg.activeCourse.trim() : '';
-
-      if (activeCourse && isExcluded(activeCourse) && (msg.sourceType || 'teams') === 'teams') {
-        sendResponse({ ok: true, accepted: 0, addedCount: 0, updatedCount: 0, duplicateCount: 0, coursesAccepted: 0, skipped: true, skippedExcluded: true });
-        return;
-      }
-
-      const rawCourses = Array.isArray(msg.courses) ? msg.courses : [];
-      const filteredCourses = rawCourses.filter((c) => !isExcluded(c));
-      const newCourses = msg.force
-        ? filteredCourses
-        : filteredCourses.filter((c) => !sentSet.has('crs:' + simpleHash(normCourse(c))));
-
-      const rawItems = Array.isArray(msg.items) ? msg.items : [];
-      const filteredItems = rawItems.filter((it) => {
-        const guess = String(it.courseGuess || activeCourse || '');
-        if (guess && isExcluded(guess)) return false;
-        if (msg.force || it.manualClip) return true;
-        const extId = String(it.externalMessageId || '').trim();
-        const modAt = String(it.lastModifiedAt || '').trim();
-        if (extId) {
-          if (sentExt[extId] && (!modAt || sentExt[extId] === modAt)) return false;
-          return true;
-        }
-        const fp = 'itm:' + simpleHash((it.rawText || '') + '|' + Boolean(it.completedHint));
-        return !sentSet.has(fp);
-      });
-
-      const rawStructured = Array.isArray(msg.structuredItems) ? msg.structuredItems : [];
-      const filteredStructured = rawStructured.filter((it) => {
-        if (!it || !it.title) return false;
-        const guess = String(it.courseGuess || activeCourse || '');
-        if (guess && isExcluded(guess)) return false;
-        if (msg.force || it.manualClip) return true;
-        const extId = String(it.externalMessageId || '').trim();
-        const modAt = String(it.lastModifiedAt || '').trim();
-        if (extId && sentExt[extId] && (!modAt || sentExt[extId] === modAt)) return false;
-        return true;
-      });
-
-      const rawSharedFiles = Array.isArray(msg.sharedFiles) ? msg.sharedFiles : [];
-      const filteredSharedFiles = rawSharedFiles.filter((sf) => {
-        if (!sf || !sf.name) return false;
-        const guess = String(sf.courseGuess || activeCourse || '');
-        if (guess && isExcluded(guess)) return false;
-        if (msg.force) return true;
-        const fp = 'sf:' + simpleHash(normCourse(guess) + '|' + (sf.folder || '') + '|' + sf.name + '|' + (sf.downloadUrl || ''));
-        return !sentSet.has(fp);
-      });
-
-      const pageText = typeof msg.pageText === 'string' ? msg.pageText.trim() : '';
-      const pageLinks = Array.isArray(msg.pageLinks) ? msg.pageLinks : [];
-      const pageHash = pageText ? 'pg:' + simpleHash(activeCourse + '|' + pageText.slice(0, 4000)) : '';
-      const shouldSendPageText = Boolean(pageText.length >= 20 && (msg.force || !sentSet.has(pageHash)));
-
-      const rawChatMsgs = Array.isArray(msg.chatMessages) ? msg.chatMessages.slice(-80) : [];
-      const sanitizedChatMsgs = (incomingSourceType === 'whatsapp' ? rawChatMsgs : [])
-        .filter((cm) => cm && typeof cm === 'object' && (cm.text || cm.externalMessageId))
-        .map((cm) => ({
-          externalMessageId: String(cm.externalMessageId || '').slice(0, 160),
-          direction: cm.direction === 'out' ? 'out' : 'in',
-          status: cm.direction === 'out' && ['sent', 'delivered', 'read'].includes(String(cm.status || '')) ? String(cm.status) : (cm.direction === 'out' ? 'delivered' : ''),
-          sender: String(cm.sender || '').slice(0, 80),
-          preMeta: String(cm.preMeta || '').slice(0, 160),
-          text: String(cm.text || '').slice(0, 2000),
-          quotedSender: String(cm.quotedSender || '').slice(0, 80),
-          quotedText: String(cm.quotedText || '').slice(0, 240),
-        }));
-
-      if (newCourses.length === 0 && filteredItems.length === 0 && filteredStructured.length === 0 && filteredSharedFiles.length === 0 && sanitizedChatMsgs.length === 0 && !shouldSendPageText) {
-        sendResponse({ ok: true, accepted: 0, addedCount: 0, updatedCount: 0, duplicateCount: 0, coursesAccepted: 0, skipped: true });
-        return;
-      }
-
-      if ((msg.sourceType || 'teams') === 'teams' && filteredItems.length > 0) {
-        let enrichLeft = 6;
-        let totalPvB64 = 0;
-        const MAX_TOTAL_B64 = 12000000;
-        for (const it of filteredItems) {
-          if (enrichLeft <= 0 || totalPvB64 >= MAX_TOTAL_B64) break;
-          const metas = Array.isArray(it.attachmentMeta) ? it.attachmentMeta.map((m) => ({ ...m })) : [];
-          for (const m of metas) {
-            if (enrichLeft <= 0 || totalPvB64 >= MAX_TOTAL_B64) break;
-            if (!m || m.base64Data || !m.url) continue;
-            const pv = await fetchAttachmentPreviewB64(m.url, m.name);
-            if (pv && (totalPvB64 + pv.base64Data.length) <= MAX_TOTAL_B64) {
-              m.base64Data = pv.base64Data;
-              m.mimeType = pv.mimeType;
-              totalPvB64 += pv.base64Data.length;
-              enrichLeft--;
-            }
-          }
-          if (metas.length > 0) it.attachmentMeta = metas;
-        }
-      }
-
-      const syncPayload = {
-        sourceType: msg.sourceType || 'teams',
-        sourceName: msg.sourceName || activeCourse || (msg.sourceType === 'whatsapp' ? 'WhatsApp Web' : 'Microsoft Teams'),
-        activeCourse,
-        channelUrl: typeof msg.channelUrl === 'string' ? msg.channelUrl : '',
-        confirmedCoursesOnly: Boolean(msg.confirmedCoursesOnly),
-        courses: newCourses,
-        items: filteredItems,
-        structuredItems: filteredStructured,
-        sharedFiles: filteredSharedFiles,
-        chatMessages: sanitizedChatMsgs,
-        groupSubtitle: incomingSourceType === 'whatsapp' && typeof msg.groupSubtitle === 'string' ? msg.groupSubtitle.slice(0, 120) : '',
-        membersCount: incomingSourceType === 'whatsapp' ? Math.max(0, Math.min(100000, parseInt(msg.membersCount || 0, 10) || 0)) : 0,
-        pageText: shouldSendPageText ? pageText : '',
-        pageLinks,
-        timeZone: (typeof Intl !== 'undefined' && Intl.DateTimeFormat().resolvedOptions().timeZone) || 'Africa/Cairo',
-      };
-
       try {
-        const resp = await fetch(cfg.appUrl + '/api/sync/ingest', {
+        const senderUrl = String((sender && sender.url) || '');
+        if (!sender || sender.id !== chrome.runtime.id || !senderUrl.startsWith('https://web.whatsapp.com/')) {
+          sendResponse({ ok: false, error: 'مصدر غير مصرح به.' });
+          return;
+        }
+        const cfg = await getConfig();
+        const targetBase = (cfg.catalogUrl || cfg.appUrl || 'http://127.0.0.1:47821').replace(/\/+$/, '');
+        if (!isAllowedCatalogUrl(targetBase)) {
+          sendResponse({ ok: false, error: 'اضبط رابط الكتالوج في إعدادات الإضافة أولاً.' });
+          return;
+        }
+        if (!cfg.adminPasscode) {
+          sendResponse({ ok: false, error: 'أدخل كلمة مرور الأدمن في إعدادات الإضافة أولاً.' });
+          return;
+        }
+        const courseName = String(msg.courseName || msg.groupName || 'تنبيهات الدفعة').trim().slice(0, 120);
+        const title = String(msg.title || 'تحديث من واتساب').trim().slice(0, 180);
+        const notes = String(msg.notes || '').trim().slice(0, 1000);
+        const files = [];
+        if (msg.fileName && (msg.base64Data || msg.fileUrl)) {
+          files.push({
+            name: String(msg.fileName).trim().slice(0, 140),
+            url: msg.fileUrl || '',
+            mimeType: msg.mimeType || 'application/pdf',
+            base64Data: msg.base64Data || '',
+          });
+        }
+        const headers = { 'Content-Type': 'application/json', 'X-Masar-Admin-Passcode': cfg.adminPasscode };
+        if (cfg.syncToken && isAllowedLocalAppUrl(targetBase)) {
+          headers.Authorization = 'Bearer ' + cfg.syncToken;
+        }
+        const resp = await fetch(targetBase + '/api/catalog/import-from-extension', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: 'Bearer ' + cfg.syncToken,
-          },
-          body: JSON.stringify(syncPayload),
+          headers,
+          body: JSON.stringify({
+            courses: [{
+              name: courseName,
+              teamsChannel: courseName,
+              lectures: [{ title, folder: 'WhatsApp', notes, files }],
+            }],
+          }),
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
-          sendResponse({ ok: false, error: data.error || ('خطأ من مسار (' + resp.status + ')') });
+          sendResponse({ ok: false, error: data.error || 'رفض الخادم النشر (' + resp.status + ')' });
           return;
         }
-
-        const latestSt = await chrome.storage.local.get(['sentHashes', 'sentExtIds']);
-        const mergedSentSet = new Set([...(Array.isArray(latestSt.sentHashes) ? latestSt.sentHashes : []), ...sentSet]);
-        const mergedSentExt = { ...(latestSt.sentExtIds && typeof latestSt.sentExtIds === 'object' ? latestSt.sentExtIds : {}), ...sentExt };
-        for (const c of newCourses) mergedSentSet.add('crs:' + simpleHash(normCourse(c)));
-        for (const it of filteredItems) {
-          const extId = String(it.externalMessageId || '').trim();
-          if (extId) mergedSentExt[extId] = String(it.lastModifiedAt || '1');
-          mergedSentSet.add('itm:' + simpleHash((it.rawText || '') + '|' + Boolean(it.completedHint)));
-        }
-        for (const sit of filteredStructured) {
-          const extId = String(sit.externalMessageId || '').trim();
-          if (extId) mergedSentExt[extId] = String(sit.lastModifiedAt || '1');
-        }
-        for (const sf of filteredSharedFiles) {
-          const guess = normCourse(sf.courseGuess || activeCourse || '');
-          mergedSentSet.add('sf:' + simpleHash(guess + '|' + (sf.folder || '') + '|' + sf.name + '|' + (sf.downloadUrl || '')));
-        }
-        if (shouldSendPageText && pageHash) mergedSentSet.add(pageHash);
-
-        const extEntries = Object.entries(mergedSentExt).slice(-2000);
-        await chrome.storage.local.set({
-          sentHashes: Array.from(mergedSentSet).slice(-4000),
-          sentExtIds: Object.fromEntries(extEntries),
-          lastSyncAt: new Date().toISOString(),
+        await appendSyncLog({
+          kind: 'catalog',
+          title: 'واتساب → كتالوج: ' + title.slice(0, 40),
+          detail: courseName + ' (v' + (data.catalogVersion || '?') + ')',
         });
-
-        const addedNow = Number(data.addedCount || 0) + Number(data.updatedCount || 0);
-        if (addedNow > 0 || Number(data.reviewQueuedCount || 0) > 0) {
-          badgeCount += addedNow;
-          const badgeTxt = Number(data.reviewQueuedCount || 0) > 0 ? (badgeCount + '!') : String(badgeCount);
-          updateBadge(badgeTxt, Number(data.reviewQueuedCount || 0) > 0 ? '#d97706' : '#197a5a');
-          await appendSyncLog({
-            kind: 'sync',
-            title: syncPayload.sourceName,
-            detail: '+' + (data.addedCount || 0) + ' جديد · ' + (data.updatedCount || 0) + ' محدّث' + (data.reviewQueuedCount ? (' · ' + data.reviewQueuedCount + ' مراجعة') : ''),
-          });
-        }
-
-        if (cfg.autoDownloadPdfs !== false) {
-          const pdfCands = [];
-          for (const sf of filteredSharedFiles) {
-            if (sf && /\.pdf$/i.test(sf.name || '') && (sf.downloadUrl || sf.viewUrl)) {
-              pdfCands.push({ name: sf.name, url: sf.downloadUrl || sf.viewUrl, course: sf.courseGuess || activeCourse || 'General' });
-            }
-          }
-          for (const it of [...filteredItems, ...filteredStructured]) {
-            for (const m of (it.attachmentMeta || [])) {
-              if (m && !m.base64Data && m.url && (/\.pdf/i.test(m.name || '') || /\.pdf/i.test(m.url))) {
-                pdfCands.push({ name: m.name || 'document.pdf', url: m.url, course: it.courseGuess || activeCourse || 'General' });
-              }
-            }
-          }
-          if (pdfCands.length > 0) {
-            void PdfDownloadQueue.enqueue(pdfCands, (sender && sender.tab && sender.tab.id) || null);
-          }
-        }
-
-        sendResponse({
-          ok: true,
-          via: 'desktop',
-          accepted: data.accepted || 0,
-          addedCount: data.addedCount || 0,
-          updatedCount: data.updatedCount || 0,
-          duplicateCount: data.duplicateCount || 0,
-          reviewQueuedCount: data.reviewQueuedCount || 0,
-          duplicateTitles: Array.isArray(data.duplicateTitles) ? data.duplicateTitles : [],
-          coursesAccepted: data.coursesAccepted || 0,
-        });
+        sendResponse({ ok: true, catalogVersion: data.catalogVersion });
       } catch {
-        sendResponse({
-          ok: false,
-          error: 'برنامج مسار غير شغال حالياً — افتح Masar.exe ثم أعد المحاولة.',
-        });
+        sendResponse({ ok: false, error: 'تعذر الاتصال بخادم الكتالوج.' });
       }
     })();
     return true;

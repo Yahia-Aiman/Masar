@@ -13,6 +13,7 @@ Zero-dependency Python 3 stdlib local server:
 
 import base64
 import datetime
+import hashlib
 import html
 import json
 import logging
@@ -34,6 +35,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import catalog_engine  # noqa: E402
 import extension_builder  # noqa: E402
 import firebase_hosting_deploy  # noqa: E402
 import firebase_sync  # noqa: E402
@@ -75,6 +77,9 @@ PENDING_UI_NOTIFICATIONS = []
 SERVER_INSTANCE = None
 SYNC_VERSION = 1
 DB_MUTATION_SEQ = 0
+ADMIN_SIGNING_SECRET = str(os.environ.get("MASAR_ADMIN_SIGNING_SECRET") or "").strip() or secrets.token_hex(32)
+_ADMIN_LOGIN_FAILURES = {}
+_ADMIN_AUTH_LOCK = threading.Lock()
 
 LOG_FILE = DATA_DIR / "masar.log"
 _LOG_HANDLER = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
@@ -194,6 +199,8 @@ def is_authorized_api_request(method: str, path: str, headers: dict, query_param
         "/api/sync/files/missing",
         "/api/sync/files/upload",
         "/api/sync/review-summary",
+        "/api/catalog",
+        "/api/catalog/import-from-extension",
     ):
         return True
     if origin and origin not in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"):
@@ -217,6 +224,9 @@ def redact_settings_for_client(settings: dict) -> dict:
     rt = str(s.get("firebaseRefreshToken") or "").strip()
     s["hasGeminiApiKey"] = bool(gem)
     s["hasTelegramBotToken"] = bool(tg)
+    s["hasAdminPasscode"] = bool(
+        str(s.get("adminPasscodeHash") or "").strip() or _get_env_admin_passcode()
+    )
     s["cloudConnected"] = bool(
         s.get("firebaseUid") and rt and (s.get("firebaseConfig") or {}).get("projectId")
     )
@@ -224,7 +234,124 @@ def redact_settings_for_client(settings: dict) -> dict:
     s["telegramBotToken"] = ""
     s["firebaseRefreshToken"] = ""
     s["syncToken"] = ""
+    s["adminPasscodeHash"] = ""
     return s
+
+
+def _get_env_admin_passcode() -> str:
+    return str(os.environ.get("MASAR_ADMIN_PASSCODE") or "").strip()
+
+
+def _is_admin_passcode_configured(db: dict) -> bool:
+    settings = (db or {}).get("settings") or {}
+    return bool(_get_env_admin_passcode() or str(settings.get("adminPasscodeHash") or "").strip())
+
+
+def _verify_submitted_admin_passcode(db: dict, passcode: str) -> bool:
+    env_pass = _get_env_admin_passcode()
+    if env_pass:
+        return catalog_engine.verify_constant_time_secret(passcode, env_pass)
+    stored_hash = str(((db or {}).get("settings") or {}).get("adminPasscodeHash") or "").strip()
+    if not stored_hash:
+        return False
+    return catalog_engine.verify_admin_passcode(passcode, stored_hash)
+
+
+def _verify_admin_passcode_rate_limited(client_ip: str, db: dict, passcode: str) -> tuple:
+    """Atomically enforces 10-failure / 10-min lockout for ALL passcode checks.
+    Returns (ok: bool, rate_limited: bool).
+    """
+    ip = str(client_ip or "local")
+    now_ms = time.time() * 1000.0
+    with _ADMIN_AUTH_LOCK:
+        expired = [k for k, v in _ADMIN_LOGIN_FAILURES.items() if (v or {}).get("resetAt", 0) <= now_ms]
+        for k in expired:
+            _ADMIN_LOGIN_FAILURES.pop(k, None)
+        rec = _ADMIN_LOGIN_FAILURES.get(ip)
+        if rec and rec["count"] >= 10:
+            return False, True
+        next_count = (rec["count"] + 1) if rec else 1
+        _ADMIN_LOGIN_FAILURES[ip] = {"count": next_count, "resetAt": now_ms + 10 * 60 * 1000.0}
+    ok_pass = bool(passcode and _verify_submitted_admin_passcode(db, passcode))
+    if ok_pass:
+        with _ADMIN_AUTH_LOCK:
+            _ADMIN_LOGIN_FAILURES.pop(ip, None)
+        return True, False
+    return False, False
+
+
+def _is_request_admin_authenticated(headers, db: dict, client_ip: str = "local") -> tuple:
+    """Returns (authenticated: bool, rate_limited: bool)."""
+    lower = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    tok = lower.get("x-masar-admin-token", "").strip()
+    if not tok:
+        auth = lower.get("authorization", "")
+        if auth.lower().startswith("bearer adm_"):
+            tok = auth[7:].strip()
+    if tok and catalog_engine.verify_admin_token(tok, ADMIN_SIGNING_SECRET):
+        return True, False
+    header_pass = lower.get("x-masar-admin-passcode", "").strip()
+    if header_pass and _is_admin_passcode_configured(db):
+        return _verify_admin_passcode_rate_limited(client_ip, db, header_pass)
+    return False, False
+
+
+def _check_admin_auth(headers, db: dict, client_ip: str = "local") -> tuple:
+    if not _is_admin_passcode_configured(db):
+        return False, 403, {"error": "لم يتم إعداد كلمة مرور الأدمن بعد", "needsAdminSetup": True}
+    ok_adm, rate_limited = _is_request_admin_authenticated(headers, db, client_ip)
+    if rate_limited:
+        return False, 429, {"error": "محاولات كثيرة خاطئة — حاول مرة أخرى بعد دقائق.", "adminLocked": True}
+    if not ok_adm:
+        return False, 401, {"error": "مطلوب تسجيل دخول الأدمن لتعديل الكتالوج المركزي", "adminLocked": True}
+    return True, 200, {}
+
+
+def _save_uploaded_base64_file(file_name: str, b64: str, save_now: bool = True) -> tuple:
+    """Validates and saves (or SHA-256 deduplicates) a base64 upload into FILES_DIR and DB['filesMeta']."""
+    clean_name = str(file_name or "file.pdf").strip()[:160]
+    b64_clean = str(b64 or "").strip()
+    if not b64_clean or len(b64_clean) > 36_000_000:
+        return False, "File must be between 1 byte and 25 MB"
+    try:
+        raw_bytes = base64.b64decode(b64_clean, validate=True)
+    except Exception:
+        return False, "Invalid file data"
+    if not raw_bytes or len(raw_bytes) > 25 * 1024 * 1024:
+        return False, "File must be between 1 byte and 25 MB"
+    ext = Path(clean_name).suffix.lower()[:12]
+    if not is_allowed_upload_filename(clean_name):
+        return False, f"نوع الملف غير مسموح به لأسباب أمنية ({ext or 'unknown'})"
+    if ext == ".pdf" and not raw_bytes.startswith(b"%PDF"):
+        return False, "محتوى الملف لا يطابق صيغة PDF"
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    with DB_LOCK:
+        for existing_meta in (DB.get("filesMeta") or {}).values():
+            if (
+                isinstance(existing_meta, dict)
+                and existing_meta.get("sha256") == digest
+                and existing_meta.get("originalName") == clean_name
+                and safe_resolve_stored_file(existing_meta.get("storedFileName") or "") is not None
+            ):
+                return True, dict(existing_meta)
+    mime_type = mimetypes.guess_type(f"file{ext}")[0] or "application/octet-stream"
+    fid = f"f_{secrets.token_hex(10)}"
+    stored = f"{fid}{ext}"
+    (FILES_DIR / stored).write_bytes(raw_bytes)
+    meta = {
+        "id": fid,
+        "originalName": clean_name,
+        "mimeType": mime_type,
+        "sizeBytes": len(raw_bytes),
+        "storedFileName": stored,
+        "sha256": digest,
+        "uploadedAt": iso_now(),
+    }
+    with DB_LOCK:
+        DB["filesMeta"][fid] = meta
+        if save_now:
+            save_db(DB)
+    return True, meta
 
 
 def is_allowed_upload_filename(file_name: str) -> bool:
@@ -268,8 +395,15 @@ def sanitize_url(raw: str) -> str:
     if not isinstance(raw, str):
         return ""
     u = raw.strip()
+    if catalog_engine.SAFE_LOCAL_FILE_URL_RE.match(u):
+        return u
     if u.startswith("http://") or u.startswith("https://"):
-        return u[:1024]
+        try:
+            parsed = urlparse(u)
+            if parsed.netloc and not parsed.username and not parsed.password:
+                return u[:1024]
+        except Exception:
+            return ""
     return ""
 
 
@@ -488,6 +622,7 @@ def default_db() -> dict:
             "maxAutoPdfMb": 25,
             "reviewInboxThreshold": "medium",
             "focusDuration": 25,
+            "adminPasscodeHash": "",
             "uiPrefs": default_ui_prefs(),
             "reminderRules": default_reminder_rules(),
             "freeSlots": [
@@ -511,6 +646,8 @@ def default_db() -> dict:
         "courseGrades": [],
         "reviewInbox": [],
         "whatsappChats": {},
+        "catalog": catalog_engine.default_catalog(),
+        "enrolledCourseIds": [],
         "filesMeta": {},
         "deletedIds": {},
         "cloudSyncedFileIds": [],
@@ -650,6 +787,8 @@ def normalize_db(data: dict) -> dict:
         "reviewInbox": data.get("reviewInbox") if isinstance(data.get("reviewInbox"), list) else [],
         "whatsappChats": normalize_whatsapp_chats(data.get("whatsappChats")),
         "studyNotes": normalize_study_notes(data.get("studyNotes")),
+        "catalog": catalog_engine.normalize_catalog(data.get("catalog")),
+        "enrolledCourseIds": catalog_engine.normalize_enrolled_course_ids(data.get("enrolledCourseIds")),
         "filesMeta": files_meta,
         "deletedIds": data.get("deletedIds") if isinstance(data.get("deletedIds"), dict) else {},
         "cloudSyncedFileIds": data.get("cloudSyncedFileIds") if isinstance(data.get("cloudSyncedFileIds"), list) else [],
@@ -3304,7 +3443,10 @@ class MasarHandler(BaseHTTPRequestHandler):
         ):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Masar-Session")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, X-Masar-Session, X-Masar-Admin-Token, X-Masar-Admin-Passcode",
+            )
 
     def do_OPTIONS(self):
         if not is_allowed_host(self.headers.get("Host", "")):
@@ -3322,6 +3464,7 @@ class MasarHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
@@ -3746,6 +3889,68 @@ if (!cfg.apiKey || !cfg.projectId) {{
             self._send_json({"ok": True, "activity": get_activity_state()})
             return
 
+        if p == "/api/catalog/meta":
+            with DB_LOCK:
+                cat = DB.get("catalog") or catalog_engine.default_catalog()
+                course_versions = {
+                    str(c.get("id")): int(c.get("version") or 1)
+                    for c in (cat.get("courses") or [])
+                    if isinstance(c, dict) and c.get("id")
+                }
+                self._send_json({
+                    "ok": True,
+                    "version": int(cat.get("version") or 1),
+                    "updatedAt": str(cat.get("updatedAt") or iso_now()),
+                    "courseCount": len(cat.get("courses") or []),
+                    "courseVersions": course_versions,
+                    "enrolledCourseIds": list(DB.get("enrolledCourseIds") or []),
+                })
+            return
+
+        if p == "/api/catalog":
+            qs = parse_qs(parsed.query)
+            auth = str(self.headers.get("Authorization") or "")
+            bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            hdr_tok = str(self.headers.get("X-Masar-Session") or "").strip()
+            qs_tok = (qs.get("token") or [""])[0].strip()
+            sess_tok = hdr_tok or qs_tok
+            with DB_LOCK:
+                expected_sync = str(DB["settings"].get("syncToken") or "")
+                sync_ok = bool(expected_sync and bearer and secrets.compare_digest(bearer, expected_sync))
+                sess_ok = bool(sess_tok and secrets.compare_digest(sess_tok, SESSION_TOKEN))
+                if not (sync_ok or sess_ok):
+                    self._send_json({"error": "رمز المزامنة أو الجلسة غير صحيح"}, 401)
+                    return
+                ids_raw = (qs.get("ids") or [""])[0].strip()
+            requested = {s.strip() for s in ids_raw.split(",") if s.strip()} if ids_raw else None
+            with DB_LOCK:
+                cat = DB.get("catalog") or catalog_engine.default_catalog()
+                courses = list(cat.get("courses") or [])
+                if requested is not None:
+                    courses = [c for c in courses if c.get("id") in requested]
+                self._send_json({
+                    "ok": True,
+                    "version": int(cat.get("version") or 1),
+                    "updatedAt": str(cat.get("updatedAt") or iso_now()),
+                    "courses": courses,
+                    "enrolledCourseIds": list(DB.get("enrolledCourseIds") or []),
+                })
+            return
+
+        if p == "/api/catalog/admin/status":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = dict(DB)
+            unlocked, _rl = _is_request_admin_authenticated(self.headers, db_snap, client_ip)
+            with DB_LOCK:
+                self._send_json({
+                    "ok": True,
+                    "hasPasscode": _is_admin_passcode_configured(DB),
+                    "envManaged": bool(_get_env_admin_passcode()),
+                    "unlocked": unlocked,
+                })
+            return
+
         if p == "/api/system/diagnostics":
             with DB_LOCK:
                 db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
@@ -4002,7 +4207,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         "img-src 'self' data: blob: https:; "
                         "media-src 'self' blob:; "
                         "font-src 'self' data:; "
-                        "frame-src 'self' https://drive.google.com https://docs.google.com https://*.sharepoint.com https://*.sharepoint-df.com; "
+                        "frame-src 'self' blob: https://drive.google.com https://docs.google.com https://*.sharepoint.com https://*.sharepoint-df.com; "
                         "object-src 'none'; "
                         "base-uri 'none'; "
                         "form-action 'self'; "
@@ -4157,6 +4362,355 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         notes_map.pop(old_k, None)
                 save_db(DB)
             self._send_json({"ok": True, "note": note})
+            return
+
+        # --- Admin-Curated Course Catalog & Offline Delta Sync ---
+        if p == "/api/catalog/delta":
+            loc_vers = body.get("courseVersions") if isinstance(body.get("courseVersions"), dict) else {}
+            with DB_LOCK:
+                cat = DB.get("catalog") or catalog_engine.default_catalog()
+                enrolled = (
+                    catalog_engine.normalize_enrolled_course_ids(body.get("enrolledCourseIds"))
+                    if isinstance(body.get("enrolledCourseIds"), list)
+                    else list(DB.get("enrolledCourseIds") or [])
+                )
+                delta = catalog_engine.compute_catalog_delta(loc_vers, cat, enrolled)
+                changed_set = set(delta["changedCourseIds"])
+                changed_courses = [c for c in (cat.get("courses") or []) if c.get("id") in changed_set]
+            self._send_json({"ok": True, **delta, "courses": changed_courses})
+            return
+
+        if p == "/api/catalog/enroll":
+            raw_ids = body.get("enrolledCourseIds") if isinstance(body.get("enrolledCourseIds"), list) else []
+            with DB_LOCK:
+                cat = DB.setdefault("catalog", catalog_engine.default_catalog())
+                stats = catalog_engine.merge_catalog_into_user_state(
+                    DB, cat, raw_ids, generate_blocks_fn=generate_task_study_blocks
+                )
+                save_db(DB)
+                self._send_json({
+                    "ok": True,
+                    "stats": stats,
+                    "enrolledCourseIds": list(DB.get("enrolledCourseIds") or []),
+                    "courses": DB.get("courses") or [],
+                    "tasksCount": len(DB.get("tasks") or []),
+                })
+            return
+
+        if p == "/api/catalog/admin/setup":
+            with DB_LOCK:
+                if _is_admin_passcode_configured(DB):
+                    self._send_json({"error": "تم تعيين كلمة مرور الأدمن مسبقاً — سجّل الدخول بها."}, 409)
+                    return
+                passcode = str(body.get("passcode") or "").strip()
+                if len(passcode) < 8 or len(passcode) > 64:
+                    self._send_json({"error": "يجب أن تكون كلمة المرور بين 8 و 64 حرفاً/رقماً"}, 400)
+                    return
+                DB["settings"]["adminPasscodeHash"] = catalog_engine.hash_admin_passcode(passcode)
+                DB["settings"]["updatedAt"] = iso_now()
+                save_db(DB)
+            tok = catalog_engine.sign_admin_token(ADMIN_SIGNING_SECRET)
+            self._send_json({"ok": True, "token": tok, "hasPasscode": True, "unlocked": True})
+            return
+
+        if p == "/api/catalog/admin/login":
+            with DB_LOCK:
+                configured = _is_admin_passcode_configured(DB)
+                if not configured:
+                    self._send_json({"error": "لم يتم إعداد كلمة مرور الأدمن بعد", "needsAdminSetup": True}, 400)
+                    return
+                db_snap = dict(DB)
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            passcode = str(body.get("passcode") or "").strip()
+            ok_pass, rate_limited = _verify_admin_passcode_rate_limited(client_ip, db_snap, passcode)
+            if rate_limited:
+                self._send_json({"error": "محاولات كثيرة خاطئة — حاول مرة أخرى بعد دقائق."}, 429)
+                return
+            if not ok_pass:
+                self._send_json({"error": "كلمة مرور الأدمن غير صحيحة"}, 401)
+                return
+            tok = catalog_engine.sign_admin_token(ADMIN_SIGNING_SECRET)
+            self._send_json({"ok": True, "token": tok, "unlocked": True})
+            return
+
+        if p == "/api/catalog/import-from-extension":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            auth = str(self.headers.get("Authorization") or "")
+            bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            sess_tok = str(self.headers.get("X-Masar-Session") or "").strip()
+            with DB_LOCK:
+                expected_sync = str(DB["settings"].get("syncToken") or "")
+                sync_ok = bool(expected_sync and bearer and secrets.compare_digest(bearer, expected_sync))
+                sess_ok = bool(sess_tok and secrets.compare_digest(sess_tok, SESSION_TOKEN))
+                if not (sync_ok or sess_ok):
+                    self._send_json({"error": "رمز المزامنة أو الجلسة غير صحيح"}, 401)
+                    return
+                db_snap = dict(DB)
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            raw_courses = body.get("courses") if isinstance(body.get("courses"), list) else []
+            if not raw_courses:
+                self._send_json({"error": "لا توجد مواد أو محاضرات للاستيراد"}, 400)
+                return
+            normalized_courses = []
+            rejected_uploads = []
+            for rc in raw_courses[:40]:
+                if not isinstance(rc, dict):
+                    continue
+                lecs_out = []
+                for rl in (rc.get("lectures") if isinstance(rc.get("lectures"), list) else [])[:120]:
+                    if not isinstance(rl, dict):
+                        continue
+                    files_out = []
+                    for rf in (rl.get("files") if isinstance(rl.get("files"), list) else [])[:10]:
+                        if not isinstance(rf, dict):
+                            continue
+                        fname = str(rf.get("name") or "").strip()[:160]
+                        if not fname:
+                            continue
+                        if rf.get("base64Data") and isinstance(rf.get("base64Data"), str):
+                            ok_up, up_res = _save_uploaded_base64_file(fname, rf["base64Data"], save_now=False)
+                            if ok_up:
+                                files_out.append({
+                                    "name": up_res["originalName"],
+                                    "url": f"/api/files/{up_res['id']}",
+                                    "sizeBytes": up_res["sizeBytes"],
+                                    "mimeType": up_res["mimeType"],
+                                })
+                            else:
+                                rejected_uploads.append({"name": fname, "reason": up_res})
+                            continue
+                        safe_u = sanitize_url(rf.get("url"))
+                        if safe_u:
+                            files_out.append({
+                                "name": fname,
+                                "url": safe_u,
+                                "sizeBytes": max(0, int(rf.get("sizeBytes") or 0)) if str(rf.get("sizeBytes") or "").isdigit() else 0,
+                                "mimeType": str(rf.get("mimeType") or "application/pdf").strip()[:100],
+                            })
+                    lecs_out.append({
+                        "title": str(rl.get("title") or "").strip()[:200],
+                        "folder": str(rl.get("folder") or "").strip()[:120],
+                        "notes": str(rl.get("notes") or "").strip()[:1000],
+                        "files": files_out,
+                    })
+                normalized_courses.append({
+                    "name": str(rc.get("name") or "").strip()[:120],
+                    "code": str(rc.get("code") or "").strip()[:24],
+                    "teamsChannel": str(rc.get("teamsChannel") or rc.get("name") or "").strip()[:120],
+                    "lectures": lecs_out,
+                })
+            with DB_LOCK:
+                cat = DB.setdefault("catalog", catalog_engine.default_catalog())
+                stats = catalog_engine.import_extension_courses_to_catalog(cat, normalized_courses)
+                save_db(DB)
+                self._send_json({
+                    "ok": True,
+                    "stats": stats,
+                    "rejectedUploads": rejected_uploads,
+                    "catalogVersion": int(cat.get("version") or 1),
+                })
+            return
+
+        if p == "/api/catalog/courses":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = dict(DB)
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            with DB_LOCK:
+                name = str(body.get("name") or "").strip()[:120]
+                if not name:
+                    self._send_json({"error": "اسم المادة مطلوب"}, 400)
+                    return
+                now = iso_now()
+                cat = DB.setdefault("catalog", catalog_engine.default_catalog())
+                courses = cat.setdefault("courses", [])
+                existing_id = str(body.get("id") or "").strip()
+                existing = next((c for c in courses if c.get("id") == existing_id), None) if existing_id else None
+                if existing is not None:
+                    existing["name"] = name
+                    if "code" in body:
+                        existing["code"] = str(body.get("code") or "").strip().upper()[:24]
+                    if "instructor" in body:
+                        existing["instructor"] = str(body.get("instructor") or "").strip()[:120]
+                    if "department" in body:
+                        existing["department"] = str(body.get("department") or "").strip()[:120]
+                    if "scheduleSummary" in body:
+                        existing["scheduleSummary"] = str(body.get("scheduleSummary") or "").strip()[:240]
+                    if "color" in body:
+                        existing["color"] = sanitize_hex_color(body.get("color"), existing.get("color") or "#7751ce")
+                    if "teamsChannel" in body:
+                        existing["teamsChannel"] = str(body.get("teamsChannel") or "").strip()[:120]
+                    if "whatsappGroup" in body:
+                        existing["whatsappGroup"] = str(body.get("whatsappGroup") or "").strip()[:120]
+                    existing["version"] = int(existing.get("version") or 1) + 1
+                    existing["updatedAt"] = now
+                    cat["version"] = int(cat.get("version") or 1) + 1
+                    cat["updatedAt"] = now
+                    save_db(DB)
+                    self._send_json({"ok": True, "course": existing, "catalogVersion": cat["version"]})
+                    return
+                code = str(body.get("code") or "").strip().upper()[:24]
+                clean_slug = re.sub(r"[^a-z0-9]+", "", code.lower())
+                cid = f"cat_{clean_slug}_{secrets.token_hex(2)}" if clean_slug else safe_id("cat")
+                idx = len(courses)
+                course = {
+                    "id": cid,
+                    "code": code or f"CRS{100 + idx}",
+                    "name": name,
+                    "instructor": str(body.get("instructor") or "").strip()[:120],
+                    "department": str(body.get("department") or "الكتالوج المركزي").strip()[:120],
+                    "color": sanitize_hex_color(body.get("color"), catalog_engine.COURSE_COLORS[idx % len(catalog_engine.COURSE_COLORS)]),
+                    "icon": str(body.get("icon") or catalog_engine.COURSE_ICONS[idx % len(catalog_engine.COURSE_ICONS)]).strip()[:40],
+                    "teamsChannel": str(body.get("teamsChannel") or "").strip()[:120],
+                    "whatsappGroup": str(body.get("whatsappGroup") or "").strip()[:120],
+                    "scheduleSummary": str(body.get("scheduleSummary") or "").strip()[:240],
+                    "version": 1,
+                    "updatedAt": now,
+                    "lectures": [],
+                    "schedule": [],
+                }
+                courses.append(course)
+                cat["version"] = int(cat.get("version") or 1) + 1
+                cat["updatedAt"] = now
+                save_db(DB)
+                self._send_json({"ok": True, "course": course, "catalogVersion": cat["version"]})
+            return
+
+        if p.startswith("/api/catalog/courses/") and p.endswith("/delete"):
+            cid = p[len("/api/catalog/courses/"):-len("/delete")].strip("/")
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = dict(DB)
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            with DB_LOCK:
+                cat = DB.setdefault("catalog", catalog_engine.default_catalog())
+                before = len(cat.get("courses") or [])
+                cat["courses"] = [c for c in (cat.get("courses") or []) if c.get("id") != cid]
+                if len(cat["courses"]) == before:
+                    self._send_json({"error": "المادة غير موجودة في الكتالوج"}, 404)
+                    return
+                DB["enrolledCourseIds"] = [x for x in (DB.get("enrolledCourseIds") or []) if x != cid]
+                cat["version"] = int(cat.get("version") or 1) + 1
+                cat["updatedAt"] = iso_now()
+                save_db(DB)
+                self._send_json({"ok": True, "catalogVersion": cat["version"]})
+            return
+
+        if p.startswith("/api/catalog/courses/") and p.endswith("/materials"):
+            cid = p[len("/api/catalog/courses/"):-len("/materials")].strip("/")
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = dict(DB)
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            with DB_LOCK:
+                cat = DB.setdefault("catalog", catalog_engine.default_catalog())
+                course = next((c for c in (cat.get("courses") or []) if c.get("id") == cid), None)
+                if course is None:
+                    self._send_json({"error": "المادة غير موجودة في الكتالوج"}, 404)
+                    return
+                course_code_hint = str(course.get("code") or "Lecture")
+                course_lec_count = len(course.get("lectures") or [])
+            kind = str(body.get("kind") or "lecture").strip().lower()
+            title = str(body.get("title") or "").strip()[:200]
+            if not title:
+                self._send_json({"error": "العنوان مطلوب"}, 400)
+                return
+            now = iso_now()
+            if kind in ("schedule", "exam", "quiz", "assignment", "project"):
+                raw_type = str(body.get("type") or "").strip().lower()
+                if raw_type in ("exam", "quiz", "project", "announcement", "assignment"):
+                    item_type = raw_type
+                elif kind in ("exam", "quiz", "project"):
+                    item_type = kind
+                else:
+                    item_type = "assignment"
+                raw_prio = str(body.get("priority") or "").strip().lower()
+                prio = raw_prio if raw_prio in ("low", "medium", "high") else ("high" if item_type == "exam" else "medium")
+                sched = {
+                    "id": safe_id("cat_sch"),
+                    "title": title,
+                    "type": item_type,
+                    "dueAt": str(body.get("dueAt") or "").strip()[:60],
+                    "location": str(body.get("location") or "").strip()[:200],
+                    "notes": str(body.get("notes") or "").strip()[:2000],
+                    "priority": prio,
+                    "updatedAt": now,
+                }
+                with DB_LOCK:
+                    cat = DB.setdefault("catalog", catalog_engine.default_catalog())
+                    course = next((c for c in (cat.get("courses") or []) if c.get("id") == cid), None)
+                    if course is None:
+                        self._send_json({"error": "المادة غير موجودة في الكتالوج"}, 404)
+                        return
+                    course.setdefault("schedule", []).append(sched)
+                    course["version"] = int(course.get("version") or 1) + 1
+                    course["updatedAt"] = now
+                    cat["version"] = int(cat.get("version") or 1) + 1
+                    cat["updatedAt"] = now
+                    save_db(DB)
+                    self._send_json({"ok": True, "scheduleItem": sched, "course": course, "catalogVersion": cat["version"]})
+                return
+
+            files_list = []
+            if body.get("pdfBase64") and body.get("pdfFileName"):
+                ok_up, up_res = _save_uploaded_base64_file(str(body.get("pdfFileName")), str(body.get("pdfBase64")))
+                if not ok_up:
+                    self._send_json({"error": up_res}, 400)
+                    return
+                files_list.append({
+                    "id": up_res["id"],
+                    "name": up_res["originalName"],
+                    "url": f"/api/files/{up_res['id']}",
+                    "mimeType": up_res["mimeType"],
+                    "sizeBytes": up_res["sizeBytes"],
+                    "addedAt": now,
+                })
+            elif body.get("pdfUrl"):
+                clean_u = sanitize_url(body.get("pdfUrl"))
+                if clean_u:
+                    raw_sz = body.get("sizeBytes")
+                    files_list.append({
+                        "id": safe_id("cat_pdf"),
+                        "name": str(body.get("pdfFileName") or f"{course_code_hint}_{course_lec_count + 1}.pdf").strip()[:160],
+                        "url": clean_u,
+                        "mimeType": "application/pdf",
+                        "sizeBytes": max(0, int(raw_sz)) if str(raw_sz or "").isdigit() else 0,
+                        "addedAt": now,
+                    })
+            with DB_LOCK:
+                cat = DB.setdefault("catalog", catalog_engine.default_catalog())
+                course = next((c for c in (cat.get("courses") or []) if c.get("id") == cid), None)
+                if course is None:
+                    self._send_json({"error": "المادة غير موجودة في الكتالوج"}, 404)
+                    return
+                lecs = course.setdefault("lectures", [])
+                lecture = {
+                    "id": safe_id("cat_lec"),
+                    "number": len(lecs) + 1,
+                    "title": title,
+                    "notes": str(body.get("notes") or "").strip()[:2000],
+                    "files": files_list,
+                    "updatedAt": now,
+                }
+                lecs.append(lecture)
+                course["version"] = int(course.get("version") or 1) + 1
+                course["updatedAt"] = now
+                cat["version"] = int(cat.get("version") or 1) + 1
+                cat["updatedAt"] = now
+                save_db(DB)
+                self._send_json({"ok": True, "lecture": lecture, "course": course, "catalogVersion": cat["version"]})
             return
 
         # --- Auto-Sync Extension Ingest, Token Rotation & Folder Open ---
@@ -4874,40 +5428,14 @@ if (!cfg.apiKey || !cfg.projectId) {{
 
         # --- Local File Upload & Open ---
         if p == "/api/files/upload":
-            file_name = str(body.get("fileName") or "file.pdf").strip()[:160]
-            mime_type = str(body.get("mimeType") or mimetypes.guess_type(file_name)[0] or "application/octet-stream")[:100]
-            b64 = str(body.get("base64Data") or "")
-            try:
-                raw_bytes = base64.b64decode(b64)
-            except Exception:
-                self._send_json({"error": "Invalid file data"}, 400)
+            ok_up, up_res = _save_uploaded_base64_file(
+                str(body.get("fileName") or "file.pdf"),
+                str(body.get("base64Data") or ""),
+            )
+            if not ok_up:
+                self._send_json({"error": up_res}, 400)
                 return
-            if not raw_bytes or len(raw_bytes) > 25 * 1024 * 1024:
-                self._send_json({"error": "File must be between 1 byte and 25 MB"}, 400)
-                return
-            ext = Path(file_name).suffix.lower()[:12]
-            if not is_allowed_upload_filename(file_name):
-                self._send_json({"error": f"نوع الملف غير مسموح به لأسباب أمنية ({ext or 'unknown'})"}, 400)
-                return
-            if ext == ".pdf" and not raw_bytes.startswith(b"%PDF"):
-                self._send_json({"error": "محتوى الملف لا يطابق صيغة PDF"}, 400)
-                return
-            mime_type = mimetypes.guess_type(f"file{ext}")[0] or "application/octet-stream"
-            fid = f"f_{secrets.token_hex(10)}"
-            stored = f"{fid}{ext}"
-            (FILES_DIR / stored).write_bytes(raw_bytes)
-            meta = {
-                "id": fid,
-                "originalName": file_name,
-                "mimeType": mime_type,
-                "sizeBytes": len(raw_bytes),
-                "storedFileName": stored,
-                "uploadedAt": iso_now(),
-            }
-            with DB_LOCK:
-                DB["filesMeta"][fid] = meta
-                save_db(DB)
-            self._send_json({"ok": True, "fileId": fid, "url": f"/api/files/{fid}", "meta": meta})
+            self._send_json({"ok": True, "fileId": up_res["id"], "url": f"/api/files/{up_res['id']}", "meta": up_res})
             return
 
         if p.startswith("/api/files/open/"):
@@ -4960,8 +5488,10 @@ if (!cfg.apiKey || !cfg.projectId) {{
             with DB_LOCK:
                 restored = normalize_db(incoming)
                 # Preserve existing secrets when importing a redacted backup
-                for sk in ("geminiApiKey", "telegramBotToken", "firebaseRefreshToken", "syncToken"):
-                    if not str(restored["settings"].get(sk) or "").strip():
+                for sk in ("geminiApiKey", "telegramBotToken", "firebaseRefreshToken", "syncToken", "adminPasscodeHash"):
+                    if sk == "adminPasscodeHash" and str(DB["settings"].get(sk) or "").strip():
+                        restored["settings"][sk] = DB["settings"].get(sk, "")
+                    elif not str(restored["settings"].get(sk) or "").strip():
                         restored["settings"][sk] = DB["settings"].get(sk, "")
                 # Sanitize imported filesMeta storedFileName against path traversal
                 safe_fm = {}

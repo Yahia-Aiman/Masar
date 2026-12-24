@@ -1,0 +1,1992 @@
+/**
+ * Masar Course Catalog, Offline Delta Sync, Admin Curated Mode & Mobile Local PDF Upload
+ * Works identically on Desktop (/) and Mobile PWA (/mobile/) using the Glass-Dock design language.
+ */
+(function () {
+  'use strict';
+
+  const LS_MOBILE_STATE = 'masar.pwa.state.v3';
+  const isMobileApp = () => location.pathname.startsWith('/mobile') || Boolean(document.querySelector('script[src*="mobile-app.js"]'));
+
+  const state = {
+    tab: 'picker', // 'picker' | 'offline' | 'admin'
+    catalog: { version: 1, updatedAt: '', courses: [] },
+    enrolledIds: new Set(),
+    hasSavedEnrollment: false,
+    cachedFileIds: new Set(),
+    offlineFiles: [],
+    search: '',
+    syncing: false,
+    lastSyncAt: '',
+    lastSyncMsg: '',
+    adminSelectedCourseId: '',
+    busyAction: false,
+    previewObjectUrl: '',
+    // Admin auth state held strictly in memory (never persisted to localStorage/sessionStorage)
+    adminToken: '',
+    adminStatus: { checked: false, hasPasscode: false, envManaged: false, unlocked: false },
+    adminError: '',
+    deferredInstallPrompt: null,
+  };
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function getSessionToken() {
+    const m = document.querySelector('meta[name="masar-token"]');
+    return m ? String(m.getAttribute('content') || '').trim() : '';
+  }
+
+  function apiHeaders(extra) {
+    const h = { 'Content-Type': 'application/json', ...(extra || {}) };
+    const tok = getSessionToken();
+    if (tok) h['X-Masar-Session'] = tok;
+    if (state.adminToken) h['X-Masar-Admin-Token'] = state.adminToken;
+    return h;
+  }
+
+  const SAFE_LOCAL_FILE_RE = /^\/api\/files\/f_[a-f0-9]{12,24}$/;
+  const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+  function sanitizeSafeUrl(raw) {
+    const u = String(raw || '').trim();
+    if (!u) return '';
+    if (SAFE_LOCAL_FILE_RE.test(u)) return u;
+    try {
+      const parsed = new URL(u);
+      if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) return u.slice(0, 1200);
+    } catch {}
+    return '';
+  }
+
+  function sanitizeHexColor(raw, fallback) {
+    const c = String(raw || '').trim();
+    return HEX_COLOR_RE.test(c) ? c : (fallback || '#7751ce');
+  }
+
+  async function inspectSafeBlob(blob) {
+    if (!blob || typeof blob.arrayBuffer !== 'function') return { safeKind: 'other', mimeType: 'application/octet-stream', safeBlob: blob };
+    const buf = await blob.arrayBuffer();
+    const u8 = new Uint8Array(buf);
+    if (u8.length >= 4 && u8[0] === 0x25 && u8[1] === 0x50 && u8[2] === 0x44 && u8[3] === 0x46) {
+      return { safeKind: 'pdf', mimeType: 'application/pdf', safeBlob: new Blob([buf], { type: 'application/pdf' }) };
+    }
+    if (u8.length >= 8 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) {
+      return { safeKind: 'image', mimeType: 'image/png', safeBlob: new Blob([buf], { type: 'image/png' }) };
+    }
+    if (u8.length >= 3 && u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff) {
+      return { safeKind: 'image', mimeType: 'image/jpeg', safeBlob: new Blob([buf], { type: 'image/jpeg' }) };
+    }
+    if (u8.length >= 6 && u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) {
+      return { safeKind: 'image', mimeType: 'image/gif', safeBlob: new Blob([buf], { type: 'image/gif' }) };
+    }
+    if (u8.length >= 12 && u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 && u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50) {
+      return { safeKind: 'image', mimeType: 'image/webp', safeBlob: new Blob([buf], { type: 'image/webp' }) };
+    }
+    return { safeKind: 'other', mimeType: 'application/octet-stream', safeBlob: new Blob([buf], { type: 'application/octet-stream' }) };
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = String(msg || '');
+    el.classList.add('show');
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.remove('show'), 3200);
+  }
+
+  function injectStyles() {
+    if (document.getElementById('masar-catalog-styles')) return;
+    const style = document.createElement('style');
+    style.id = 'masar-catalog-styles';
+    style.textContent = `
+      .msr-cat-trigger {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 36px;
+        padding: 0 12px;
+        border-radius: 999px;
+        border: 1px solid var(--line, rgba(255,255,255,.12));
+        background: var(--glass, rgba(255,255,255,.06));
+        color: var(--text, #f4f4f8);
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background .18s ease, border-color .18s ease, transform .15s ease;
+        position: relative;
+        white-space: nowrap;
+      }
+      .msr-cat-trigger:hover {
+        background: rgba(119, 81, 206, .22);
+        border-color: rgba(167, 139, 250, .48);
+      }
+      .msr-cat-trigger svg {
+        width: 16px;
+        height: 16px;
+        flex-shrink: 0;
+      }
+      .msr-cat-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #22c55e;
+        flex-shrink: 0;
+      }
+      .msr-cat-dot.offline { background: #f59e0b; }
+      @media (max-width: 710px) {
+        .msr-cat-trigger {
+          padding: 0 9px;
+          height: 34px;
+          font-size: 12px;
+        }
+        .msr-cat-trigger .msr-cat-lbl { display: none; }
+      }
+
+      #masarCatalogDialog, #masarPdfPreviewDialog {
+        width: min(860px, 94vw);
+        max-width: 94vw;
+        max-height: 88vh;
+        margin: auto;
+        padding: 0;
+        border: 1px solid rgba(255,255,255,.14);
+        border-radius: 22px;
+        background: #13131d;
+        color: #f3f4f8;
+        box-shadow: 0 28px 80px rgba(0,0,0,.62);
+        overflow: hidden;
+        direction: rtl;
+        font-family: inherit;
+      }
+      #masarCatalogDialog::backdrop, #masarPdfPreviewDialog::backdrop {
+        background: rgba(5, 6, 12, .72);
+        backdrop-filter: blur(8px);
+      }
+      .mc-wrap {
+        display: flex;
+        flex-direction: column;
+        max-height: 88vh;
+      }
+      .mc-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 18px 22px 14px;
+        border-bottom: 1px solid rgba(255,255,255,.08);
+        background: linear-gradient(180deg, rgba(119,81,206,.16), rgba(19,19,29,0));
+      }
+      .mc-title-col h3 {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .mc-sub {
+        margin: 4px 0 0;
+        font-size: 12.5px;
+        color: rgba(243,244,248,.66);
+      }
+      .mc-close {
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        border: 1px solid rgba(255,255,255,.12);
+        background: rgba(255,255,255,.05);
+        color: #f3f4f8;
+        font-size: 18px;
+        cursor: pointer;
+        display: grid;
+        place-items: center;
+        flex-shrink: 0;
+      }
+      .mc-close:hover { background: rgba(255,255,255,.12); }
+
+      .mc-tabs {
+        display: flex;
+        gap: 6px;
+        padding: 12px 22px 0;
+        border-bottom: 1px solid rgba(255,255,255,.08);
+        overflow-x: auto;
+      }
+      .mc-tab {
+        padding: 9px 14px 11px;
+        border: none;
+        border-bottom: 2px solid transparent;
+        background: transparent;
+        color: rgba(243,244,248,.68);
+        font: inherit;
+        font-size: 13.5px;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .mc-tab.active {
+        color: #fff;
+        border-bottom-color: #8b5cf6;
+      }
+
+      .mc-body {
+        padding: 18px 22px 22px;
+        overflow-y: auto;
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .mc-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .mc-input, .mc-select, .mc-textarea {
+        width: 100%;
+        padding: 10px 12px;
+        border-radius: 12px;
+        border: 1px solid rgba(255,255,255,.12);
+        background: rgba(255,255,255,.05);
+        color: #f3f4f8;
+        font: inherit;
+        font-size: 13.5px;
+        box-sizing: border-box;
+      }
+      .mc-input:focus, .mc-select:focus, .mc-textarea:focus {
+        outline: none;
+        border-color: #8b5cf6;
+      }
+      .mc-select option { background: #171724; color: #fff; }
+      .mc-search { max-width: 290px; }
+
+      .mc-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 9px 14px;
+        border-radius: 12px;
+        border: 1px solid rgba(255,255,255,.12);
+        background: rgba(255,255,255,.06);
+        color: #f3f4f8;
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background .15s ease, opacity .15s ease;
+      }
+      .mc-btn:hover { background: rgba(255,255,255,.12); }
+      .mc-btn.primary {
+        background: linear-gradient(135deg, #7751ce, #5b38b5);
+        border-color: rgba(167,139,250,.4);
+        color: #fff;
+      }
+      .mc-btn.primary:hover { filter: brightness(1.08); }
+      .mc-btn.success {
+        background: rgba(16, 185, 129, .18);
+        border-color: rgba(16, 185, 129, .4);
+        color: #6ee7b7;
+      }
+      .mc-btn.danger {
+        background: rgba(239, 68, 68, .15);
+        border-color: rgba(239, 68, 68, .35);
+        color: #fca5a5;
+      }
+      .mc-btn:disabled { opacity: .55; cursor: not-allowed; }
+
+      .mc-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+        gap: 12px;
+      }
+      .mc-card {
+        border: 1px solid rgba(255,255,255,.1);
+        border-radius: 16px;
+        background: rgba(255,255,255,.035);
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        position: relative;
+        transition: border-color .18s ease, background .18s ease;
+      }
+      .mc-card.enrolled {
+        border-color: rgba(139, 92, 246, .55);
+        background: rgba(119, 81, 206, .11);
+      }
+      .mc-card-top {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .mc-code {
+        display: inline-block;
+        font-size: 11.5px;
+        font-weight: 700;
+        padding: 2px 8px;
+        border-radius: 8px;
+        background: rgba(255,255,255,.08);
+        color: #e2e8f0;
+        margin-bottom: 5px;
+      }
+      .mc-cname {
+        margin: 0;
+        font-size: 15.5px;
+        font-weight: 700;
+      }
+      .mc-meta {
+        font-size: 12px;
+        color: rgba(243,244,248,.68);
+        line-height: 1.5;
+      }
+      .mc-stats {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        font-size: 11.5px;
+        color: rgba(243,244,248,.82);
+      }
+      .mc-stat {
+        padding: 3px 8px;
+        border-radius: 8px;
+        background: rgba(255,255,255,.06);
+      }
+      .mc-check-lbl {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+        user-select: none;
+      }
+      .mc-check-lbl input {
+        width: 17px;
+        height: 17px;
+        accent-color: #8b5cf6;
+        cursor: pointer;
+      }
+
+      .mc-section {
+        border: 1px solid rgba(255,255,255,.09);
+        border-radius: 16px;
+        background: rgba(255,255,255,.03);
+        padding: 15px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .mc-section h4 {
+        margin: 0;
+        font-size: 14.5px;
+        font-weight: 700;
+      }
+      .mc-form-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+        gap: 10px;
+      }
+      .mc-field label {
+        display: block;
+        font-size: 12px;
+        color: rgba(243,244,248,.72);
+        margin-bottom: 5px;
+      }
+
+      .mc-file-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 10px 12px;
+        border-radius: 12px;
+        border: 1px solid rgba(255,255,255,.08);
+        background: rgba(255,255,255,.035);
+      }
+      .mc-file-info {
+        min-width: 0;
+        flex: 1;
+      }
+      .mc-file-name {
+        font-size: 13.5px;
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .mc-file-sub {
+        font-size: 11.5px;
+        color: rgba(243,244,248,.62);
+        margin-top: 2px;
+      }
+      .mc-row-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .mc-status-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 10px 14px;
+        border-radius: 12px;
+        background: rgba(119, 81, 206, .12);
+        border: 1px solid rgba(139, 92, 246, .25);
+        font-size: 12.5px;
+      }
+      .mc-footer {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 14px 22px;
+        border-top: 1px solid rgba(255,255,255,.08);
+        background: rgba(255,255,255,.02);
+      }
+      .mc-preview-frame {
+        width: 100%;
+        height: 68vh;
+        border: none;
+        background: #0c0c14;
+        border-radius: 12px;
+      }
+      .mc-preview-img {
+        max-width: 100%;
+        max-height: 68vh;
+        margin: auto;
+        display: block;
+        border-radius: 12px;
+      }
+      .mc-onboard-banner {
+        margin: 0 0 14px;
+        padding: 14px 16px;
+        border-radius: 18px;
+        border: 1px solid rgba(139, 92, 246, .38);
+        background: linear-gradient(135deg, rgba(119, 81, 206, .22), rgba(19, 19, 29, .86));
+        color: #f3f4f8;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        direction: rtl;
+      }
+      .mc-onboard-banner strong { display: block; font-size: 14.5px; margin-bottom: 3px; }
+      .mc-onboard-banner span { font-size: 12.5px; color: rgba(243,244,248,.76); }
+      .mc-lock-box {
+        max-width: 440px;
+        margin: 12px auto;
+        padding: 20px;
+        border-radius: 18px;
+        border: 1px solid rgba(139, 92, 246, .3);
+        background: rgba(119, 81, 206, .09);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .mc-lock-box h4 { margin: 0; font-size: 16px; }
+      .mc-err-msg {
+        padding: 8px 12px;
+        border-radius: 10px;
+        background: rgba(239, 68, 68, .15);
+        border: 1px solid rgba(239, 68, 68, .35);
+        color: #fca5a5;
+        font-size: 12.5px;
+      }
+      @media (max-width: 640px) {
+        #masarCatalogDialog, #masarPdfPreviewDialog {
+          width: 96vw;
+          max-height: 92vh;
+          border-radius: 18px;
+        }
+        .mc-head, .mc-body, .mc-footer { padding-left: 14px; padding-right: 14px; }
+        .mc-tabs { padding-left: 12px; padding-right: 12px; gap: 4px; }
+        .mc-tab { padding: 8px 9px 10px; font-size: 12.5px; }
+        .mc-grid { grid-template-columns: 1fr; }
+        .mc-file-row { flex-direction: column; align-items: stretch; }
+        .mc-row-actions { justify-content: flex-end; }
+      }
+    `;
+    document.head.appendChild(style);
+  }
+
+  // Non-destructive client-side merge into Mobile PWA localStorage state
+  function mergeCatalogIntoMobileLocalStorage(courses, enrolledIds) {
+    if (!isMobileApp()) return { added: 0 };
+    try {
+      const raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null');
+      if (!raw || typeof raw !== 'object') return { added: 0 };
+      raw.courses = Array.isArray(raw.courses) ? raw.courses : [];
+      raw.tasks = Array.isArray(raw.tasks) ? raw.tasks : [];
+      const semId = raw.settings?.activeSemesterId || raw.semesters?.[0]?.id || 'sem_current';
+      const now = new Date().toISOString();
+      const enrolledSet = new Set(enrolledIds);
+      let added = 0;
+
+      for (const cat of courses) {
+        if (!enrolledSet.has(cat.id)) continue;
+        let crs = raw.courses.find(
+          (c) =>
+            c.catalogCourseId === cat.id ||
+            (cat.code && c.code && String(c.code).toLowerCase() === String(cat.code).toLowerCase()) ||
+            String(c.name || '').trim().toLowerCase() === String(cat.name || '').trim().toLowerCase()
+        );
+        if (!crs) {
+          crs = {
+            id: `crs_cat_${cat.id}`,
+            semesterId: semId,
+            name: cat.name,
+            code: cat.code || '',
+            color: cat.color || '#7751ce',
+            icon: cat.icon || 'code',
+            teamsChannel: cat.teamsChannel || '',
+            whatsappGroup: cat.whatsappGroup || '',
+            catalogCourseId: cat.id,
+            catalogVersion: cat.version || 1,
+            createdAt: now,
+            updatedAt: now,
+          };
+          raw.courses.push(crs);
+          added += 1;
+        } else {
+          crs.catalogCourseId = cat.id;
+          crs.catalogVersion = cat.version || 1;
+          crs.updatedAt = now;
+        }
+
+        for (const lec of cat.lectures || []) {
+          const atts = (lec.files || []).map((f) => ({
+            id: f.id,
+            name: f.name,
+            originalUrl: f.url,
+            mimeType: f.mimeType || 'application/pdf',
+            sizeBytes: f.sizeBytes || 0,
+          }));
+          const ex = raw.tasks.find((t) => t.catalogItemId === lec.id);
+          if (ex) {
+            ex.title = lec.title;
+            if (lec.notes && !ex.notes) ex.notes = lec.notes;
+            const urls = new Set((ex.attachments || []).map((a) => a.originalUrl || a.name));
+            ex.attachments = ex.attachments || [];
+            for (const a of atts) {
+              if (!urls.has(a.originalUrl || a.name)) ex.attachments.push(a);
+            }
+            ex.updatedAt = now;
+          } else {
+            raw.tasks.push({
+              id: `tsk_cat_${lec.id}`,
+              semesterId: crs.semesterId || semId,
+              courseId: crs.id,
+              title: lec.title,
+              author: cat.instructor || 'كتالوج مسار',
+              type: 'material',
+              status: 'todo',
+              priority: 'low',
+              dueAt: '',
+              location: '',
+              seatNumber: '',
+              reviewed: false,
+              notes: lec.notes || '',
+              originalMessage: '',
+              sourceType: 'catalog',
+              sourceName: `كتالوج ${cat.code || cat.name}`,
+              whatsappGroup: cat.whatsappGroup || '',
+              externalMessageId: `catalog:${lec.id}`,
+              catalogCourseId: cat.id,
+              catalogItemId: lec.id,
+              sources: [{ sourceType: 'catalog', sourceName: `كتالوج ${cat.code || cat.name}`, capturedAt: now }],
+              requirements: [],
+              attachments: atts,
+              studyBlocks: [],
+              estimatedMinutes: 60,
+              snoozedUntil: '',
+              sentReminderKeys: [],
+              completedAt: '',
+              createdAt: now,
+              updatedAt: now,
+            });
+            added += 1;
+          }
+        }
+
+        for (const item of cat.schedule || []) {
+          const ex = raw.tasks.find((t) => t.catalogItemId === item.id);
+          if (ex) {
+            ex.title = item.title;
+            if (item.dueAt) ex.dueAt = item.dueAt;
+            if (item.location) ex.location = item.location;
+            ex.updatedAt = now;
+          } else {
+            raw.tasks.push({
+              id: `tsk_cat_${item.id}`,
+              semesterId: crs.semesterId || semId,
+              courseId: crs.id,
+              title: item.title,
+              author: cat.instructor || 'كتالوج مسار',
+              type: item.type || 'assignment',
+              status: 'todo',
+              priority: item.priority || 'medium',
+              dueAt: item.dueAt || '',
+              location: item.location || '',
+              seatNumber: '',
+              reviewed: false,
+              notes: item.notes || '',
+              originalMessage: '',
+              sourceType: 'catalog',
+              sourceName: `كتالوج ${cat.code || cat.name}`,
+              whatsappGroup: cat.whatsappGroup || '',
+              externalMessageId: `catalog:${item.id}`,
+              catalogCourseId: cat.id,
+              catalogItemId: item.id,
+              sources: [{ sourceType: 'catalog', sourceName: `كتالوج ${cat.code || cat.name}`, capturedAt: now }],
+              requirements: [],
+              attachments: [],
+              studyBlocks: [],
+              estimatedMinutes: item.type === 'exam' ? 240 : 120,
+              snoozedUntil: '',
+              sentReminderKeys: [],
+              completedAt: '',
+              createdAt: now,
+              updatedAt: now,
+            });
+            added += 1;
+          }
+        }
+      }
+      localStorage.setItem(LS_MOBILE_STATE, JSON.stringify(raw));
+      return { added };
+    } catch {
+      return { added: 0 };
+    }
+  }
+
+  async function refreshOfflineFiles() {
+    if (!window.MasarIDB) return;
+    const files = await window.MasarIDB.listFiles();
+    state.offlineFiles = files;
+    state.cachedFileIds = new Set(files.map((f) => f.id));
+  }
+
+  async function loadCatalog(forceRemote = false) {
+    const IDB = window.MasarIDB;
+    // 1. Load instantly from IndexedDB cache (offline-first!)
+    if (IDB) {
+      const cached = await IDB.getKV('catalog_cache', null);
+      const savedEnrolled = await IDB.getKV('enrolled_course_ids', null);
+      const lastSync = await IDB.getKV('catalog_last_sync', '');
+      if (cached && Array.isArray(cached.courses)) {
+        state.catalog = cached;
+      }
+      if (Array.isArray(savedEnrolled)) {
+        state.enrolledIds = new Set(savedEnrolled);
+        state.hasSavedEnrollment = true;
+      }
+      if (lastSync) state.lastSyncAt = lastSync;
+    }
+    await refreshOfflineFiles();
+
+    // 2. Fetch fresh catalog from backend when online
+    if (!navigator.onLine && !forceRemote) return;
+    try {
+      const resp = await fetch('/api/catalog', { cache: 'no-cache', headers: apiHeaders() });
+      if (!resp.ok) {
+        if (isMobileApp()) await loadMobileFallbackCatalog(IDB);
+        return;
+      }
+      const data = await resp.json();
+      if (data && Array.isArray(data.courses)) {
+        state.catalog = {
+          version: Number(data.version) || 1,
+          updatedAt: data.updatedAt || new Date().toISOString(),
+          courses: data.courses,
+        };
+        if (!state.hasSavedEnrollment && state.enrolledIds.size === 0 && Array.isArray(data.enrolledCourseIds)) {
+          state.enrolledIds = new Set(data.enrolledCourseIds);
+        }
+        if (!state.adminSelectedCourseId && data.courses[0]) {
+          state.adminSelectedCourseId = data.courses[0].id;
+        }
+        state.lastSyncAt = new Date().toISOString();
+        if (IDB) {
+          await IDB.setKV('catalog_cache', state.catalog);
+          await IDB.setKV('catalog_last_sync', state.lastSyncAt);
+        }
+      }
+    } catch {
+      if (isMobileApp()) {
+        try { await loadMobileFallbackCatalog(IDB); } catch {}
+      }
+    }
+  }
+
+  function decodeFirestoreValue(val) {
+    if (!val || typeof val !== 'object') return null;
+    if ('stringValue' in val) return val.stringValue;
+    if ('integerValue' in val) return Number(val.integerValue);
+    if ('doubleValue' in val) return Number(val.doubleValue);
+    if ('booleanValue' in val) return Boolean(val.booleanValue);
+    if ('arrayValue' in val) return (val.arrayValue.values || []).map(decodeFirestoreValue);
+    if ('mapValue' in val) {
+      const out = {};
+      for (const [k, v] of Object.entries(val.mapValue.fields || {})) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        out[k] = decodeFirestoreValue(v);
+      }
+      return out;
+    }
+    return null;
+  }
+
+  async function loadMobileFallbackCatalog(IDB) {
+    // 1) Read synced catalog & enrolledCourseIds from localStorage (written by mobile-app.js Firestore sync)
+    try {
+      const raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null');
+      if (raw && typeof raw === 'object') {
+        if (raw.catalog && Array.isArray(raw.catalog.courses) && raw.catalog.courses.length >= (state.catalog.courses || []).length) {
+          state.catalog = {
+            version: Number(raw.catalog.version) || 1,
+            updatedAt: raw.catalog.updatedAt || new Date().toISOString(),
+            courses: raw.catalog.courses,
+          };
+        }
+        if (!state.hasSavedEnrollment && state.enrolledIds.size === 0 && Array.isArray(raw.enrolledCourseIds)) {
+          state.enrolledIds = new Set(raw.enrolledCourseIds);
+        }
+      }
+    } catch {}
+    // 2) Optionally read public Firestore REST catalog_courses if configured
+    const pid = window.MASAR_FIREBASE_CONFIG && window.MASAR_FIREBASE_CONFIG.projectId;
+    if (pid && navigator.onLine) {
+      try {
+        const fsResp = await fetch(
+          `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(pid)}/databases/(default)/documents/catalog_courses?pageSize=80`,
+          { cache: 'no-cache' }
+        );
+        if (fsResp.ok) {
+          const fsData = await fsResp.json();
+          const docs = Array.isArray(fsData.documents) ? fsData.documents : [];
+          if (docs.length > 0) {
+            const byId = new Map((state.catalog.courses || []).map((c) => [c.id, c]));
+            for (const d of docs) {
+              const fields = d && d.fields ? d.fields : null;
+              if (!fields) continue;
+              const obj = {};
+              for (const [k, v] of Object.entries(fields)) {
+                if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+                obj[k] = decodeFirestoreValue(v);
+              }
+              const docId = String(d.name || '').split('/').pop() || obj.id || '';
+              if (docId && obj.name) {
+                const prev = byId.get(docId);
+                if (!prev || (Number(obj.version) || 1) >= (Number(prev.version) || 1)) {
+                  byId.set(docId, {
+                    id: docId,
+                    code: String(obj.code || ''),
+                    name: String(obj.name || ''),
+                    instructor: String(obj.instructor || ''),
+                    department: String(obj.department || ''),
+                    color: sanitizeHexColor(obj.color, '#7751ce'),
+                    icon: String(obj.icon || 'book'),
+                    teamsChannel: String(obj.teamsChannel || ''),
+                    whatsappGroup: String(obj.whatsappGroup || ''),
+                    scheduleSummary: String(obj.scheduleSummary || ''),
+                    version: Number(obj.version) || 1,
+                    updatedAt: String(obj.updatedAt || new Date().toISOString()),
+                    lectures: (Array.isArray(obj.lectures) ? obj.lectures : []).map((l) => ({
+                      ...l,
+                      files: (Array.isArray(l && l.files) ? l.files : []).map((f) => ({
+                        ...f,
+                        url: sanitizeSafeUrl(f && f.url),
+                      })).filter((f) => Boolean(f.url)),
+                    })),
+                    schedule: Array.isArray(obj.schedule) ? obj.schedule : [],
+                  });
+                }
+              }
+            }
+            state.catalog = {
+              version: state.catalog.version || 1,
+              updatedAt: new Date().toISOString(),
+              courses: Array.from(byId.values()),
+            };
+          }
+        }
+      } catch {}
+    }
+    if (IDB && state.catalog && Array.isArray(state.catalog.courses)) {
+      await IDB.setKV('catalog_cache', state.catalog);
+    }
+  }
+
+  // Lightweight background delta check (runs on boot, online, and visibilitychange)
+  async function runAutoDeltaSync(silent = true) {
+    if (state.syncing) return;
+    updateTriggerDot();
+    if (!navigator.onLine) return;
+    const IDB = window.MasarIDB;
+    state.syncing = true;
+    try {
+      // Flush offline outbox first
+      if (IDB) {
+        const flushed = await IDB.flushOutbox(() => apiHeaders());
+        if (flushed.flushed > 0 && !silent) {
+          showToast(`تمت مزامنة ${flushed.flushed} تغييرات محفوظة أوفلاين`);
+        }
+      }
+      const metaResp = await fetch('/api/catalog/meta', { cache: 'no-cache', headers: apiHeaders() });
+      if (!metaResp.ok) return;
+      const meta = await metaResp.json();
+      const localVersions = (IDB && (await IDB.getKV('catalog_course_versions', {}))) || {};
+      const enrolledArr = Array.from(state.enrolledIds);
+      const effectiveEnrolled = enrolledArr.length > 0 ? enrolledArr : (meta.enrolledCourseIds || []);
+
+      const changedIds = [];
+      for (const cid of effectiveEnrolled) {
+        const remoteVer = Number(meta.courseVersions?.[cid] || 0);
+        const localVer = Number(localVersions[cid] || 0);
+        if (remoteVer > localVer) changedIds.push(cid);
+      }
+
+      if (changedIds.length > 0 || !state.catalog.courses.length) {
+        await loadCatalog(true);
+        if (changedIds.length > 0) {
+          if (isMobileApp()) {
+            mergeCatalogIntoMobileLocalStorage(state.catalog.courses, effectiveEnrolled);
+          }
+          const nextVersions = { ...localVersions };
+          for (const c of state.catalog.courses) {
+            if (effectiveEnrolled.includes(c.id)) nextVersions[c.id] = c.version;
+          }
+          if (IDB) await IDB.setKV('catalog_course_versions', nextVersions);
+          state.lastSyncMsg = `تم تحديث ${changedIds.length} مادة تلقائياً (الإصدار v${state.catalog.version})`;
+          if (!silent) showToast(state.lastSyncMsg);
+        }
+      }
+    } catch {
+      // Quietly remain offline-ready
+    } finally {
+      state.syncing = false;
+      updateTriggerDot();
+    }
+  }
+
+  async function cacheCoursePdfsOffline(coursesToCache) {
+    if (!window.MasarIDB) return { saved: 0, failed: 0 };
+    let saved = 0;
+    let failed = 0;
+    for (const c of coursesToCache) {
+      for (const lec of c.lectures || []) {
+        for (const f of lec.files || []) {
+          const safeUrl = sanitizeSafeUrl(f.url);
+          if (!safeUrl) continue;
+          try {
+            const sessTok = getSessionToken();
+            const isLocalFile = SAFE_LOCAL_FILE_RE.test(safeUrl);
+            const fetchOpts = isLocalFile && sessTok ? { headers: { 'X-Masar-Session': sessTok } } : undefined;
+            const resp = await fetch(safeUrl, fetchOpts);
+            if (!resp.ok) {
+              failed += 1;
+              continue;
+            }
+            const rawBlob = await resp.blob();
+            const inspected = await inspectSafeBlob(rawBlob);
+            if (inspected.safeKind === 'other') {
+              failed += 1;
+              continue;
+            }
+            await window.MasarIDB.putFileBlob({
+              id: f.id,
+              name: f.name,
+              mimeType: inspected.mimeType,
+              sizeBytes: inspected.safeBlob.size || f.sizeBytes || 0,
+              courseId: c.id,
+              courseName: `${c.code ? c.code + ' — ' : ''}${c.name}`,
+              source: 'catalog',
+              url: safeUrl,
+              blob: inspected.safeBlob,
+            });
+            saved += 1;
+          } catch {
+            failed += 1;
+          }
+        }
+      }
+    }
+    await refreshOfflineFiles();
+    return { saved, failed };
+  }
+
+  async function saveEnrollmentAndSync() {
+    if (state.busyAction) return;
+    state.busyAction = true;
+    renderDialog();
+    const enrolledArr = Array.from(state.enrolledIds);
+    const IDB = window.MasarIDB;
+    try {
+      if (IDB) {
+        await IDB.setKV('enrolled_course_ids', enrolledArr);
+        state.hasSavedEnrollment = true;
+        const nextVersions = {};
+        for (const c of state.catalog.courses) {
+          if (enrolledArr.includes(c.id)) nextVersions[c.id] = c.version;
+        }
+        await IDB.setKV('catalog_course_versions', nextVersions);
+      }
+
+      if (isMobileApp()) {
+        mergeCatalogIntoMobileLocalStorage(state.catalog.courses, enrolledArr);
+      }
+
+      let serverStats = null;
+      if (navigator.onLine) {
+        try {
+          const resp = await fetch('/api/catalog/enroll', {
+            method: 'POST',
+            headers: apiHeaders(),
+            body: JSON.stringify({ enrolledCourseIds: enrolledArr }),
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            serverStats = data.stats;
+          } else if (resp.status !== 404 && !isMobileApp() && IDB) {
+            await IDB.enqueueOutbox({
+              url: '/api/catalog/enroll',
+              method: 'POST',
+              body: { enrolledCourseIds: enrolledArr },
+            });
+          }
+        } catch {
+          if (!isMobileApp() && IDB) {
+            await IDB.enqueueOutbox({
+              url: '/api/catalog/enroll',
+              method: 'POST',
+              body: { enrolledCourseIds: enrolledArr },
+            });
+          }
+        }
+      } else if (IDB && !isMobileApp()) {
+        await IDB.enqueueOutbox({
+          url: '/api/catalog/enroll',
+          method: 'POST',
+          body: { enrolledCourseIds: enrolledArr },
+        });
+      }
+
+      // Automatically cache enrolled PDFs offline into IndexedDB when online
+      const selectedCourses = state.catalog.courses.filter((c) => enrolledArr.includes(c.id));
+      let cachedCount = 0;
+      if (navigator.onLine && selectedCourses.length > 0) {
+        const res = await cacheCoursePdfsOffline(selectedCourses);
+        cachedCount = res.saved;
+      }
+
+      const addedItems = serverStats ? serverStats.itemsAdded : 0;
+      const msg = cachedCount > 0
+        ? `تمت مزامنة ${enrolledArr.length} مواد وحفظ ${cachedCount} ملفات PDF أوفلاين`
+        : `تمت مزامنة ${enrolledArr.length} مواد بنجاح${addedItems ? ` (+${addedItems} عناصر جديدة)` : ''}`;
+      state.lastSyncMsg = msg;
+      showToast(msg);
+
+      // Refresh main Masar view cleanly if courses/tasks changed
+      const dlg = document.getElementById('masarCatalogDialog');
+      if (dlg && dlg.open) {
+        renderDialog();
+      }
+      window.dispatchEvent(new CustomEvent('masar:catalog-synced', { detail: { enrolledIds: enrolledArr } }));
+    } finally {
+      state.busyAction = false;
+      renderDialog();
+    }
+  }
+
+  function fileToBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || '');
+        const idx = res.indexOf(',');
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(reader.error || new Error('File read error'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function handleLocalFileUpload(fileInput, courseSelect, addAsTaskCheck) {
+    const file = fileInput?.files?.[0];
+    if (!file) {
+      showToast('اختر ملف PDF أو صورة أولاً');
+      return;
+    }
+    if (!window.MasarIDB) {
+      showToast('التخزين المحلي IndexedDB غير متاح في هذا المتصفح');
+      return;
+    }
+    state.busyAction = true;
+    renderDialog();
+    try {
+      const courseId = String(courseSelect?.value || '');
+      const courseObj = state.catalog.courses.find((c) => c.id === courseId);
+      const courseName = courseObj ? `${courseObj.code} — ${courseObj.name}` : 'ملفات شخصية';
+
+      const saved = await window.MasarIDB.putFileBlob({
+        name: file.name,
+        mimeType: file.type || (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream'),
+        sizeBytes: file.size,
+        courseId,
+        courseName,
+        source: 'upload',
+        blob: file,
+      });
+
+      // Optionally mirror to backend if online and <= 8MB
+      let serverFileUrl = '';
+      let serverFileId = '';
+      if (navigator.onLine && file.size <= 8 * 1024 * 1024) {
+        try {
+          const b64 = await fileToBase64(file);
+          const upResp = await fetch('/api/files/upload', {
+            method: 'POST',
+            headers: apiHeaders(),
+            body: JSON.stringify({ fileName: file.name, mimeType: saved.mimeType, base64Data: b64 }),
+          });
+          if (upResp.ok) {
+            const upData = await upResp.json();
+            serverFileUrl = upData.url || '';
+            serverFileId = upData.fileId || '';
+          }
+        } catch {}
+      }
+
+      // Optionally create a study material entry in user's planner
+      if (addAsTaskCheck && addAsTaskCheck.checked) {
+        const cleanTitle = file.name.replace(/\.[^.]+$/, '');
+        if (isMobileApp()) {
+          try {
+            const raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null');
+            if (raw && Array.isArray(raw.tasks)) {
+              const matchedCrs = (raw.courses || []).find((c) => c.catalogCourseId === courseId || c.id === courseId);
+              const now = new Date().toISOString();
+              raw.tasks.push({
+                id: `tsk_loc_${Date.now()}`,
+                semesterId: raw.settings?.activeSemesterId || 'sem_current',
+                courseId: matchedCrs ? matchedCrs.id : '',
+                title: cleanTitle,
+                author: 'ملف محلي (موبايل)',
+                type: 'material',
+                status: 'todo',
+                priority: 'low',
+                dueAt: '',
+                location: '',
+                seatNumber: '',
+                reviewed: false,
+                notes: `محفوظ أوفلاين على الجهاز (${formatBytes(file.size)})`,
+                originalMessage: '',
+                sourceType: 'mobile_upload',
+                sourceName: 'رفع محلي أوفلاين',
+                whatsappGroup: '',
+                externalMessageId: `idb:${saved.id}`,
+                sources: [{ sourceType: 'mobile_upload', sourceName: 'ملفاتي الأوفلاين', capturedAt: now }],
+                requirements: [],
+                attachments: [
+                  {
+                    id: saved.id,
+                    name: file.name,
+                    originalUrl: serverFileUrl,
+                    localFileId: serverFileId || saved.id,
+                    mimeType: saved.mimeType,
+                    sizeBytes: file.size,
+                  },
+                ],
+                studyBlocks: [],
+                estimatedMinutes: 45,
+                snoozedUntil: '',
+                sentReminderKeys: [],
+                completedAt: '',
+                createdAt: now,
+                updatedAt: now,
+              });
+              localStorage.setItem(LS_MOBILE_STATE, JSON.stringify(raw));
+              window.dispatchEvent(new CustomEvent('masar:catalog-synced', { detail: { localUpload: true } }));
+            }
+          } catch {}
+        } else if (navigator.onLine) {
+          try {
+            await fetch('/api/tasks', {
+              method: 'POST',
+              headers: apiHeaders(),
+              body: JSON.stringify({
+                courseId: courseId || '',
+                title: cleanTitle,
+                type: 'material',
+                notes: `ملف محفوظ أوفلاين (${formatBytes(file.size)})`,
+                sourceType: 'local_upload',
+                sourceName: 'ملفاتي الأوفلاين',
+                attachments: [
+                  {
+                    id: saved.id,
+                    name: file.name,
+                    originalUrl: serverFileUrl,
+                    localFileId: serverFileId || saved.id,
+                    mimeType: saved.mimeType,
+                    sizeBytes: file.size,
+                  },
+                ],
+              }),
+            });
+          } catch {}
+        }
+      }
+
+      if (fileInput) fileInput.value = '';
+      await refreshOfflineFiles();
+      showToast(`تم حفظ "${file.name}" أوفلاين على جهازك (${formatBytes(file.size)})`);
+    } catch (err) {
+      showToast(`تعذر حفظ الملف: ${err && err.message ? err.message : 'خطأ غير متوقع'}`);
+    } finally {
+      state.busyAction = false;
+      renderDialog();
+    }
+  }
+
+  async function openOfflineFilePreview(fileId) {
+    if (!window.MasarIDB) return;
+    const rec = await window.MasarIDB.getFileBlob(fileId);
+    if (!rec || !rec.blob) {
+      showToast('الملف غير موجود في الذاكرة المحلية');
+      return;
+    }
+    let dlg = document.getElementById('masarPdfPreviewDialog');
+    if (!dlg) {
+      dlg = document.createElement('dialog');
+      dlg.id = 'masarPdfPreviewDialog';
+      document.body.appendChild(dlg);
+      dlg.addEventListener('close', () => {
+        if (state.previewObjectUrl) {
+          URL.revokeObjectURL(state.previewObjectUrl);
+          state.previewObjectUrl = '';
+        }
+      });
+    }
+    if (state.previewObjectUrl) {
+      URL.revokeObjectURL(state.previewObjectUrl);
+    }
+    const inspected = await inspectSafeBlob(rec.blob);
+    const objUrl = URL.createObjectURL(inspected.safeBlob);
+    state.previewObjectUrl = objUrl;
+
+    dlg.innerHTML = `
+      <div class="mc-wrap">
+        <div class="mc-head">
+          <div class="mc-title-col">
+            <h3>${esc(rec.name)}</h3>
+            <p class="mc-sub">${esc(rec.courseName || 'ملف أوفلاين')} • ${formatBytes(rec.sizeBytes)} • يعمل بدون إنترنت</p>
+          </div>
+          <div class="mc-row-actions">
+            <a class="mc-btn success" href="${objUrl}" download="${esc(rec.name)}">تحميل</a>
+            <button type="button" class="mc-close" data-close-preview aria-label="إغلاق">×</button>
+          </div>
+        </div>
+        <div class="mc-body">
+          ${
+            inspected.safeKind === 'image'
+              ? `<img class="mc-preview-img" src="${objUrl}" alt="${esc(rec.name)}">`
+              : inspected.safeKind === 'pdf'
+                ? `<iframe class="mc-preview-frame" src="${objUrl}" title="${esc(rec.name)}"></iframe>`
+                : `<div class="mc-meta" style="padding:28px;text-align:center;">لا يمكن معاينة هذا النوع من الملفات داخل المتصفح لأسباب أمنية — اضغط «تحميل» لفتحه على جهازك.</div>`
+          }
+        </div>
+      </div>
+    `;
+    dlg.querySelector('[data-close-preview]')?.addEventListener('click', () => dlg.close());
+    dlg.showModal();
+  }
+
+  async function fetchAdminStatus() {
+    try {
+      const resp = await fetch('/api/catalog/admin/status', {
+        cache: 'no-cache',
+        headers: apiHeaders(),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        state.adminStatus = {
+          checked: true,
+          hasPasscode: Boolean(data.hasPasscode),
+          envManaged: Boolean(data.envManaged),
+          unlocked: Boolean(data.unlocked),
+        };
+      }
+    } catch {
+      state.adminStatus.checked = true;
+    }
+  }
+
+  async function handleAdminAuthSubmit(form, mode) {
+    const passcode = String(form.querySelector('[name="passcode"]')?.value || '').trim();
+    const minLen = mode === 'setup' ? 8 : 4;
+    if (passcode.length < minLen) {
+      state.adminError = mode === 'setup'
+        ? 'كلمة مرور الأدمن الجديدة يجب أن تكون 8 أحرف/أرقام على الأقل.'
+        : 'كلمة المرور يجب أن تكون 4 أحرف/أرقام على الأقل.';
+      renderDialog();
+      return;
+    }
+    state.busyAction = true;
+    state.adminError = '';
+    renderDialog();
+    try {
+      const endpoint = mode === 'setup' ? '/api/catalog/admin/setup' : '/api/catalog/admin/login';
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({ passcode }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        state.adminError = data.error || 'تعذر التحقق من كلمة المرور';
+        return;
+      }
+      state.adminToken = String(data.token || '');
+      state.adminStatus = {
+        checked: true,
+        hasPasscode: true,
+        envManaged: state.adminStatus.envManaged,
+        unlocked: true,
+      };
+      showToast(mode === 'setup' ? 'تم تعيين كلمة مرور الأدمن وتفعيل لوحة الإدارة ✓' : 'تم تسجيل دخول الأدمن بنجاح ✓');
+    } catch {
+      state.adminError = 'تعذر الاتصال بالخادم';
+    } finally {
+      state.busyAction = false;
+      renderDialog();
+    }
+  }
+
+  async function handleAdminAddCourse(form) {
+    const code = String(form.querySelector('[name="code"]')?.value || '').trim();
+    const name = String(form.querySelector('[name="name"]')?.value || '').trim();
+    const instructor = String(form.querySelector('[name="instructor"]')?.value || '').trim();
+    const scheduleSummary = String(form.querySelector('[name="scheduleSummary"]')?.value || '').trim();
+    const color = String(form.querySelector('[name="color"]')?.value || '#7751ce').trim();
+    if (!name) {
+      showToast('أدخل اسم المادة أولاً');
+      return;
+    }
+    state.busyAction = true;
+    renderDialog();
+    try {
+      const resp = await fetch('/api/catalog/courses', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({ code, name, instructor, scheduleSummary, color }),
+      });
+      const data = await resp.json();
+      if (resp.status === 401 || resp.status === 403) {
+        state.adminToken = '';
+        state.adminStatus.unlocked = false;
+        state.adminError = data.error || 'انتهت جلسة الأدمن — سجّل الدخول مجدداً.';
+        return;
+      }
+      if (!resp.ok) {
+        showToast(data.error || 'تعذر إضافة المادة');
+        return;
+      }
+      await loadCatalog(true);
+      if (data.course?.id) state.adminSelectedCourseId = data.course.id;
+      showToast(`تم نشر "${name}" في الكتالوج (الإصدار v${data.catalogVersion})`);
+    } catch {
+      showToast('تأكد من الاتصال بالخادم لنشر تحديثات الكتالوج');
+    } finally {
+      state.busyAction = false;
+      renderDialog();
+    }
+  }
+
+  async function handleAdminAddMaterial(form) {
+    const courseId = String(form.querySelector('[name="courseId"]')?.value || '').trim();
+    const kind = String(form.querySelector('[name="kind"]')?.value || 'lecture').trim();
+    const title = String(form.querySelector('[name="title"]')?.value || '').trim();
+    const dueAt = String(form.querySelector('[name="dueAt"]')?.value || '').trim();
+    const location = String(form.querySelector('[name="location"]')?.value || '').trim();
+    const pdfUrl = String(form.querySelector('[name="pdfUrl"]')?.value || '').trim();
+    const notes = String(form.querySelector('[name="notes"]')?.value || '').trim();
+    const pdfInput = form.querySelector('[name="pdfFile"]');
+    const pdfFile = pdfInput?.files?.[0] || null;
+
+    if (!courseId || !title) {
+      showToast('اختر المادة وأدخل عنوان المحاضرة أو الموعد');
+      return;
+    }
+    state.busyAction = true;
+    renderDialog();
+    try {
+      const payload = { kind, title, dueAt, location, notes };
+      if (kind === 'lecture' && pdfFile) {
+        payload.pdfFileName = pdfFile.name;
+        payload.pdfBase64 = await fileToBase64(pdfFile);
+      } else if (kind === 'lecture' && pdfUrl) {
+        payload.pdfUrl = pdfUrl;
+      }
+      payload.generateSamplePdf = false;
+      const resp = await fetch(`/api/catalog/courses/${encodeURIComponent(courseId)}/materials`, {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (resp.status === 401 || resp.status === 403) {
+        state.adminToken = '';
+        state.adminStatus.unlocked = false;
+        state.adminError = data.error || 'انتهت جلسة الأدمن — سجّل الدخول مجدداً.';
+        return;
+      }
+      if (!resp.ok) {
+        showToast(data.error || 'تعذر إضافة المحتوى');
+        return;
+      }
+      await loadCatalog(true);
+      showToast(`تمت الإضافة وتحديث الكتالوج إلى الإصدار v${data.catalogVersion}`);
+    } catch {
+      showToast('تعذر الاتصال بالخادم');
+    } finally {
+      state.busyAction = false;
+      renderDialog();
+    }
+  }
+
+  async function handleAdminDeleteCourse(courseId) {
+    state.busyAction = true;
+    renderDialog();
+    try {
+      const resp = await fetch(`/api/catalog/courses/${encodeURIComponent(courseId)}/delete`, {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({}),
+      });
+      if (resp.status === 401 || resp.status === 403) {
+        state.adminToken = '';
+        state.adminStatus.unlocked = false;
+        state.adminError = 'سجّل دخول الأدمن أولاً لحذف المواد.';
+        return;
+      }
+      if (resp.ok) {
+        state.enrolledIds.delete(courseId);
+        await loadCatalog(true);
+        showToast('تم حذف المادة من الكتالوج المركزي');
+      }
+    } catch {
+      showToast('تعذر حذف المادة حالياً');
+    } finally {
+      state.busyAction = false;
+      renderDialog();
+    }
+  }
+
+  function renderPickerTab() {
+    const q = state.search.trim().toLowerCase();
+    const courses = (state.catalog.courses || []).filter((c) => {
+      if (!q) return true;
+      return (
+        String(c.name || '').toLowerCase().includes(q) ||
+        String(c.code || '').toLowerCase().includes(q) ||
+        String(c.instructor || '').toLowerCase().includes(q)
+      );
+    });
+
+    const onlineBadge = navigator.onLine
+      ? `متصل • الكتالوج v${state.catalog.version || 1}`
+      : `وضع أوفلاين (نسخة محفوظة v${state.catalog.version || 1})`;
+
+    const cardsHtml = courses
+      .map((c) => {
+        const isEnrolled = state.enrolledIds.has(c.id);
+        const lecCount = (c.lectures || []).length;
+        const pdfFiles = (c.lectures || []).flatMap((l) => l.files || []);
+        const cachedHere = pdfFiles.filter((f) => state.cachedFileIds.has(f.id)).length;
+        const schedCount = (c.schedule || []).length;
+        return `
+          <div class="mc-card ${isEnrolled ? 'enrolled' : ''}" style="border-top: 3px solid ${esc(c.color || '#7751ce')}">
+            <div class="mc-card-top">
+              <div>
+                <span class="mc-code">${esc(c.code || 'COURSE')}</span>
+                <h4 class="mc-cname">${esc(c.name)}</h4>
+              </div>
+              <label class="mc-check-lbl">
+                <input type="checkbox" data-toggle-enroll="${esc(c.id)}" ${isEnrolled ? 'checked' : ''}>
+                <span>${isEnrolled ? 'مسجّل' : 'اختر'}</span>
+              </label>
+            </div>
+            <div class="mc-meta">
+              ${c.instructor ? `<div>${esc(c.instructor)}</div>` : ''}
+              ${c.scheduleSummary ? `<div>${esc(c.scheduleSummary)}</div>` : ''}
+            </div>
+            <div class="mc-stats">
+              <span class="mc-stat">${lecCount} محاضرات</span>
+              <span class="mc-stat">${pdfFiles.length} PDF${cachedHere > 0 ? ` (${cachedHere} أوفلاين)` : ''}</span>
+              <span class="mc-stat">${schedCount} مواعيد</span>
+              <span class="mc-stat">v${c.version || 1}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    return `
+      <div class="mc-status-bar">
+        <span>${esc(onlineBadge)}${state.lastSyncMsg ? ` — ${esc(state.lastSyncMsg)}` : ''}</span>
+        <button type="button" class="mc-btn" data-action="check-delta" ${state.busyAction ? 'disabled' : ''}>
+          فحص التحديثات الآن
+        </button>
+      </div>
+      <div class="mc-toolbar">
+        <input class="mc-input mc-search" type="search" id="mcSearchInput" placeholder="ابحث باسم المادة أو الكود..." value="${esc(state.search)}">
+        <div class="mc-row-actions">
+          <button type="button" class="mc-btn" data-action="cache-all-pdfs" ${state.busyAction ? 'disabled' : ''}>
+            حفظ ملفات PDF أوفلاين
+          </button>
+          <button type="button" class="mc-btn primary" data-action="save-enroll" ${state.busyAction ? 'disabled' : ''}>
+            ${state.busyAction ? 'جارٍ المزامنة...' : `حفظ ومزامنة (${state.enrolledIds.size})`}
+          </button>
+        </div>
+      </div>
+      <div class="mc-grid">
+        ${cardsHtml || (q
+          ? '<div class="mc-meta">لا توجد مواد مطابقة للبحث.</div>'
+          : '<div class="mc-meta">لا توجد مواد في الكتالوج بعد — أضف مواد من تبويب إدارة الكتالوج (Admin) أو انشرها من إضافة Teams.</div>')}
+      </div>
+    `;
+  }
+
+  function renderOfflineFilesTab() {
+    const courseOpts = [
+      '<option value="">ملفات شخصية عامة</option>',
+      ...(state.catalog.courses || []).map(
+        (c) => `<option value="${esc(c.id)}">${esc(c.code)} — ${esc(c.name)}</option>`
+      ),
+    ].join('');
+
+    const totalSize = state.offlineFiles.reduce((s, f) => s + (Number(f.sizeBytes) || 0), 0);
+    const listHtml = state.offlineFiles.length
+      ? state.offlineFiles
+          .map(
+            (f) => `
+          <div class="mc-file-row">
+            <div class="mc-file-info">
+              <div class="mc-file-name">${esc(f.name)}</div>
+              <div class="mc-file-sub">
+                ${esc(f.courseName || 'ملف شخصي')} • ${formatBytes(f.sizeBytes)} • ${f.source === 'catalog' ? 'من الكتالوج (أوفلاين)' : 'رفع محلي من جهازك'}
+              </div>
+            </div>
+            <div class="mc-row-actions">
+              <button type="button" class="mc-btn success" data-preview-file="${esc(f.id)}">فتح أوفلاين</button>
+              <button type="button" class="mc-btn danger" data-delete-file="${esc(f.id)}">حذف</button>
+            </div>
+          </div>
+        `
+          )
+          .join('')
+      : '<div class="mc-meta">لا توجد ملفات محفوظة أوفلاين بعد. ارفع ملف PDF من موبايلك أو اضغط "حفظ ملفات PDF أوفلاين" في تبويب اختيار المواد.</div>';
+
+    return `
+      <div class="mc-section">
+        <h4>رفع ملف PDF أو صورة مباشرة من الموبايل (حفظ أوفلاين في IndexedDB)</h4>
+        <div class="mc-form-grid">
+          <div class="mc-field">
+            <label for="mcUploadCourse">المادة المرتبطة</label>
+            <select id="mcUploadCourse" class="mc-select">${courseOpts}</select>
+          </div>
+          <div class="mc-field">
+            <label for="mcUploadFile">اختر ملف PDF أو صورة</label>
+            <input id="mcUploadFile" class="mc-input" type="file" accept=".pdf,image/*">
+          </div>
+        </div>
+        <div class="mc-toolbar">
+          <label class="mc-check-lbl">
+            <input id="mcUploadAddTask" type="checkbox" checked>
+            <span>إضافة الملف تلقائياً كمحتوى دراسي داخل مسار</span>
+          </label>
+          <button type="button" class="mc-btn primary" data-action="upload-local-file" ${state.busyAction ? 'disabled' : ''}>
+            ${state.busyAction ? 'جارٍ الحفظ...' : 'حفظ الملف أوفلاين'}
+          </button>
+        </div>
+      </div>
+
+      <div class="mc-section">
+        <div class="mc-toolbar">
+          <h4>مكتبة الملفات المحفوظة على جهازك (${state.offlineFiles.length} ملف • ${formatBytes(totalSize)})</h4>
+        </div>
+        ${listHtml}
+      </div>
+    `;
+  }
+
+  function renderAdminTab() {
+    if (!state.adminStatus.unlocked) {
+      const isSetup = !state.adminStatus.hasPasscode;
+      return `
+        <form class="mc-lock-box" id="mcAdminAuthForm" data-auth-mode="${isSetup ? 'setup' : 'login'}">
+          <h4>${isSetup ? 'إعداد كلمة مرور الأدمن لأول مرة' : 'لوحة الأدمن محمية بكلمة مرور'}</h4>
+          <p class="mc-meta">
+            ${
+              isSetup
+                ? 'قم بتعيين كلمة مرور خاصة بك الآن لحماية الكتالوج المركزي ومنع أي طالب من التعديل أو الحذف. ستستخدم نفس كلمة المرور أيضاً في إضافة المتصفح لنشر المحاضرات.'
+                : 'أدخل كلمة مرور الأدمن لفتح إدارة الكتالوج المركزي ونشر المحاضرات للطلاب.'
+            }
+          </p>
+          ${state.adminError ? `<div class="mc-err-msg">${esc(state.adminError)}</div>` : ''}
+          <div class="mc-field">
+            <label for="mcAdminPassInput">${isSetup ? 'اختر كلمة مرور الأدمن (4 أحرف على الأقل)' : 'كلمة مرور الأدمن'}</label>
+            <input id="mcAdminPassInput" class="mc-input" type="password" name="passcode" required minlength="4" autocomplete="current-password" placeholder="••••••••">
+          </div>
+          <button type="submit" class="mc-btn primary" ${state.busyAction ? 'disabled' : ''}>
+            ${state.busyAction ? 'جارٍ التحقق...' : (isSetup ? 'حفظ كلمة المرور وتفعيل الإدارة' : 'فتح وضع الأدمن')}
+          </button>
+        </form>
+      `;
+    }
+
+    const courses = state.catalog.courses || [];
+    const selectedId = state.adminSelectedCourseId || courses[0]?.id || '';
+    const courseOptions = courses
+      .map((c) => `<option value="${esc(c.id)}" ${c.id === selectedId ? 'selected' : ''}>${esc(c.code)} — ${esc(c.name)} (v${c.version || 1})</option>`)
+      .join('');
+
+    const existingList = courses
+      .map(
+        (c) => `
+      <div class="mc-file-row">
+        <div class="mc-file-info">
+          <div class="mc-file-name">${esc(c.code)} — ${esc(c.name)}</div>
+          <div class="mc-file-sub">
+            الإصدار v${c.version || 1} • ${(c.lectures || []).length} محاضرات • ${(c.lectures || []).reduce((a, l) => a + (l.files || []).length, 0)} ملفات PDF • ${(c.schedule || []).length} مواعيد
+          </div>
+        </div>
+        <div class="mc-row-actions">
+          <button type="button" class="mc-btn danger" data-admin-del="${esc(c.id)}" ${state.busyAction ? 'disabled' : ''}>حذف</button>
+        </div>
+      </div>
+    `
+      )
+      .join('');
+
+    return `
+      <div class="mc-status-bar">
+        <span>وضع الأدمن مفعّل (v${state.catalog.version || 1}) — أي تحديث ينعكس تلقائياً عند الطلاب المشتركين في المادة.</span>
+        <button type="button" class="mc-btn" data-action="admin-lock">قفل الأدمن</button>
+      </div>
+
+      <form class="mc-section" id="mcAdminMaterialForm">
+        <h4>إضافة محاضرة (مع PDF أو رابط Cloudflare R2 / Storage) أو موعد امتحان</h4>
+        <div class="mc-form-grid">
+          <div class="mc-field">
+            <label>المادة</label>
+            <select class="mc-select" name="courseId">${courseOptions}</select>
+          </div>
+          <div class="mc-field">
+            <label>النوع</label>
+            <select class="mc-select" name="kind">
+              <option value="lecture">محاضرة + PDF</option>
+              <option value="exam">امتحان</option>
+              <option value="quiz">كويز</option>
+              <option value="assignment">تكليف / شيت</option>
+              <option value="project">مشروع</option>
+            </select>
+          </div>
+          <div class="mc-field">
+            <label>العنوان</label>
+            <input class="mc-input" name="title" required placeholder="مثال: المحاضرة 4 — Deadlocks">
+          </div>
+          <div class="mc-field">
+            <label>الموعد (للامتحانات والتكليفات)</label>
+            <input class="mc-input" name="dueAt" type="datetime-local">
+          </div>
+          <div class="mc-field">
+            <label>المكان / القاعة</label>
+            <input class="mc-input" name="location" placeholder="مثال: مدرج 3">
+          </div>
+          <div class="mc-field">
+            <label>إرفاق ملف PDF مباشر (اختياري)</label>
+            <input class="mc-input" name="pdfFile" type="file" accept=".pdf">
+          </div>
+        </div>
+        <div class="mc-form-grid">
+          <div class="mc-field">
+            <label>أو رابط PDF خارجي (Cloudflare R2 / Firebase Storage / Drive)</label>
+            <input class="mc-input" name="pdfUrl" type="url" dir="ltr" placeholder="https://pub-xxxx.r2.dev/CS301/Lecture4.pdf">
+          </div>
+          <div class="mc-field">
+            <label>ملاحظات مختصرة</label>
+            <input class="mc-input" name="notes" placeholder="موضوعات المحاضرة أو تعليمات الامتحان...">
+          </div>
+        </div>
+        <div class="mc-toolbar">
+          <span class="mc-meta">للملفات الكبيرة، ارفعها على Cloudflare R2 وضع الرابط المباشر هنا لتوفير المساحة.</span>
+          <button type="submit" class="mc-btn primary" ${state.busyAction ? 'disabled' : ''}>نشر التحديث للطلاب</button>
+        </div>
+      </form>
+
+      <form class="mc-section" id="mcAdminCourseForm">
+        <h4>إضافة مادة جديدة للكتالوج المركزي</h4>
+        <div class="mc-form-grid">
+          <div class="mc-field">
+            <label>كود المادة</label>
+            <input class="mc-input" name="code" placeholder="CS360">
+          </div>
+          <div class="mc-field">
+            <label>اسم المادة</label>
+            <input class="mc-input" name="name" required placeholder="أمن المعلومات">
+          </div>
+          <div class="mc-field">
+            <label>دكتور المادة</label>
+            <input class="mc-input" name="instructor" placeholder="د. وليد حسن">
+          </div>
+          <div class="mc-field">
+            <label>مواعيد الجدول</label>
+            <input class="mc-input" name="scheduleSummary" placeholder="الأربعاء 10:00 ص (مدرج 2)">
+          </div>
+          <div class="mc-field">
+            <label>اللون</label>
+            <input class="mc-input" name="color" type="color" value="#14b8a6" style="height:40px;padding:4px">
+          </div>
+        </div>
+        <div class="mc-toolbar">
+          <span></span>
+          <button type="submit" class="mc-btn success" ${state.busyAction ? 'disabled' : ''}>إضافة المادة للكتالوج</button>
+        </div>
+      </form>
+
+      <div class="mc-section">
+        <h4>المواد المنشورة حالياً (${courses.length})</h4>
+        ${existingList}
+      </div>
+    `;
+  }
+
+  function ensureDialog() {
+    let dlg = document.getElementById('masarCatalogDialog');
+    if (!dlg) {
+      dlg = document.createElement('dialog');
+      dlg.id = 'masarCatalogDialog';
+      dlg.setAttribute('aria-labelledby', 'mcDialogTitle');
+      document.body.appendChild(dlg);
+    }
+    return dlg;
+  }
+
+  function renderDialog() {
+    const dlg = ensureDialog();
+    const content =
+      state.tab === 'picker'
+        ? renderPickerTab()
+        : state.tab === 'offline'
+          ? renderOfflineFilesTab()
+          : renderAdminTab();
+
+    dlg.innerHTML = `
+      <div class="mc-wrap">
+        <div class="mc-head">
+          <div class="mc-title-col">
+            <h3 id="mcDialogTitle">كتالوج المواد والملفات الأوفلاين</h3>
+            <p class="mc-sub">اختر موادك للمزامنة التلقائية دون فقدان تقدمك الشخصي، واحفظ ملفات PDF على جهازك لتعمل بدون إنترنت.</p>
+          </div>
+          <button type="button" class="mc-close" data-close-dialog aria-label="إغلاق">×</button>
+        </div>
+        <div class="mc-tabs" role="tablist">
+          <button type="button" role="tab" class="mc-tab ${state.tab === 'picker' ? 'active' : ''}" data-tab="picker">اختيار موادك (${state.enrolledIds.size})</button>
+          <button type="button" role="tab" class="mc-tab ${state.tab === 'offline' ? 'active' : ''}" data-tab="offline">ملفاتي الأوفلاين (${state.offlineFiles.length})</button>
+          <button type="button" role="tab" class="mc-tab ${state.tab === 'admin' ? 'active' : ''}" data-tab="admin">إدارة (Admin)</button>
+        </div>
+        <div class="mc-body">
+          ${content}
+        </div>
+        <div class="mc-footer">
+          <span class="mc-meta">آخر مزامنة: ${state.lastSyncAt ? esc(new Date(state.lastSyncAt).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })) : 'جاهز أوفلاين'}</span>
+          <div class="mc-row-actions">
+            <button type="button" class="mc-btn" data-action="reload-app">تحديث الشاشة</button>
+            <button type="button" class="mc-btn" data-close-dialog>إغلاق</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Wire interactions cleanly
+    dlg.querySelectorAll('[data-close-dialog]').forEach((b) => b.addEventListener('click', () => dlg.close()));
+    dlg.querySelectorAll('[data-tab]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        state.tab = b.getAttribute('data-tab') || 'picker';
+        if (state.tab === 'admin') {
+          await fetchAdminStatus();
+        }
+        renderDialog();
+      })
+    );
+    dlg.querySelector('#mcAdminAuthForm')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const mode = e.currentTarget.getAttribute('data-auth-mode') || 'login';
+      handleAdminAuthSubmit(e.currentTarget, mode);
+    });
+    dlg.querySelector('[data-action="admin-lock"]')?.addEventListener('click', () => {
+      state.adminToken = '';
+      state.adminStatus.unlocked = false;
+      state.adminError = '';
+      renderDialog();
+      showToast('تم قفل وضع الأدمن');
+    });
+    const searchEl = dlg.querySelector('#mcSearchInput');
+    if (searchEl) {
+      searchEl.addEventListener('input', (e) => {
+        state.search = e.target.value || '';
+        const gridEl = dlg.querySelector('.mc-grid');
+        if (gridEl) {
+          const tmp = document.createElement('div');
+          tmp.innerHTML = renderPickerTab();
+          const nextGrid = tmp.querySelector('.mc-grid');
+          if (nextGrid) {
+            gridEl.innerHTML = nextGrid.innerHTML;
+            gridEl.querySelectorAll('[data-toggle-enroll]').forEach((cb) =>
+              cb.addEventListener('change', () => {
+                const cid = cb.getAttribute('data-toggle-enroll');
+                if (!cid) return;
+                if (cb.checked) state.enrolledIds.add(cid);
+                else state.enrolledIds.delete(cid);
+                renderDialog();
+              })
+            );
+          }
+        }
+      });
+    }
+    dlg.querySelectorAll('[data-toggle-enroll]').forEach((cb) =>
+      cb.addEventListener('change', () => {
+        const cid = cb.getAttribute('data-toggle-enroll');
+        if (!cid) return;
+        if (cb.checked) state.enrolledIds.add(cid);
+        else state.enrolledIds.delete(cid);
+        renderDialog();
+      })
+    );
+    dlg.querySelector('[data-action="save-enroll"]')?.addEventListener('click', () => saveEnrollmentAndSync());
+    dlg.querySelector('[data-action="check-delta"]')?.addEventListener('click', async () => {
+      await runAutoDeltaSync(false);
+      await loadCatalog(true);
+      renderDialog();
+      showToast(`الكتالوج محدّث (الإصدار v${state.catalog.version})`);
+    });
+    dlg.querySelector('[data-action="cache-all-pdfs"]')?.addEventListener('click', async () => {
+      state.busyAction = true;
+      renderDialog();
+      const target = state.catalog.courses.filter((c) => state.enrolledIds.has(c.id));
+      const res = await cacheCoursePdfsOffline(target.length ? target : state.catalog.courses);
+      state.busyAction = false;
+      renderDialog();
+      showToast(`تم حفظ ${res.saved} ملفات PDF أوفلاين في ذاكرة الجهاز`);
+    });
+    dlg.querySelector('[data-action="upload-local-file"]')?.addEventListener('click', () => {
+      handleLocalFileUpload(
+        dlg.querySelector('#mcUploadFile'),
+        dlg.querySelector('#mcUploadCourse'),
+        dlg.querySelector('#mcUploadAddTask')
+      );
+    });
+    dlg.querySelectorAll('[data-preview-file]').forEach((b) =>
+      b.addEventListener('click', () => openOfflineFilePreview(b.getAttribute('data-preview-file')))
+    );
+    dlg.querySelectorAll('[data-delete-file]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        const fid = b.getAttribute('data-delete-file');
+        if (fid && window.MasarIDB) {
+          await window.MasarIDB.deleteFileBlob(fid);
+          await refreshOfflineFiles();
+          renderDialog();
+          showToast('تم حذف الملف من الذاكرة المحلية');
+        }
+      })
+    );
+    dlg.querySelector('#mcAdminCourseForm')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      handleAdminAddCourse(e.currentTarget);
+    });
+    dlg.querySelector('#mcAdminMaterialForm')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      handleAdminAddMaterial(e.currentTarget);
+    });
+    dlg.querySelectorAll('[data-admin-del]').forEach((b) =>
+      b.addEventListener('click', () => handleAdminDeleteCourse(b.getAttribute('data-admin-del')))
+    );
+    dlg.querySelector('[data-action="reload-app"]')?.addEventListener('click', () => location.reload());
+  }
+
+  async function openCatalogDialog(initialTab) {
+    if (initialTab) state.tab = initialTab;
+    const dlg = ensureDialog();
+    renderDialog();
+    if (!dlg.open) dlg.showModal();
+    await loadCatalog(false);
+    renderDialog();
+  }
+
+  function updateTriggerDot() {
+    const dot = document.querySelector('#masarCatalogBtn .msr-cat-dot');
+    if (dot) {
+      dot.classList.toggle('offline', !navigator.onLine);
+    }
+  }
+
+  function mountTriggerButton() {
+    const bar = document.getElementById('bar');
+    if (!bar) return;
+    const tools = bar.querySelector('.tools');
+    if (!tools) return;
+    if (tools.querySelector('#masarCatalogBtn')) return;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'masarCatalogBtn';
+    btn.className = 'msr-cat-trigger';
+    btn.title = 'كتالوج المواد والملفات الأوفلاين';
+    btn.setAttribute('aria-label', 'كتالوج المواد والملفات الأوفلاين');
+    btn.innerHTML = `
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+      </svg>
+      <span class="msr-cat-lbl">الكتالوج</span>
+      <span class="msr-cat-dot ${navigator.onLine ? '' : 'offline'}"></span>
+    `;
+    btn.addEventListener('click', () => openCatalogDialog());
+    tools.insertBefore(btn, tools.firstChild);
+  }
+
+  async function triggerPwaInstall() {
+    if (state.deferredInstallPrompt) {
+      state.deferredInstallPrompt.prompt();
+      try {
+        await state.deferredInstallPrompt.userChoice;
+      } catch {}
+      state.deferredInstallPrompt = null;
+      return;
+    }
+    const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+    showToast(
+      isIos
+        ? 'للتثبيت على آيفون: اضغط زر المشاركة (Share) ثم «إضافة إلى الشاشة الرئيسية».'
+        : 'للتثبيت: اضغط قائمة المتصفح (⋮) ثم «تثبيت التطبيق / Add to Home Screen».'
+    );
+  }
+
+  async function maybeMountMobileOnboardingBanner() {
+    if (!isMobileApp()) return;
+    if (document.getElementById('masarStudentOnboarding')) return;
+    if (window.MasarIDB) {
+      const done = await window.MasarIDB.getKV('masar_student_onboarded_v1', false);
+      if (done) return;
+    }
+    const main = document.getElementById('main');
+    if (!main) return;
+    const banner = document.createElement('section');
+    banner.id = 'masarStudentOnboarding';
+    banner.className = 'mc-onboard-banner';
+    banner.innerHTML = `
+      <div>
+        <strong>ابدأ في 10 ثواني — اختار موادك من الكتالوج</strong>
+        <span>حدد المواد المسجّل فيها ليتنزل جدولك ومحاضراتك وملفات الـ PDF أوفلاين على موبايلك تلقائياً.</span>
+      </div>
+      <div class="mc-row-actions">
+        <button type="button" class="mc-btn primary" data-ob-pick>اختار موادك الآن</button>
+        <button type="button" class="mc-btn success" data-ob-install>تثبيت التطبيق</button>
+        <button type="button" class="mc-btn" data-ob-dismiss>إخفاء</button>
+      </div>
+    `;
+    banner.querySelector('[data-ob-pick]')?.addEventListener('click', async () => {
+      if (window.MasarIDB) await window.MasarIDB.setKV('masar_student_onboarded_v1', true);
+      banner.remove();
+      openCatalogDialog('picker');
+    });
+    banner.querySelector('[data-ob-install]')?.addEventListener('click', () => triggerPwaInstall());
+    banner.querySelector('[data-ob-dismiss]')?.addEventListener('click', async () => {
+      if (window.MasarIDB) await window.MasarIDB.setKV('masar_student_onboarded_v1', true);
+      banner.remove();
+    });
+    main.insertBefore(banner, main.firstChild);
+  }
+
+  function init() {
+    injectStyles();
+    mountTriggerButton();
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      state.deferredInstallPrompt = e;
+    });
+
+    const bar = document.getElementById('bar');
+    if (bar && typeof MutationObserver !== 'undefined') {
+      const obs = new MutationObserver(() => mountTriggerButton());
+      obs.observe(bar, { childList: true, subtree: true });
+    }
+
+    // Boot load & automatic background delta sync
+    setTimeout(async () => {
+      await loadCatalog(false);
+      await fetchAdminStatus();
+      await runAutoDeltaSync(true);
+      await maybeMountMobileOnboardingBanner();
+    }, 900);
+
+    window.addEventListener('online', () => {
+      updateTriggerDot();
+      runAutoDeltaSync(false);
+    });
+    window.addEventListener('offline', () => {
+      updateTriggerDot();
+      showToast('تم التحويل لوضع الأوفلاين — بياناتك وملفاتك المحفوظة متاحة');
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        runAutoDeltaSync(true);
+      }
+    });
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', (ev) => {
+        if (ev.data && ev.data.type === 'MASAR_RUN_OFFLINE_SYNC') {
+          runAutoDeltaSync(true);
+        }
+      });
+    }
+  }
+
+  window.MasarCatalog = {
+    open: openCatalogDialog,
+    syncNow: () => runAutoDeltaSync(false),
+    loadCatalog,
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

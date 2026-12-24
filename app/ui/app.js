@@ -5748,4 +5748,11 @@ async function boot() {
   }
 }
 
+window.addEventListener('masar:catalog-synced', async () => {
+  try {
+    await syncFromServer();
+    render();
+  } catch {}
+});
+
 void boot();

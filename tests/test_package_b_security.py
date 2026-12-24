@@ -145,10 +145,11 @@ class TestPackageBExternalAndClientSecurity(unittest.TestCase):
 
     def test_extension_hardening_v350(self):
         files = extension_builder.build_extension_files("http://127.0.0.1:47821", "msr_test", [])
-        self.assertIn('"4.0.0"', files["manifest.json"])
+        self.assertIn('"4.1.0"', files["manifest.json"])
         self.assertNotIn("u.includes('teams')", files["popup.js"])
         self.assertIn("isAllowedLocalAppUrl(cfg.appUrl)", files["background.js"])
         self.assertIn("delete safeCfg.syncToken", files["background.js"])
+        self.assertIn("delete safeCfg.adminPasscode", files["background.js"])
         self.assertIn("'https://web.whatsapp.com'", files["whatsapp-blob-hook.js"])
         self.assertIn("startsWith('blob:')", files["whatsapp-content.js"])
         self.assertIn("e.origin !== 'https://web.whatsapp.com'", files["whatsapp-content.js"])
@@ -158,12 +159,14 @@ class TestPackageBExternalAndClientSecurity(unittest.TestCase):
         self.assertNotIn("{document=**}", rules)
         self.assertIn("/users/{userId}/masar/state", rules)
         self.assertIn("/users/{userId}/files/{fileId}", rules)
+        self.assertIn("/catalog_courses/{courseId}", rules)
+        self.assertIn("/catalog_meta/{docId}", rules)
 
     def test_mobile_pwa_security_hardening(self):
         js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
         fbj = (ROOT / "mobile" / "firebase.json").read_text(encoding="utf-8")
-        self.assertRegex(sw, r"masar-pwa-v1[3-9]")
+        self.assertRegex(sw, r"masar-pwa-v(1[3-9]|[2-9]\d)")
         self.assertIn("confirm(", js)
         self.assertIn("localStorage.removeItem(LS_STATE)", js)
         self.assertIn("safeHttpUrl", js)

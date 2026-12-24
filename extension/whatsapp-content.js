@@ -33,43 +33,108 @@ function findWaParentCaption(fnameHint) {
   return { caption: '', preMeta: '', msgId: '' };
 }
 
-function injectWaClipButtons(activeGroup) {
+function injectWaClipButtons(activeGroup, hasAdminCatalog) {
   if (!activeGroup) return;
+  const fileNameRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.(?:pdf|docx?|pptx?|xlsx?|csv|zip|rar|png|jpe?g|mp4))/i;
   document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out').forEach((node) => {
-    if (node.dataset.masarWaBound) return;
     const rawBody = (node.querySelector('.selectable-text, [data-testid="msg-text"], [data-testid="media-caption"]')?.innerText || node.innerText || '').trim();
-    if (rawBody.length < 12) return;
-    node.dataset.masarWaBound = '1';
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.textContent = '+ مسار';
-    b.style.cssText = 'margin:2px 4px;padding:1px 7px;border-radius:999px;border:1px solid #205745;background:#112922;color:#7de6c3;font-size:10px;font-weight:700;cursor:pointer;';
-    b.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      b.disabled = true;
-      const preMeta = String(node.querySelector('[data-pre-plain-text]')?.getAttribute('data-pre-plain-text') || '').trim();
-      const msgId = String(node.getAttribute('data-id') || '').slice(0, 120);
-      safeWaSend({
-        type: 'MASAR_PUSH_SYNC',
-        sourceType: 'whatsapp',
-        sourceName: activeGroup,
-        activeCourse: activeGroup,
-        confirmedCoursesOnly: true,
-        courses: [],
-        items: [{
-          externalMessageId: msgId ? ('wa:' + msgId) : '',
+    const docEl = node.querySelector('[data-testid="document-thumb"], [title*=".pdf" i], [title*=".doc" i], [title*=".ppt" i]');
+    if (rawBody.length < 12 && !docEl) return;
+
+    if (!node.dataset.masarWaBound) {
+      node.dataset.masarWaBound = '1';
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = '+ مسار';
+      b.style.cssText = 'margin:2px 4px;padding:1px 7px;border-radius:999px;border:1px solid #205745;background:#112922;color:#7de6c3;font-size:10px;font-weight:700;cursor:pointer;';
+      b.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        b.disabled = true;
+        const preMeta = String(node.querySelector('[data-pre-plain-text]')?.getAttribute('data-pre-plain-text') || '').trim();
+        const msgId = String(node.getAttribute('data-id') || '').slice(0, 120);
+        safeWaSend({
+          type: 'MASAR_PUSH_SYNC',
+          sourceType: 'whatsapp',
           sourceName: activeGroup,
-          courseGuess: activeGroup,
-          rawText: (preMeta ? '[Posted: ' + preMeta + '] ' : '') + rawBody.slice(0, 2500),
-          manualClip: true,
-        }],
-        force: true,
-      }, (resp) => {
-        b.disabled = false;
-        b.textContent = (resp && resp.ok) ? '✓' : '+ مسار';
+          activeCourse: activeGroup,
+          confirmedCoursesOnly: true,
+          courses: [],
+          items: [{
+            externalMessageId: msgId ? ('wa:' + msgId) : '',
+            sourceName: activeGroup,
+            courseGuess: activeGroup,
+            rawText: (preMeta ? '[Posted: ' + preMeta + '] ' : '') + rawBody.slice(0, 2500),
+            manualClip: true,
+          }],
+          force: true,
+        }, (resp) => {
+          b.disabled = false;
+          b.textContent = (resp && resp.ok) ? '✓' : '+ مسار';
+        });
       });
-    });
-    node.appendChild(b);
+      node.appendChild(b);
+    }
+
+    // Admin Quick-Publish to Central Student Catalog (passcode stays strictly in background.js!)
+    if (hasAdminCatalog && !node.dataset.masarWaCatalogBound) {
+      node.dataset.masarWaCatalogBound = '1';
+      const cb = document.createElement('button');
+      cb.type = 'button';
+      cb.textContent = '+ كتالوج';
+      cb.title = 'نشر هذه الرسالة أو الملف مباشرة في كتالوج الطلاب المركزي (Admin)';
+      cb.style.cssText = 'margin:2px 4px;padding:1px 7px;border-radius:999px;border:1px solid #49549c;background:#202748;color:#d2d9ff;font-size:10px;font-weight:700;cursor:pointer;';
+      cb.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        cb.disabled = true;
+        cb.textContent = '...';
+        let fileName = '';
+        let base64Data = '';
+        let mimeType = 'application/pdf';
+        let fileUrl = '';
+        if (docEl) {
+          const dm = [docEl.getAttribute('title'), docEl.getAttribute('aria-label'), node.innerText].filter(Boolean).join(' ').match(fileNameRe);
+          if (dm) fileName = dm[1].trim();
+          const blobAnchor = node.querySelector('a[href^="blob:"]');
+          if (blobAnchor && blobAnchor.href) {
+            const pv = await waBlobToB64(blobAnchor.href);
+            if (pv) {
+              base64Data = pv.b64;
+              mimeType = pv.mime;
+              if (!fileName) fileName = pv.isPdfMagic ? ('whatsapp_' + Date.now() + '.pdf') : ('whatsapp_' + Date.now() + '.jpg');
+            }
+          }
+        }
+        if (!fileUrl) {
+          const extLink = node.querySelector('a[href^="https://"]');
+          if (extLink && extLink.href) fileUrl = extLink.href;
+        }
+        const firstLine = (rawBody.split('\n')[0] || '').trim();
+        const title = (fileName ? fileName.replace(/\.[^.]+$/, '') : firstLine).slice(0, 140) || ('تنبيه — ' + activeGroup);
+        safeWaSend({
+          type: 'MASAR_WA_PUBLISH_TO_CATALOG',
+          groupName: activeGroup,
+          courseName: activeGroup,
+          title,
+          notes: rawBody.slice(0, 1000),
+          fileName,
+          fileUrl,
+          mimeType,
+          base64Data,
+        }, (resp) => {
+          cb.disabled = false;
+          if (resp && resp.ok) {
+            cb.textContent = '✓ في الكتالوج';
+            cb.style.background = '#112922';
+            cb.style.borderColor = '#205745';
+            cb.style.color = '#7de6c3';
+          } else {
+            cb.textContent = '+ كتالوج';
+            cb.title = (resp && resp.error) ? resp.error : 'تعذر النشر للكتالوج';
+          }
+        });
+      });
+      node.appendChild(cb);
+    }
   });
 }
 
@@ -147,7 +212,7 @@ window.addEventListener('message', (e) => {
   });
 });
 
-async function scanWaAuto(allowedGroups) {
+async function scanWaAuto(allowedGroups, hasAdminCatalog = false) {
   const headerEl = document.querySelector('header [dir="auto"], header span[title]');
   const activeGroup = (headerEl ? (headerEl.getAttribute('title') || headerEl.textContent) : '').trim();
   const allowed = (allowedGroups || []).map((g) => String(g).toLowerCase()).filter(Boolean);
@@ -163,7 +228,7 @@ async function scanWaAuto(allowedGroups) {
   const fileNameRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.(?:pdf|docx?|pptx?|xlsx?|csv|zip|rar|png|jpe?g|mp4))/i;
   const messages = [];
   const nodes = Array.from(document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out')).slice(-60);
-  injectWaClipButtons(activeGroup);
+  injectWaClipButtons(activeGroup, hasAdminCatalog);
   let mediaLeft = 6;
   for (const node of nodes) {
     const textEl = node.querySelector('.selectable-text, [data-testid="msg-text"], [data-testid="media-caption"]');
@@ -236,6 +301,7 @@ async function scanWaAuto(allowedGroups) {
 }
 
 let waTimer = null;
+let waFirstQueuedAt = 0;
 function safeWaSend(payload, cb) {
   try {
     if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) return;
@@ -246,26 +312,41 @@ function safeWaSend(payload, cb) {
   } catch {}
 }
 
+function runWaAutoSyncNow() {
+  waTimer = null;
+  waFirstQueuedAt = 0;
+  if (document.hidden) return;
+  safeWaSend({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {
+    if (!cfg || !cfg.autoSync) return;
+    const localGroups = (cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
+    const mergedGroups = Array.from(new Set([...localGroups, ...(cfg.remoteWaGroups || [])]));
+    const result = await scanWaAuto(mergedGroups, Boolean(cfg.hasAdminPasscode));
+    if (result.items.length > 0 || (result.chatMessages && result.chatMessages.length > 0)) {
+      safeWaSend({
+        type: 'MASAR_PUSH_SYNC', sourceType: 'whatsapp', sourceName: result.activeGroup,
+        activeCourse: result.activeGroup, confirmedCoursesOnly: true, courses: [],
+        items: result.items, chatMessages: result.chatMessages || [],
+        groupSubtitle: result.groupSubtitle || '', membersCount: result.membersCount || 0, force: false,
+      });
+    }
+  });
+}
+
 function scheduleWaAutoSync() {
   if (document.hidden) return;
+  const now = Date.now();
+  if (!waFirstQueuedAt) waFirstQueuedAt = now;
+  const elapsed = now - waFirstQueuedAt;
+  // Max-wait cap (6s): prevent busy college WhatsApp groups from endlessly starving auto-sync
+  if (elapsed >= 6000) {
+    if (waTimer) clearTimeout(waTimer);
+    waTimer = setTimeout(runWaAutoSyncNow, 250);
+    return;
+  }
   if (waTimer) clearTimeout(waTimer);
-  waTimer = setTimeout(() => {
-    if (document.hidden) return;
-    safeWaSend({ type: 'MASAR_GET_CONFIG' }, async (cfg) => {
-      if (!cfg || !cfg.autoSync) return;
-      const localGroups = (cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
-      const mergedGroups = Array.from(new Set([...localGroups, ...(cfg.remoteWaGroups || [])]));
-      const result = await scanWaAuto(mergedGroups);
-      if (result.items.length > 0 || (result.chatMessages && result.chatMessages.length > 0)) {
-        safeWaSend({
-          type: 'MASAR_PUSH_SYNC', sourceType: 'whatsapp', sourceName: result.activeGroup,
-          activeCourse: result.activeGroup, confirmedCoursesOnly: true, courses: [],
-          items: result.items, chatMessages: result.chatMessages || [],
-          groupSubtitle: result.groupSubtitle || '', membersCount: result.membersCount || 0, force: false,
-        });
-      }
-    });
-  }, 5500);
+  waTimer = setTimeout(runWaAutoSyncNow, 4000);
 }
+
+scheduleWaAutoSync();
 const waObserver = new MutationObserver(() => scheduleWaAutoSync());
 if (document.body) waObserver.observe(document.body, { childList: true, subtree: true });
