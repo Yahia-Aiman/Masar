@@ -204,6 +204,10 @@ def deploy_mobile_to_firebase_hosting(project_id: str, access_token: str, mobile
                     {"glob": "/version.json", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                     {"glob": "/index.html", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                     {"glob": "/mobile-app.js", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                    {"glob": "/masar-redesign.css", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                    {"glob": "/masar-ui-core.js", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                    {"glob": "/whatsapp-chat.css", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                    {"glob": "/whatsapp-chat.js", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                     {"glob": "/mobile-pwa.css", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                     {"glob": "/desktop-extras.css", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                 ]
