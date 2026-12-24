@@ -1126,6 +1126,10 @@ try {
 let celebrateTimer = null;
 let draggingTaskId = null;
 let plannerView = 'list';
+try {
+  const savedPv = localStorage.getItem('msr.plannerView');
+  if (['list', 'cards', 'week', 'month', 'board'].includes(savedPv)) plannerView = savedPv;
+} catch {}
 let selectedDay = '';
 let showDone = false;
 let studyState = { taskId: '', courseId: '', attId: '', localFileId: '', attUrl: '', attName: '', dim: false, returnScreen: 'agenda', returnScroll: 0, noteStatus: '', noteError: '' };
@@ -1528,10 +1532,11 @@ function examCardHTML(featured) {
   const diffDays = p.hasDate && C ? C.calendarDayDiff(today(), p.day) : 0;
   const badge = p.hasDate && C ? C.relativeDaysArabic(diffDays) : 'قادم';
   const dateLbl = p.hasDate && C ? (C.formatArabicDate(p.day, false) + ' &nbsp;·&nbsp; ' + C.formatArabicTime(p.time)) : 'بدون وقت محدد';
+  const examTitle = C?.examDisplayTitle ? C.examDisplayTitle(featured, ci.name) : ci.name;
   return '<button type="button" class="panel exam" data-act="detail" data-v="' + esc(featured.id) + '">' +
     '<img src="evening.svg" alt="">' +
     '<small class="row tight">' + icon('cap', '', 19) + ' أقرب امتحان</small>' +
-    '<strong dir="auto">' + esc(ci.name) + '</strong>' +
+    '<strong dir="auto">' + esc(examTitle) + '</strong>' +
     '<span class="examdate">' + dateLbl + '</span>' +
     '<em>' + esc(badge) + '</em></button>';
 }
@@ -1542,7 +1547,8 @@ function dueRowHTML(t, full = false) {
   const p = taskLocalParts(t);
   const diffDays = p.hasDate && C ? C.calendarDayDiff(today(), p.day) : null;
   const dayLbl = !p.hasDate ? 'بدون موعد' : diffDays === 0 ? 'اليوم' : diffDays === 1 ? 'غدًا' : diffDays < 0 ? 'متأخرة' : (asDate(p.day).getDate() + ' ' + months[asDate(p.day).getMonth()]);
-  const caption = t.type === 'exam' ? ('فاينال · ' + esc(ci.name)) : esc(t.title);
+  const examTitle = C?.examDisplayTitle ? C.examDisplayTitle(t, ci.name) : ci.name;
+  const caption = t.type === 'exam' ? ('فاينال · ' + esc(examTitle)) : esc(t.title);
   const subTxt = (full && t.type !== 'exam') ? ('<small><bdi>' + esc(ci.name) + '</bdi></small>') : '';
   return '<button type="button" class="dueRow' + (full ? ' full' : '') + '" data-act="detail" data-v="' + esc(t.id) + '">' +
     '<i class="dot" style="--c:' + ci.color + '"></i>' +
@@ -1659,6 +1665,99 @@ function plannerAgendaHTML(dayKey, isTimeline = false) {
       : '');
 }
 
+function timelineCardHTML(t, isNearest = false) {
+  const C = window.MasarUiCore;
+  const cObj = courseById(t.courseId);
+  const ci = getCourseIdentity(cObj);
+  const good = isDone(t);
+  const inProg = isInProgress(t);
+  const isLate = late(t);
+  const p = taskLocalParts(t);
+  const attCount = (t.attachments || []).length;
+  const sender = String(t.author || '').trim();
+  const displayName = t.type === 'exam' && C?.examDisplayTitle ? C.examDisplayTitle(t, ci.name) : ci.name;
+  const subTitle = String(t.title || '').trim();
+  const timeText = p.hasDate && C ? C.formatArabicTime(p.time) : 'بدون موعد';
+  const relText = p.hasDate ? diffWords(t) : 'غير محدد';
+  const pvAtt = (t.attachments || []).find((a) => buildMobilePreview(a));
+  const locPill = locationPillHTML(t);
+  const icKey = t.type === 'exam' ? 'cap' : (ci.icon || 'file');
+  const wavesSvg = isNearest ? '<div class="tl-waves" aria-hidden="true">' + waves.replace(/^<div[^>]*>|<\/div>$/g, '') + '</div>' : '';
+  const metaParts = [
+    sender ? '<bdi>' + esc(sender) + '</bdi>' : '',
+    '<span>' + esc(typeLabel(t.type)) + '</span>',
+    attCount ? '<span class="attach">' + icon('clip', '', 14) + ' ' + attCount + '</span>' : '',
+  ].filter(Boolean).join(' · ');
+  return '<article class="tl-entry' + (isNearest ? ' is-next' : '') + (isLate ? ' is-late' : '') + (good ? ' is-done' : '') + '" data-id="' + esc(t.id) + '" style="--c:' + ci.color + '">' +
+    '<time class="tl-time"><strong>' + timeText + '</strong><small>' + esc(relText) + '</small></time>' +
+    '<div class="tl-axis" aria-hidden="true"><span class="tl-pin"></span></div>' +
+    '<div class="tl-card' + (isNearest ? ' is-next' : '') + (good ? ' is-done' : '') + '">' + wavesSvg +
+    '<span class="taskicon" style="--c:' + ci.color + '">' + icon(icKey, '', 22) + '</span>' +
+    '<div class="tl-body">' +
+    (isNearest ? '<div class="tl-eyebrow">' + icon('bolt', '', 14) + 'الموعد الأقرب</div>' : '') +
+    '<div class="tl-title-row"><button type="button" class="tl-open" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(displayName) + '</bdi></button>' +
+    (inProg ? '<span class="status-pill">قيد التنفيذ</span>' : '') +
+    '<span class="tl-inline-time">' + timeText + ' · ' + esc(relText) + '</span></div>' +
+    (subTitle && subTitle !== displayName ? '<div class="tl-sub" dir="auto">' + esc(subTitle) + '</div>' : '') +
+    '<div class="tl-meta">' + metaParts + (locPill ? ' ' + locPill : '') + '</div>' +
+    '</div>' +
+    '<div class="tl-acts">' +
+    (pvAtt ? '<button type="button" class="tl-mini-btn" data-act="previewModal" data-v="' + esc(t.id + '|' + pvAtt.id) + '">' + icon('eye', '', 14) + 'معاينة</button>' : '') +
+    (!good ? '<button type="button" class="tl-mini-btn" data-act="setStatus" data-v="' + esc(t.id + '|' + (inProg ? 'todo' : 'in_progress')) + '">' + (inProg ? 'إرجاع' : 'بدء') + '</button>' : '') +
+    (isNearest ? '<button type="button" class="primary tl-start-btn" data-act="focus" data-v="' + esc(t.id) + '">' + icon('play', '', 14) + 'ابدأ الآن</button>' : '') +
+    '<button type="button" class="check" data-act="done" data-v="' + esc(t.id) + '" aria-label="' + (good ? 'استرجاع المهمة' : 'إكمال المهمة') + '">' + (good ? icon('check', '', 15) : '') + '</button>' +
+    '</div></div></article>';
+}
+
+function renderTimelineCardsHTML() {
+  const C = window.MasarUiCore;
+  const all = semesterDeliverables().filter(matches);
+  const filterBtnLabel = courseFilter ? (courseById(courseFilter)?.name || 'مادة') : 'كل المواد';
+  const activeCnt = all.filter((t) => !isDone(t)).length;
+  const doneCnt = all.filter(isDone).length;
+  const tb = '<div class="tl-toolbar">' +
+    '<div class="seg" role="group" aria-label="حالة المهام">' +
+    [['active', 'النشطة (' + activeCnt + ')'], ['done', 'المكتملة (' + doneCnt + ')']].map(([k, lbl]) =>
+      '<button type="button" class="' + (tabState === k ? 'on' : '') + '" data-act="tab" data-v="' + k + '" aria-pressed="' + (tabState === k) + '">' + lbl + '</button>'
+    ).join('') + '</div>' +
+    '<div class="row tight wrap">' +
+    '<button type="button" class="filter" data-act="sort">' + icon('sort', '', 16) + '<span>' + ({ time: 'حسب الوقت', subject: 'حسب المادة', reverse: 'الأبعد أولًا' })[sort] + '</span></button>' +
+    '<button type="button" class="filter" data-act="filterCourseMenu">' + icon('filter', '', 16) + '<bdi>' + esc(filterBtnLabel) + '</bdi>' + icon('down', '', 14) + '</button>' +
+    '<button type="button" class="ico" data-act="filter" aria-label="بحث وتصفية" title="بحث وتصفية">' + icon('adjust', '', 18) + '</button>' +
+    '</div></div>';
+
+  const shown = all.filter((t) => (tabState === 'done') === isDone(t)).sort(byTime);
+  if (sort === 'reverse' || (tabState === 'done' && sort === 'time')) shown.reverse();
+  if (!shown.length) {
+    return tb + '<div class="empty">' + (tabState === 'done' ? 'لا توجد مهام مكتملة بعد' : 'لا توجد مهام مطابقة للعرض') + '</div>';
+  }
+  const nearestId = tabState === 'active' ? (upcomingTasks().find((u) => shown.some((x) => x.id === u.id))?.id || '') : '';
+  let groups = new Map();
+  for (const t of shown) {
+    const p = taskLocalParts(t);
+    const gk = sort === 'subject' ? ('s:' + (t.courseId || '_general')) : !p.hasDate ? 'undated' : late(t) ? 'late' : p.day;
+    if (!groups.has(gk)) groups.set(gk, []);
+    groups.get(gk).push(t);
+  }
+  if (sort === 'subject') {
+    groups = new Map([...groups].sort(([a], [b]) => getCourseIdentity(courseById(a.slice(2))).name.localeCompare(getCourseIdentity(courseById(b.slice(2))).name, 'ar')));
+  } else if (groups.has('undated')) {
+    const u = groups.get('undated'); groups.delete('undated'); groups.set('undated', u);
+  }
+  let html = tb + '<div class="tl-groups">';
+  for (const [gk, items] of groups) {
+    const isLate = gk === 'late';
+    const open = !folded.has('tl:' + gk);
+    const title = isLate ? 'متأخرة' : gk === 'undated' ? 'بدون موعد' : gk.startsWith('s:') ? getCourseIdentity(courseById(gk.slice(2))).name : (gk === today() ? 'اليوم' : gk === dayAt(1) ? 'غدًا' : (C ? C.formatArabicDate(gk, false) : fullDate(gk, false)));
+    html += '<section class="tl-group">' +
+      '<button type="button" class="tl-group-head' + (isLate ? ' is-late' : '') + '" data-act="fold" data-v="' + esc('tl:' + gk) + '" aria-expanded="' + open + '">' +
+      '<bdi>' + esc(title) + '</bdi><span class="count">' + items.length + '</span><span class="tl-group-rule"></span><span class="tl-group-chev">' + icon('down', '', 15) + '</span></button>' +
+      (open ? '<div class="tl-entries">' + items.map((t) => timelineCardHTML(t, Boolean(nearestId && t.id === nearestId))).join('') + '</div>' : '') +
+      '</section>';
+  }
+  return html + '</div>';
+}
+
 function renderPlanner() {
   const C = window.MasarUiCore;
   const dayKey = activeDayKey();
@@ -1674,7 +1773,7 @@ function renderPlanner() {
     (dayKey !== today() ? '<button type="button" class="filter accent" data-act="plannerToday">اليوم</button>' : '') +
     '</div>' +
     '<div class="seg" role="group" aria-label="طريقة عرض المخطط">' +
-    [['list', 'list', 'قائمة'], ['week', 'week', 'أسبوع'], ['month', 'cal', 'شهر'], ['board', 'board', 'لوحة']].map(([k, ic, lbl]) =>
+    [['list', 'list', 'قائمة'], ['cards', 'cards', 'بطاقات'], ['week', 'week', 'أسبوع'], ['month', 'cal', 'شهر'], ['board', 'board', 'لوحة']].map(([k, ic, lbl]) =>
       '<button type="button" class="' + (plannerView === k ? 'on' : '') + '" data-act="plannerView" data-v="' + k + '" aria-pressed="' + (plannerView === k) + '">' + icon(ic, '', 16) + lbl + '</button>'
     ).join('') + '</div></div>';
 
@@ -1730,6 +1829,8 @@ function renderPlanner() {
       return '<div class="kanban-col" data-drop-status="' + st + '"><h3>' + lbl + ' <span class="count">' + list.length + '</span></h3>' + cards + '</div>';
     }).join('');
     bodyHtml = '<div class="kanban">' + colHtml + '</div>';
+  } else if (plannerView === 'cards') {
+    bodyHtml = renderTimelineCardsHTML();
   } else {
     bodyHtml = strip + plannerAgendaHTML(dayKey, uiPrefs.listMode === 'timeline');
   }
@@ -2871,9 +2972,10 @@ async function action(a, v) {
       break;
     case 'calendar': clearAll(); screen = 'agenda'; plannerView = 'month'; close(); render(true); break;
     case 'plannerView':
-      plannerView = ['list', 'week', 'month', 'board'].includes(v) ? v : 'list';
+      plannerView = ['list', 'cards', 'week', 'month', 'board'].includes(v) ? v : 'list';
+      try { localStorage.setItem('msr.plannerView', plannerView); } catch {}
       if (plannerView === 'board') viewMode = 'board';
-      else if (plannerView === 'list') viewMode = 'list';
+      else if (plannerView === 'list' || plannerView === 'cards') viewMode = 'list';
       screen = 'agenda';
       render();
       break;

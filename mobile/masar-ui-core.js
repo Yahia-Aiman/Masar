@@ -44,6 +44,7 @@
     alert: 'M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18Zm0 4.5v5m0 3.5h.01',
     bolt: 'M14 2 4 14h7l-1 8 10-12h-8Z',
     tools: 'M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z',
+    cards: 'M4 5h16q2 0 2 2v4q0 2-2 2H4q-2 0-2-2V7q0-2 2-2Zm0 10h16q2 0 2 2v1q0 2-2 2H4q-2 0-2-2v-1q0-2 2-2Z',
   };
 
   const ICON_ALIAS = {
@@ -345,6 +346,17 @@
     return s;
   }
 
+  function examDisplayTitle(task, courseName) {
+    const raw = String(task?.title || '').trim();
+    const stripped = raw.replace(
+      /^(?:امتحان\s+الفاينال|امتحان\s+فاينال|امتحان\s+ميدتيرم|امتحان\s+ميدترم|امتحان|فاينال|فاينل|final\s+exam|midterm\s+exam|exam)\s*[-–—:·|]\s*/i,
+      ''
+    ).trim();
+    const isGeneric = !stripped || /^(?:امتحان|امتحان\s+الفاينال|فاينال|فاينل|ميدتيرم|ميدترم|final(?:\s+exam)?|midterm(?:\s+exam)?|exam)$/i.test(stripped);
+    if (!isGeneric) return stripped;
+    return String(courseName || '').trim() || raw || 'امتحان';
+  }
+
   function buildStudyNoteKey(accountScope, courseId, docKey) {
     const clean = (v, max) => String(v || 'general').trim().replace(/[^a-zA-Z0-9_\-:.]/g, '_').slice(0, max) || 'general';
     return clean(accountScope || 'local', 48) + '::' + clean(courseId || 'general', 48) + '::' + clean(docKey || 'note', 72);
@@ -382,6 +394,7 @@
     getFeaturedExam,
     getSummaryUpcoming,
     getCourseProgressList,
+    examDisplayTitle,
     formatTimerClock,
     renderDialTicksSvg,
     buildStudyNoteKey,

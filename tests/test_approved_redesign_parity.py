@@ -86,6 +86,16 @@ class TestApprovedRedesignAssetsAndSafety(unittest.TestCase):
             res = subprocess.run(["node", "--check", str(fp)], capture_output=True, text=True, check=False)
             self.assertEqual(res.returncode, 0, f"node --check failed for {fp}: {res.stderr}")
 
+    def test_cards_timeline_view_and_exam_title_wired_on_desktop_and_mobile(self):
+        for fp in (ROOT / "app" / "ui" / "app.js", ROOT / "mobile" / "mobile-app.js"):
+            txt = fp.read_text(encoding="utf-8")
+            for tok in ("examDisplayTitle", "function timelineCardHTML(", "function renderTimelineCardsHTML(", "['cards', 'cards', 'بطاقات']", "msr.plannerView"):
+                self.assertIn(tok, txt, f"Missing {tok} in {fp}")
+        for css_fp in (ROOT / "app" / "ui" / "masar-redesign.css", ROOT / "mobile" / "masar-redesign.css"):
+            css = css_fp.read_text(encoding="utf-8")
+            for sel in (".tl-entry", ".tl-axis", ".tl-pin", ".tl-card.is-next", ".tl-waves"):
+                self.assertIn(sel, css, f"Missing {sel} in {css_fp}")
+
 
 class TestMasarUiCoreNodeVM(unittest.TestCase):
     def test_calendar_progress_summary_and_dial_invariants(self):
@@ -151,6 +161,13 @@ const pathCount = (ticks.match(/<path /g) || []).length;
 assert(pathCount === 61, 'Expected 61 dial ticks, got ' + pathCount);
 assert(C.normalizeDuration(45) === 45 && C.normalizeDuration(999) === 25, 'normalizeDuration wrong');
 assert(C.formatTimerClock(65) === '01:05', 'formatTimerClock wrong');
+
+// 6. examDisplayTitle strips generic prefixes & falls back to courseName when bare
+assert(C.examDisplayTitle({{ title: 'امتحان الفاينال — Technical Writing' }}, 'Programming I fall 2026') === 'Technical Writing', 'Arabic exam prefix strip failed');
+assert(C.examDisplayTitle({{ title: 'Final Exam — Discrete Structures' }}, 'Wrong Course') === 'Discrete Structures', 'English exam prefix strip failed');
+assert(C.examDisplayTitle({{ title: 'امتحان' }}, 'Linear Algebra') === 'Linear Algebra', 'Bare exam fallback failed');
+assert(C.examDisplayTitle({{ title: 'Quiz 2 — Matrices' }}, 'Linear Algebra') === 'Quiz 2 — Matrices', 'Non-prefixed title mutated');
+assert(typeof C.ICONS.cards === 'string' && C.ICONS.cards.length > 10, 'Missing cards icon');
 console.log('CORE_VM_PASS');
 """
         res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False, encoding="utf-8")
