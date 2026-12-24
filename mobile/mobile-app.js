@@ -1129,6 +1129,11 @@ let month = mon();
 let screen = 'agenda';
 let tabState = 'active';
 let matKindFilter = 'all';
+let matSourceFilter = '';
+let teamsCourseId = '';
+let teamsPath = ['General'];
+let teamsFileType = 'all';
+let teamsSearch = '';
 let gradeKindFilter = 'all';
 let waGroupFilter = '';
 let waCatFilter = 'all';
@@ -2395,7 +2400,77 @@ function agenda() {
 
 function specialListView(kind) {
   const isGrd = kind === 'grades';
-  const pool = (isGrd ? semesterGrades() : semesterMaterials()).filter((t) => (!courseFilter || t.courseId === courseFilter) && (!search || matches(t)));
+  const Explorer = !isGrd ? window.MasarTeamsExplorer : null;
+  const allSemPool = isGrd ? semesterGrades() : semesterMaterials();
+  const revBar = !isGrd && allSemPool.length
+    ? '<div class="panel rev-progress"><div class="between"><span>تقدّم المراجعة</span><strong>' + allSemPool.filter((x) => x.reviewed).length + ' / ' + allSemPool.length + '</strong></div></div>'
+    : '';
+  if (Explorer) {
+    const teamsMats = allSemPool.filter((t) => Explorer.getItemSource(t) === 'teams');
+    const waMats = allSemPool.filter((t) => Explorer.getItemSource(t) === 'whatsapp');
+    const activeSource = matSourceFilter || (teamsMats.length ? 'teams' : (waMats.length ? 'whatsapp' : 'all'));
+    const sourceTabsHtml = Explorer.renderSourceTabs({ allMaterials: allSemPool, activeSource });
+    if (activeSource === 'teams') {
+      return topBanners() + revBar + sourceTabsHtml + Explorer.renderTeamsExplorer({
+        courses: semesterCourses(),
+        items: teamsMats,
+        activeCourseId: teamsCourseId || courseFilter || '',
+        currentPath: teamsPath,
+        fileTypeFilter: teamsFileType,
+        searchQuery: teamsSearch,
+        isMobile: true,
+        getCourseIdentity,
+        buildPreview: buildMobilePreview,
+        directFileUrl: (fid) => fid,
+        pdfStats: {},
+      });
+    }
+    if (activeSource === 'whatsapp') {
+      const waShown = waMats.filter((t) => (!courseFilter || t.courseId === courseFilter) && (!search || matches(t)));
+      if (!waShown.length) {
+        return topBanners() + revBar + sourceTabsHtml + '<div class="empty">' + icon('whatsapp') + '<h2>لا توجد ملفات WhatsApp بعد</h2>' + btn('whatsapp', 'فتح واتساب', 'whatsapp', 'primary') + '</div>';
+      }
+      const waGroups = new Map();
+      for (const t of waShown) {
+        const gn = String(t.whatsappGroup || (typeof waGroupName === 'function' ? waGroupName(t) : '') || 'واتساب').trim();
+        if (!waGroups.has(gn)) waGroups.set(gn, []);
+        waGroups.get(gn).push(t);
+      }
+      let waHtml = topBanners() + revBar + sourceTabsHtml;
+      for (const [gn, g] of waGroups) {
+        const k = 'wa:' + gn;
+        const open = !folded.has(k);
+        waHtml += '<section class="group"><h2><button class="secttitle" data-act="fold" data-v="' + esc(k) + '" aria-expanded="' + open + '"><span class="daytitle"><bdi>' + esc(gn) + '</bdi></span><span class="count">' + g.length + '</span><span class="dayrule"></span>' + icon('down', 'fold') + '</button></h2>' +
+          (open ? '<div class="mat-list">' + g.map((t) => materialCardHTML(t, materialKindLabel(t))).join('') + '</div>' : '') + '</section>';
+      }
+      return waHtml;
+    }
+    const filteredSrcPool = activeSource !== 'all' ? allSemPool.filter((t) => Explorer.getItemSource(t) === activeSource) : allSemPool;
+    const pool = filteredSrcPool.filter((t) => (!courseFilter || t.courseId === courseFilter) && (!search || matches(t)));
+    const tabsMeta = MATERIAL_KINDS;
+    const tabsBar = topBanners() + mobileCourseBar() + revBar + sourceTabsHtml + '<div class="tabbar"><div class="tabs">' +
+      tabsMeta.map((mk) => {
+        const cnt = mk.key === 'all' ? pool.length : pool.filter((t) => materialKind(t) === mk.key).length;
+        return '<button data-act="matKind" data-v="' + mk.key + '" class="tab ' + (matKindFilter === mk.key ? 'active' : '') + '">' + mk.label + '<span class="count">' + cnt + '</span></button>';
+      }).join('') + '</div></div>';
+    const shown = matKindFilter === 'all' ? pool : pool.filter((t) => materialKind(t) === matKindFilter);
+    if (!shown.length) return tabsBar + '<div class="empty">' + icon('materials') + '<h2>لا توجد محاضرات أو لابات بعد</h2>' + btn('new', 'إضافة شرح', 'plus', 'primary') + '</div>';
+    if (courseFilter) return tabsBar + '<div class="mat-list">' + shown.map((t) => materialCardHTML(t, materialKindLabel(t))).join('') + '</div>';
+    const groups = new Map();
+    for (const t of shown) {
+      const k = 'm:' + (t.courseId || '_general');
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(t);
+    }
+    let html = tabsBar;
+    for (const [k, g] of [...groups].sort(([a], [b]) => getCourseIdentity(courseById(a.slice(2))).name.localeCompare(getCourseIdentity(courseById(b.slice(2))).name, 'ar'))) {
+      const open = !folded.has(k);
+      html += '<section class="group"><h2><button class="secttitle" data-act="fold" data-v="' + esc(k) + '" aria-expanded="' + open + '"><span class="daytitle"><bdi>' + esc(getCourseIdentity(courseById(k.slice(2))).name) + '</bdi></span><span class="count">' + g.length + '</span><span class="dayrule"></span>' + icon('down', 'fold') + '</button></h2>' +
+        (open ? '<div class="mat-list">' + g.map((t) => materialCardHTML(t, materialKindLabel(t))).join('') + '</div>' : '') + '</section>';
+    }
+    return html;
+  }
+  const pool = allSemPool.filter((t) => (!courseFilter || t.courseId === courseFilter) && (!search || matches(t)));
   const tabsMeta = isGrd ? GRADE_KINDS : MATERIAL_KINDS;
   const activeFilter = isGrd ? gradeKindFilter : matKindFilter;
   const actName = isGrd ? 'gradeKind' : 'matKind';
@@ -2407,9 +2482,6 @@ function specialListView(kind) {
     ? '<div class="panel" style="margin-bottom:10px;font-size:.82rem"><strong>ملخص درجات أعمال السنة (' + cgShown.length + ')</strong><div class="cg-items" style="margin-top:6px">' +
       cgShown.slice(0, 12).map((g) => '<span class="cg-item"><bdi>' + esc(g.title) + ': ' + esc(g.earned) + '/' + esc(g.max) + '</bdi></span>').join('') +
       '</div></div>'
-    : '';
-  const revBar = !isGrd && pool.length
-    ? '<div class="panel rev-progress"><div class="between"><span>تقدّم المراجعة</span><strong>' + pool.filter((x) => x.reviewed).length + ' / ' + pool.length + '</strong></div></div>'
     : '';
   const tabsBar = topBanners() + mobileCourseBar() + cgSummary + revBar + '<div class="tabbar"><div class="tabs">' +
     tabsMeta.map((mk) => {
@@ -3137,6 +3209,25 @@ async function action(a, v) {
     case 'materials': chosen = ''; typeFilter = ''; screen = 'materials'; folded.clear(); close(); render(true); break;
     case 'grades': chosen = ''; typeFilter = ''; screen = 'grades'; folded.clear(); close(); render(true); break;
     case 'matKind': matKindFilter = v || 'all'; render(); break;
+    case 'matSource':
+      matSourceFilter = v || 'all';
+      if (matSourceFilter === 'teams') { teamsFileType = 'all'; teamsSearch = ''; }
+      render(); break;
+    case 'teamsCourse':
+      teamsCourseId = v || ''; teamsPath = ['General']; teamsFileType = 'all'; teamsSearch = ''; render(); break;
+    case 'teamsOpenFolder':
+      teamsPath = String(v || '').split('/').filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
+      if (!teamsPath.length) teamsPath = ['General'];
+      teamsFileType = 'all'; teamsSearch = ''; render(); break;
+    case 'teamsBreadcrumb': {
+      const depthIdx = Math.max(0, parseInt(v, 10) || 0);
+      teamsPath = depthIdx === 0 ? [] : teamsPath.slice(0, depthIdx);
+      teamsFileType = 'all'; teamsSearch = ''; render(); break;
+    }
+    case 'teamsUp':
+      teamsPath = teamsPath.length > 1 ? teamsPath.slice(0, -1) : ['General'];
+      teamsFileType = 'all'; teamsSearch = ''; render(); break;
+    case 'teamsFileType': teamsFileType = v || 'all'; render(); break;
     case 'gradeKind': gradeKindFilter = v || 'all'; render(); break;
     case 'whatsapp': chosen = ''; typeFilter = ''; screen = 'whatsapp'; waAutoScrollPending = true; close(); render(true); break;
     case 'waGroup':
@@ -3164,7 +3255,15 @@ async function action(a, v) {
       $('#main').focus({ preventScroll: true });
       $('#main').scrollIntoView({ block: 'start' });
       break;
-    case 'course': courseFilter = courseFilter === v ? '' : v; close(); render(true); break;
+    case 'course':
+      courseFilter = courseFilter === v ? '' : v;
+      if (screen === 'materials') {
+        teamsCourseId = '';
+        teamsPath = ['General'];
+        teamsFileType = 'all';
+        teamsSearch = '';
+      }
+      close(); render(true); break;
     case 'courses': coursesDialog(); break;
     case 'fold': folded.has(v) ? folded.delete(v) : folded.add(v); render(); break;
     case 'expandLate': showAllLate = !showAllLate; render(); break;
@@ -3597,7 +3696,23 @@ document.addEventListener('change', async (e) => {
 });
 
 let waSearchDeb = null;
+let teamsSearchDeb = null;
 document.addEventListener('input', (e) => {
+  if (e.target && e.target.dataset && e.target.dataset.teamsSearch === '1') {
+    const val = String(e.target.value || '');
+    const caret = e.target.selectionStart;
+    teamsSearch = val;
+    clearTimeout(teamsSearchDeb);
+    teamsSearchDeb = setTimeout(() => {
+      render();
+      const inp = document.querySelector('[data-teams-search="1"]');
+      if (inp) {
+        inp.focus();
+        try { if (typeof caret === 'number') inp.setSelectionRange(caret, caret); } catch {}
+      }
+    }, 120);
+    return;
+  }
   if (e.target && e.target.id === 'studyNotesInput') {
     const ta = e.target;
     scheduleStudyNoteSave(ta.dataset.noteKey, ta.dataset.courseId, ta.dataset.docKey, ta.value);

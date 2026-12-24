@@ -2,9 +2,90 @@
 importScripts('teams-scanners.js');
 
 const MAX_SYNC_LOG = 30;
-const PDF_CONCURRENCY = 2;
+const PDF_CONCURRENCY = 1;
+const FOLDER_MIN_DELAY_MS = 3000;
+const FOLDER_MAX_DELAY_MS = 5000;
+const MAX_CRAWL_DEPTH = 6;
+const MAX_FOLDERS_PER_COURSE = 60;
 const CATALOG_CHUNK_MAX_BYTES = 6 * 1024 * 1024;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const humanDelay = (minMs = FOLDER_MIN_DELAY_MS, maxMs = FOLDER_MAX_DELAY_MS) =>
+  sleep(minMs + Math.floor(Math.random() * Math.max(1, maxMs - minMs + 1)));
+
+const BREAKER_COOLDOWN_429_MS = 60000;
+const AUTH_REDIRECT_HOST_RE = /^(?:login\.microsoftonline\.(?:com|us|de)|login\.windows\.net|login\.microsoft\.com|login\.live\.com|sts\.windows\.net|login\.chinacloudapi\.cn)$/i;
+const isAuthRedirectUrl = (u) => {
+  try {
+    const parsed = new URL(String(u || ''));
+    return parsed.protocol === 'https:' && AUTH_REDIRECT_HOST_RE.test(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+};
+const authOrLimitStatus = (resp) => ((resp && (resp.status === 401 || resp.status === 429)) ? resp.status : 401);
+
+// Shared persisted circuit breaker: immediately pauses crawling/downloads on 401/429 or auth redirect
+const TeamsSafetyBreaker = {
+  tripped: false,
+  status: 0,
+  reason: '',
+  trippedAt: 0,
+  loaded: false,
+  async hydrate() {
+    if (this.loaded) return;
+    this.loaded = true;
+    try {
+      const st = await chrome.storage.local.get(['masarSafetyBreaker']);
+      const b = st && st.masarSafetyBreaker;
+      if (b && b.tripped) {
+        this.tripped = true;
+        this.status = Number(b.status || 401);
+        this.reason = String(b.reason || '');
+        this.trippedAt = Number(b.trippedAt || 0);
+      }
+    } catch {}
+  },
+  persist() {
+    try {
+      void chrome.storage.local.set({
+        masarSafetyBreaker: {
+          tripped: this.tripped,
+          status: this.status,
+          reason: this.reason,
+          trippedAt: this.trippedAt,
+        },
+      });
+    } catch {}
+  },
+  reset(force = false) {
+    if (!force && this.tripped && this.status === 429) {
+      const elapsed = Date.now() - this.trippedAt;
+      if (elapsed < BREAKER_COOLDOWN_429_MS) return false;
+    }
+    this.tripped = false;
+    this.status = 0;
+    this.reason = '';
+    this.trippedAt = 0;
+    this.persist();
+    return true;
+  },
+  isTripped() {
+    return Boolean(this.tripped);
+  },
+  trip(status, reason = '') {
+    if (this.tripped) return;
+    this.tripped = true;
+    this.status = (status === 401 || status === 429) ? status : 401;
+    this.reason = reason || ('HTTP ' + this.status);
+    this.trippedAt = Date.now();
+    this.persist();
+    void appendSyncLog({
+      kind: 'safety',
+      title: 'حماية جلسة Teams',
+      detail: 'تم الإيقاف المؤقت (' + this.reason + ') لمنع تسجيل الخروج',
+    });
+  },
+};
 
 async function getConfig() {
   const stored = await chrome.storage.local.get([
@@ -158,8 +239,16 @@ async function fetchPdfBytesDirect(rawUrl, maxBytes = 26214400) {
   if (dl && dl !== rawUrl && isAllowedPdfFetchUrl(dl)) candidates.push(dl);
   candidates.push(rawUrl);
   for (const cand of candidates) {
+    if (TeamsSafetyBreaker.isTripped()) {
+      return { ok: false, circuitBroken: true, status: TeamsSafetyBreaker.status };
+    }
     try {
       const resp = await fetch(cand, { credentials: 'include' });
+      if (resp.status === 401 || resp.status === 429 || (resp.redirected && isAuthRedirectUrl(resp.url))) {
+        const st = authOrLimitStatus(resp);
+        TeamsSafetyBreaker.trip(st, st === 429 ? 'HTTP 429 (معدل طلبات مرتفع)' : 'HTTP 401 (انتهاء/رفض الجلسة)');
+        return { ok: false, circuitBroken: true, status: st };
+      }
       if (!resp.ok) continue;
       const clLen = Number(resp.headers.get('content-length') || 0);
       if (clLen > maxBytes) continue;
@@ -196,8 +285,16 @@ async function fetchAttachmentPreviewB64(rawUrl, fileName) {
   candidates.push(u);
 
   for (const cand of candidates) {
+    if (TeamsSafetyBreaker.isTripped()) {
+      return { ok: false, circuitBroken: true, status: TeamsSafetyBreaker.status };
+    }
     try {
       const resp = await fetch(cand, { credentials: 'include' });
+      if (resp.status === 401 || resp.status === 429 || (resp.redirected && isAuthRedirectUrl(resp.url))) {
+        const st = authOrLimitStatus(resp);
+        TeamsSafetyBreaker.trip(st, st === 429 ? 'HTTP 429 (معدل طلبات مرتفع)' : 'HTTP 401 (انتهاء/رفض الجلسة)');
+        return { ok: false, circuitBroken: true, status: st };
+      }
       if (!resp.ok) continue;
       const clLen = Number(resp.headers.get('content-length') || 0);
       if (clLen > 10500000) continue;
@@ -221,7 +318,7 @@ async function fetchAttachmentPreviewB64(rawUrl, fileName) {
 }
 
 // =========================================================
-// BACKGROUND PDF DOWNLOAD QUEUE (CONCURRENCY = 2 + FAILED RETRY)
+// BACKGROUND PDF DOWNLOAD QUEUE (CONCURRENCY = 1, HUMAN-PACED + CIRCUIT BREAKER)
 // =========================================================
 const PdfDownloadQueue = {
   items: [],
@@ -255,7 +352,11 @@ const PdfDownloadQueue = {
   },
 
   async retryFailed() {
+    await TeamsSafetyBreaker.hydrate();
     if (!this.failedJobs.length) return { ok: true, retried: 0 };
+    if (!TeamsSafetyBreaker.reset(false)) {
+      return { ok: false, retried: 0, error: 'فترة تهدئة نشطة بعد HTTP 429 — انتظر دقيقة ثم أعد المحاولة.' };
+    }
     const toRetry = [...this.failedJobs];
     this.failedJobs = [];
     this.syncFailedNames();
@@ -322,20 +423,29 @@ const PdfDownloadQueue = {
   },
 
   pump() {
-    while (this.active < PDF_CONCURRENCY && this.items.length > 0) {
+    if (TeamsSafetyBreaker.isTripped()) {
+      this.stats.pending = this.items.length + this.active;
+      void this.persistStats();
+      return;
+    }
+    while (this.active < PDF_CONCURRENCY && this.items.length > 0 && !TeamsSafetyBreaker.isTripped()) {
       const job = this.items.shift();
       this.active++;
       this.stats.pending = this.items.length + this.active;
-      this.runOne(job).finally(() => {
+      this.runOne(job).finally(async () => {
+        if (this.items.length > 0 && !TeamsSafetyBreaker.isTripped()) {
+          await humanDelay(FOLDER_MIN_DELAY_MS, FOLDER_MAX_DELAY_MS);
+        }
         this.active--;
         this.stats.pending = this.items.length + this.active;
         void this.persistStats();
-        if (this.items.length > 0) this.pump();
+        if (this.items.length > 0 && !TeamsSafetyBreaker.isTripped()) this.pump();
       });
     }
   },
 
   async runOne(job) {
+    if (TeamsSafetyBreaker.isTripped()) { this.recordFailure(job); return; }
     const cfg = await getConfig();
     if (!isAllowedLocalAppUrl(cfg.appUrl) || !cfg.syncToken) { this.recordFailure(job); return; }
     let fetched = null;
@@ -358,8 +468,18 @@ const PdfDownloadQueue = {
         });
       } catch {}
     }
+    if (fetched && fetched.circuitBroken) {
+      TeamsSafetyBreaker.trip(fetched.status || 401, fetched.status === 429 ? 'HTTP 429 (معدل طلبات مرتفع)' : 'HTTP 401 (انتهاء/رفض الجلسة)');
+      this.recordFailure(job);
+      return;
+    }
     if (!fetched || !fetched.ok || !fetched.base64Data) {
       fetched = await fetchPdfBytesDirect(job.restValueUrl || job.url, 26214400);
+    }
+    if (fetched && fetched.circuitBroken) {
+      TeamsSafetyBreaker.trip(fetched.status || 401, fetched.status === 429 ? 'HTTP 429 (معدل طلبات مرتفع)' : 'HTTP 401 (انتهاء/رفض الجلسة)');
+      this.recordFailure(job);
+      return;
     }
     if (!fetched || !fetched.ok || !fetched.base64Data) {
       this.recordFailure(job);
@@ -1038,12 +1158,18 @@ const SweepRunner = {
 
   async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = []) {
     const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || []] });
-    const files = [], folders = new Set();
+    const files = [], folders = new Set(), folderItemsMap = new Map();
     const seenFileKeys = new Set();
     let usedRest = false, activeCourse = courseFallback || '', channelUrl = '', siteUrl = '', sharePointFrameId = null;
+    let circuitBroken = false, circuitStatus = 0, breadcrumbPath = [], rowSignature = '';
     for (const fr of frameResults || []) {
       const r = fr && fr.result;
       if (!r || r.skippedStale || r.skippedMismatch) continue;
+      if (r.circuitBroken) {
+        circuitBroken = true;
+        circuitStatus = Number(r.status || 401);
+        TeamsSafetyBreaker.trip(circuitStatus, circuitStatus === 429 ? 'HTTP 429 (معدل طلبات مرتفع)' : 'HTTP 401 (انتهاء/رفض الجلسة)');
+      }
       if (r.usedRest) {
         usedRest = true;
         if (typeof fr.frameId === 'number') sharePointFrameId = fr.frameId;
@@ -1054,6 +1180,12 @@ const SweepRunner = {
       }
       if (r.activeCourse && !activeCourse) activeCourse = r.activeCourse;
       if (r.channelUrl && !channelUrl) channelUrl = r.channelUrl;
+      if (Array.isArray(r.breadcrumbPath) && r.breadcrumbPath.length > breadcrumbPath.length) {
+        breadcrumbPath = r.breadcrumbPath;
+      }
+      if (r.rowSignature && (!rowSignature || (r.files && r.files.length > 0) || (r.folders && r.folders.length > 0))) {
+        rowSignature = r.rowSignature;
+      }
       for (const f of (r.files || [])) {
         const k = (String(f.folder || '') + '|' + String(f.name || '')).toLowerCase();
         if (!seenFileKeys.has(k)) {
@@ -1062,62 +1194,208 @@ const SweepRunner = {
         }
       }
       for (const fld of (r.folders || [])) folders.add(fld);
+      for (const fi of (r.folderItems || [])) {
+        if (fi && fi.name && !folderItemsMap.has(fi.name.toLowerCase())) {
+          folderItemsMap.set(fi.name.toLowerCase(), fi);
+        }
+      }
     }
     const finalCourse = activeCourse || courseFallback || '';
     return {
       usedRest,
+      circuitBroken,
+      circuitStatus,
       siteUrl,
       sharePointFrameId,
       activeCourse: finalCourse,
       channelUrl,
+      breadcrumbPath,
+      rowSignature,
       files: files.map((f) => ({ ...f, courseGuess: finalCourse || f.courseGuess || '' })),
       folders: Array.from(folders),
+      folderItems: Array.from(folderItemsMap.values()),
     };
+  },
+
+  async crawlSharedFolderTree(tabId, resolvedCourse, pathStack, currentFolders, progressLabel, basePct, skipSiteUrls, state) {
+    if (this.stopRequested || TeamsSafetyBreaker.isTripped()) return;
+    if (pathStack.length >= MAX_CRAWL_DEPTH) return;
+    for (const fld of (currentFolders || [])) {
+      if (this.stopRequested || TeamsSafetyBreaker.isTripped()) return;
+      if (state.foldersVisited >= MAX_FOLDERS_PER_COURSE) return;
+      const cleanFld = String(fld || '').trim();
+      if (!cleanFld) continue;
+      const nextPath = [...pathStack, cleanFld];
+      const pathKey = nextPath.join('/').toLowerCase();
+      if (state.visitedPaths.has(pathKey)) continue;
+      state.visitedPaths.add(pathKey);
+      state.foldersVisited++;
+
+      const nextFolderLabel = nextPath.join(' / ');
+      await this.updateState({
+        pct: Math.min(92, basePct + Math.min(40, state.foldersVisited * 3)),
+        label: progressLabel + ' ← ' + nextFolderLabel + ' (انتظار بشري آمن)',
+      });
+
+      const clickRes = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: clickSharedFolderInFrame,
+        args: [cleanFld],
+      });
+      const clickedFrame = (clickRes || []).find((r) => r && r.result && r.result.clicked);
+      if (!clickedFrame) continue;
+      const activeFrameId = typeof clickedFrame.frameId === 'number' ? clickedFrame.frameId : null;
+
+      await humanDelay(FOLDER_MIN_DELAY_MS, FOLDER_MAX_DELAY_MS);
+      if (this.stopRequested || TeamsSafetyBreaker.isTripped()) return;
+
+      let sub = await this.scanSharedAcrossFrames(tabId, resolvedCourse, skipSiteUrls);
+      if (sub.circuitBroken) {
+        state.circuitBroken = true;
+        state.circuitStatus = sub.circuitStatus;
+        return;
+      }
+      if (!sub.files.length && !sub.folders.length && (!sub.rowSignature || sub.rowSignature === state.lastSignature)) {
+        await sleep(1800);
+        if (this.stopRequested || TeamsSafetyBreaker.isTripped()) return;
+        sub = await this.scanSharedAcrossFrames(tabId, resolvedCourse, skipSiteUrls);
+        if (sub.circuitBroken) {
+          state.circuitBroken = true;
+          state.circuitStatus = sub.circuitStatus;
+          return;
+        }
+      }
+      const prevSig = state.lastSignature;
+      const navChanged = Boolean(
+        (sub.rowSignature && sub.rowSignature !== prevSig)
+        || (Array.isArray(sub.breadcrumbPath) && sub.breadcrumbPath.some((seg) => seg.toLowerCase() === cleanFld.toLowerCase()))
+      );
+      if (!navChanged) {
+        // Click did not navigate into the folder; skip without polluting parent files under child path
+        continue;
+      }
+      if (sub.rowSignature) state.lastSignature = sub.rowSignature;
+
+      for (const f of sub.files) {
+        const tagged = {
+          ...f,
+          folder: nextFolderLabel,
+          folderPath: [...nextPath],
+          courseGuess: resolvedCourse || f.courseGuess,
+        };
+        const fk = (pathKey + '|' + String(tagged.name || '')).toLowerCase();
+        if (!state.seenKeys.has(fk)) {
+          state.seenKeys.add(fk);
+          state.allFiles.push(tagged);
+        }
+      }
+      state.allFolders.add(nextFolderLabel);
+
+      if (sub.folders.length > 0 && nextPath.length < MAX_CRAWL_DEPTH) {
+        await this.crawlSharedFolderTree(tabId, resolvedCourse, nextPath, sub.folders, progressLabel, basePct, skipSiteUrls, state);
+        if (this.stopRequested || TeamsSafetyBreaker.isTripped()) return;
+      }
+
+      // Navigate cleanly back to parent folder in the exact SharePoint frame that was clicked!
+      const parentLabel = pathStack[pathStack.length - 1] || 'General';
+      const isLeavingRootReplacement = nextPath.length === 2;
+      const backTarget = activeFrameId !== null ? { tabId, frameIds: [activeFrameId] } : { tabId, allFrames: true };
+      const backRes = await chrome.scripting.executeScript({
+        target: backTarget,
+        func: navigateBackFromSharedFolder,
+        args: [parentLabel, isLeavingRootReplacement],
+      });
+      let didNavBack = (backRes || []).some((r) => r && r.result && r.result.navigated);
+      if (!didNavBack && isLeavingRootReplacement) {
+        const rootBackRes = await chrome.scripting.executeScript({
+          target: backTarget,
+          func: goBackToGeneralSharedInFrame,
+        });
+        didNavBack = (rootBackRes || []).some((r) => r && r.result && r.result.clicked);
+      }
+      // Restore parent signature so sibling navigation compares against parent, NOT previous child!
+      state.lastSignature = prevSig;
+      await humanDelay(FOLDER_MIN_DELAY_MS, FOLDER_MAX_DELAY_MS);
+      if (!didNavBack) {
+        // Avoid clicking sibling folders while still stuck inside the previous child folder
+        break;
+      }
+    }
   },
 
   async collectSharedForCourse(tabId, courseName, progressLabel, basePct, skipSiteUrls = []) {
     await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
-    let base = { usedRest: false, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', files: [], folders: [] };
+    let base = { usedRest: false, circuitBroken: false, circuitStatus: 0, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', breadcrumbPath: [], rowSignature: '', files: [], folders: [] };
 
     for (let attempt = 0; attempt < 11; attempt++) {
-      if (this.stopRequested) break;
+      if (this.stopRequested || TeamsSafetyBreaker.isTripped()) break;
       await sleep(1000);
       if ((attempt === 3 || attempt === 6) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
         await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
       }
       base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls);
+      if (base.circuitBroken) break;
       if (base.usedRest && (base.files.length > 0 || attempt >= 2)) break;
       if (!base.usedRest && base.files.length > 0 && attempt >= 3) break;
     }
 
     const resolvedCourse = courseName || base.activeCourse;
-    const allFiles = [...base.files];
-    const seenKeys = new Set(allFiles.map((f) => (String(f.folder || '') + '|' + String(f.name || '')).toLowerCase()));
+    if (base.circuitBroken || TeamsSafetyBreaker.isTripped()) {
+      return {
+        circuitBroken: true,
+        circuitStatus: base.circuitStatus || TeamsSafetyBreaker.status || 401,
+        siteUrl: base.siteUrl,
+        sharePointFrameId: base.sharePointFrameId,
+        activeCourse: resolvedCourse,
+        channelUrl: base.channelUrl,
+        files: [],
+        folders: [],
+      };
+    }
+
+    const rootStack = ['General'];
+    const allFiles = base.files.map((f) => {
+      if (Array.isArray(f.folderPath) && f.folderPath.length > 0) return f;
+      const segs = String(f.folder || 'General').split('/').map((s) => s.trim()).filter(Boolean);
+      return { ...f, folder: segs.join(' / ') || 'General', folderPath: segs.length ? segs : ['General'] };
+    });
+    const seenKeys = new Set(allFiles.map((f) => ((f.folderPath || [f.folder || 'General']).join('/') + '|' + String(f.name || '')).toLowerCase()));
+    const allFolders = new Set(base.folders);
 
     if (!base.usedRest && base.folders.length > 0) {
-      for (const fld of base.folders.slice(0, 10)) {
-        if (this.stopRequested) break;
-        await this.updateState({ pct: basePct, label: progressLabel + ' ← مجلد ' + fld });
-        const clickRes = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: clickSharedFolderInFrame, args: [fld] });
-        if (!(clickRes || []).some((r) => r && r.result && r.result.clicked)) continue;
-        await sleep(2200);
-        const sub = await this.scanSharedAcrossFrames(tabId, resolvedCourse, skipSiteUrls);
-        for (const f of sub.files) {
-          const tagged = { ...f, folder: f.folder && f.folder !== 'General' ? f.folder : fld, courseGuess: resolvedCourse || f.courseGuess };
-          const k = (String(tagged.folder) + '|' + String(tagged.name)).toLowerCase();
-          if (!seenKeys.has(k)) { seenKeys.add(k); allFiles.push(tagged); }
-        }
-        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: goBackToGeneralSharedInFrame });
-        await sleep(1400);
+      const crawlState = {
+        allFiles,
+        allFolders,
+        seenKeys,
+        visitedPaths: new Set(['general']),
+        foldersVisited: 0,
+        lastSignature: base.rowSignature || '',
+        circuitBroken: false,
+        circuitStatus: 0,
+      };
+      await this.crawlSharedFolderTree(tabId, resolvedCourse, rootStack, base.folders, progressLabel, basePct, skipSiteUrls, crawlState);
+      if (crawlState.circuitBroken || TeamsSafetyBreaker.isTripped()) {
+        return {
+          circuitBroken: true,
+          circuitStatus: crawlState.circuitStatus || TeamsSafetyBreaker.status || 401,
+          siteUrl: base.siteUrl,
+          sharePointFrameId: base.sharePointFrameId,
+          activeCourse: resolvedCourse,
+          channelUrl: base.channelUrl,
+          files: allFiles,
+          folders: Array.from(allFolders),
+        };
       }
     }
     return {
+      circuitBroken: false,
+      circuitStatus: 0,
       siteUrl: base.siteUrl,
       sharePointFrameId: base.sharePointFrameId,
       activeCourse: resolvedCourse,
       channelUrl: base.channelUrl,
       files: allFiles,
-      folders: base.folders,
+      folders: Array.from(allFolders),
     };
   },
 
@@ -1206,6 +1484,11 @@ const SweepRunner = {
         continue;
       }
       const shared = await this.collectSharedForCourse(tabId, cname, '(' + (i + 1) + '/' + confirmed.length + ') ' + cname, Math.min(95, pct + 8), seenSiteUrls);
+      if (shared.circuitBroken || TeamsSafetyBreaker.isTripped()) {
+        errs.push('تم إيقاف السحب مؤقتاً لحماية حساب Teams (HTTP ' + (shared.circuitStatus || TeamsSafetyBreaker.status || 401) + ')');
+        perCourseLog.push('⚠️ ' + cname + ': إيقاف وقائي لحماية الجلسة');
+        break;
+      }
       visited++;
       if (shared.siteUrl && !seenSiteUrls.includes(shared.siteUrl.toLowerCase())) {
         seenSiteUrls.push(shared.siteUrl.toLowerCase());
@@ -1258,6 +1541,10 @@ const SweepRunner = {
       return { ok: false, error: 'فعّل مادة واحدة على الأقل في خانة «عندي» من الخطوة 1 أولاً.' };
     }
 
+    await TeamsSafetyBreaker.hydrate();
+    if (!TeamsSafetyBreaker.reset(false)) {
+      return { ok: false, error: 'فترة تهدئة وقائية نشطة بعد HTTP 429 — انتظر دقيقة لحماية حساب Teams ثم أعد المحاولة.' };
+    }
     this.stopRequested = false;
     await this.updateState({ running: true, kind, pct: 5, label: 'جاري البدء في الخلفية...', statusText: '', statusKind: '', diffPreview: null });
     updateBadge('...', '#5d69e6');
@@ -1309,10 +1596,18 @@ const SweepRunner = {
             statusKind: 'ok',
           });
         } else if (kind === 'scan_shared_open') {
-          await this.updateState({ pct: 18, label: 'فتح تبويب Shared وقراءة كل المجلدات والملفات...' });
+          await this.updateState({ pct: 18, label: 'فتح تبويب Shared وقراءة كل المجلدات الفرعية بإيقاع بشري آمن...' });
           const shared = await this.collectSharedForCourse(tabId, '', 'سحب ملفات القناة الحالية', 35, []);
           const cname = shared.activeCourse || 'SharePoint';
-          if (!shared.files.length) {
+          if (shared.circuitBroken || TeamsSafetyBreaker.isTripped()) {
+            await this.updateState({
+              running: false,
+              pct: 0,
+              label: 'تم الإيقاف الوقائي',
+              statusText: 'تم إيقاف السحب مؤقتاً لحماية حساب Teams (استجابة ' + (shared.circuitStatus || TeamsSafetyBreaker.status || 401) + '). انتظر قليلاً وتأكد أن الجلسة فعّالة ثم أعد المحاولة.',
+              statusKind: 'err',
+            });
+          } else if (!shared.files.length) {
             await this.updateState({
               running: false,
               pct: 0,
@@ -1367,7 +1662,15 @@ const SweepRunner = {
           await this.updateState({ pct: 25, label: 'قراءة المحاضرات والـ PDF من القناة الحالية...' });
           const shared = await this.collectSharedForCourse(tabId, '', 'نشر للكتالوج', 55);
           const cname = shared.activeCourse || 'مادة Teams';
-          if (!shared.files.length) {
+          if (shared.circuitBroken || TeamsSafetyBreaker.isTripped()) {
+            await this.updateState({
+              running: false,
+              pct: 0,
+              label: 'تم الإيقاف الوقائي',
+              statusText: 'تم إيقاف النشر مؤقتاً لحماية حساب Teams (HTTP ' + (shared.circuitStatus || TeamsSafetyBreaker.status || 401) + ').',
+              statusKind: 'err',
+            });
+          } else if (!shared.files.length) {
             await this.updateState({ running: false, pct: 0, statusText: 'لم يُعثر على ملفات في Shared لهذه المادة للنشر.', statusKind: 'err' });
           } else {
             const res = await publishCoursesChunkedToCatalog(

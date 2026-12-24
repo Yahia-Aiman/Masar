@@ -47,6 +47,8 @@ ALLOWED_DEPLOY_FILES = {
     "masar-redesign.css",
     "masar-idb.js",
     "masar-catalog.js",
+    "masar-teams-explorer.js",
+    "masar-teams-explorer.css",
     "ar.ttf",
     "arb.ttf",
     "en.ttf",

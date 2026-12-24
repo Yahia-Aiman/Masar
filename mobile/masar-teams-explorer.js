@@ -1,0 +1,589 @@
+/* Masar Shared Module: Extensible Source Separation & Microsoft Teams File Explorer
+ * Zero dependencies, zero inline event handlers, zero sample data, strict XSS escaping.
+ * Byte-identical between app/ui/ and mobile/.
+ */
+(function (global) {
+  'use strict';
+
+  const SOURCE_META = {
+    teams: { key: 'teams', label: 'Microsoft Teams', shortLabel: 'Teams' },
+    whatsapp: { key: 'whatsapp', label: 'WhatsApp', shortLabel: 'WhatsApp' },
+    outlook: { key: 'outlook', label: 'Outlook', shortLabel: 'Outlook' },
+    manual: { key: 'manual', label: 'يدوي / أخرى', shortLabel: 'يدوي' },
+    all: { key: 'all', label: 'الكل / أخرى', shortLabel: 'الكل' },
+  };
+
+  const TYPE_EXT_MAP = {
+    pdf: 'pdf',
+    ppt: 'ppt', pptx: 'ppt', ppsx: 'ppt',
+    doc: 'word', docx: 'word', rtf: 'word', odt: 'word',
+    xls: 'excel', xlsx: 'excel', csv: 'excel', ods: 'excel',
+    mp4: 'video', mkv: 'video', mov: 'video', avi: 'video', webm: 'video',
+    png: 'image', jpg: 'image', jpeg: 'image', webp: 'image', gif: 'image',
+    zip: 'archive', rar: 'archive', '7z': 'archive', tar: 'archive', gz: 'archive',
+  };
+
+  const FILTER_TYPES = [
+    { key: 'all', label: 'All Documents' },
+    { key: 'word', label: 'Word' },
+    { key: 'excel', label: 'Excel' },
+    { key: 'ppt', label: 'PowerPoint' },
+    { key: 'pdf', label: 'PDF' },
+    { key: 'video', label: 'Video' },
+  ];
+
+  function esc(val) {
+    return String(val == null ? '' : val).replace(/[&<>"']/g, (ch) => (
+      ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '"' ? '&quot;' : '&#39;'
+    ));
+  }
+
+  function safeHexColor(raw) {
+    const s = String(raw || '').trim();
+    return /^#[0-9a-f]{6}$/i.test(s) ? s : '#6874ee';
+  }
+
+  function safeHttpUrl(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    try {
+      const u = new URL(s);
+      if (u.protocol === 'https:' || u.protocol === 'http:') return u.href;
+    } catch {}
+    return '';
+  }
+
+  function getItemSource(task) {
+    if (!task || typeof task !== 'object') return 'manual';
+    const explicit = String(task.source || '').trim().toLowerCase();
+    if (explicit === 'teams' || explicit === 'whatsapp' || explicit === 'outlook' || explicit === 'manual') {
+      return explicit;
+    }
+    const st = String(task.sourceType || '').trim().toLowerCase();
+    if (st === 'whatsapp' || task.whatsappGroup || task.type === 'wa_notice') return 'whatsapp';
+    if (st === 'outlook') return 'outlook';
+    if (st === 'teams') return 'teams';
+    if (String(task.sourceName || '').toLowerCase().includes('shared/')) return 'teams';
+    if (String(task.folder || '').trim()) return 'teams';
+    return 'manual';
+  }
+
+  function getSourceLabel(sourceKey) {
+    const m = SOURCE_META[sourceKey] || SOURCE_META.manual;
+    return m.shortLabel;
+  }
+
+  function detectFileType(name, task) {
+    const cleanName = String(name || '').split('?')[0].split('#')[0].trim();
+    if (cleanName.includes('.')) {
+      const ext = cleanName.split('.').pop().toLowerCase();
+      if (TYPE_EXT_MAP[ext]) return TYPE_EXT_MAP[ext];
+    }
+    const explicit = String((task && task.fileType) || '').trim().toLowerCase();
+    if (explicit && ['pdf', 'ppt', 'word', 'excel', 'video', 'image', 'archive'].includes(explicit)) {
+      return explicit;
+    }
+    return 'other';
+  }
+
+  function normalizeFolderSegments(task) {
+    if (!task || typeof task !== 'object') return ['General'];
+    let rawParts = [];
+    if (Array.isArray(task.folderPath) && task.folderPath.length) {
+      for (const item of task.folderPath.slice(0, 32)) {
+        rawParts.push(...String(item || '').split(/[/\\]+/));
+      }
+    } else if (typeof task.folder === 'string' && task.folder.trim()) {
+      rawParts = task.folder.split(/[/\\]+/);
+    } else {
+      const notes = String(task.notes || '');
+      const m = notes.match(/مجلد Teams \(Shared\):\s*(.+)/);
+      if (m && m[1]) {
+        rawParts = m[1].split(/[/\\]+/);
+      }
+    }
+    let segs = rawParts
+      .map((s) => String(s || '').replace(/[\x00-\x1f\x7f\u2066-\u2069]/g, '').trim())
+      .filter((s) => s && s !== '.' && s !== '..');
+    while (segs.length && /^(documents|shared documents|المستندات)$/i.test(segs[0])) {
+      segs.shift();
+    }
+    segs = segs.slice(0, 8);
+    if (!segs.length) return ['General'];
+    // Normalize Teams Education root replacement: Class Materials lives under General
+    if (/^class materials$/i.test(segs[0])) {
+      segs = ['General', ...segs];
+    }
+    return segs;
+  }
+
+  function makeFolderNode(name, path) {
+    return {
+      name,
+      path: path.slice(),
+      folders: new Map(),
+      files: [],
+      totalFiles: 0,
+      latestModified: '',
+      modifiedBy: '',
+    };
+  }
+
+  function buildFolderTree(items) {
+    const root = makeFolderNode('Documents', []);
+    const list = Array.isArray(items) ? items : [];
+    for (const task of list) {
+      if (!task || typeof task !== 'object') continue;
+      const segs = normalizeFolderSegments(task);
+      let node = root;
+      const accPath = [];
+      for (const seg of segs) {
+        accPath.push(seg);
+        let child = null;
+        for (const [k, v] of node.folders.entries()) {
+          if (k.toLowerCase() === seg.toLowerCase()) { child = v; break; }
+        }
+        if (!child) {
+          child = makeFolderNode(seg, accPath);
+          node.folders.set(seg, child);
+        }
+        node = child;
+      }
+
+      const atts = Array.isArray(task.attachments) && task.attachments.length
+        ? task.attachments
+        : [{ id: '', name: task.title || 'ملف', originalUrl: '', localFileId: '' }];
+      const modAt = String(task.modifiedAt || '').trim() || extractModFromNotes(task.notes);
+      const modBy = String(task.modifiedBy || task.author || '').trim();
+
+      for (const att of atts) {
+        const fname = String((att && att.name) || task.title || 'ملف').trim();
+        const ftype = detectFileType(fname, task);
+        node.files.push({
+          task,
+          att: att || {},
+          name: fname,
+          fileType: ftype,
+          modifiedAt: modAt,
+          modifiedBy: modBy,
+          localFileId: String((att && att.localFileId) || ''),
+          originalUrl: safeHttpUrl((att && (att.originalUrl || att.previewUrl)) || ''),
+          isReviewed: Boolean(task.reviewed),
+          folderPath: segs.slice(),
+        });
+      }
+    }
+
+    // Ensure General folder always exists at root so breadcrumb Documents > General works even when empty
+    if (!root.folders.has('General')) {
+      let hasGen = false;
+      for (const k of root.folders.keys()) if (k.toLowerCase() === 'general') hasGen = true;
+      if (!hasGen) root.folders.set('General', makeFolderNode('General', ['General']));
+    }
+
+    function rollup(n) {
+      let total = n.files.length;
+      let latest = '';
+      let author = '';
+      for (const f of n.files) {
+        if (f.modifiedAt && (!latest || f.modifiedAt > latest)) latest = f.modifiedAt;
+        if (f.modifiedBy && !author) author = f.modifiedBy;
+      }
+      for (const child of n.folders.values()) {
+        rollup(child);
+        total += child.totalFiles;
+        if (child.latestModified && (!latest || child.latestModified > latest)) latest = child.latestModified;
+        if (child.modifiedBy && !author) author = child.modifiedBy;
+      }
+      n.totalFiles = total;
+      n.latestModified = latest;
+      n.modifiedBy = author;
+    }
+    rollup(root);
+    return root;
+  }
+
+  function extractModFromNotes(notes) {
+    const m = String(notes || '').match(/آخر تعديل:\s*(.+)/);
+    return m && m[1] ? m[1].trim().slice(0, 60) : '';
+  }
+
+  function resolveNodeByPath(root, pathSegs) {
+    let cur = root;
+    const resolved = [];
+    for (const seg of (pathSegs || [])) {
+      const target = String(seg || '').trim().toLowerCase();
+      if (!target) continue;
+      let next = null;
+      for (const [k, v] of cur.folders.entries()) {
+        if (k.toLowerCase() === target) { next = v; break; }
+      }
+      if (!next) break;
+      cur = next;
+      resolved.push(cur.name);
+    }
+    return { node: cur, resolvedPath: resolved };
+  }
+
+  function collectSubtreeFiles(node, baseDepth, out) {
+    for (const f of node.files) {
+      out.push({ ...f, relSubPath: f.folderPath.slice(baseDepth).join(' / ') });
+    }
+    for (const child of node.folders.values()) {
+      collectSubtreeFiles(child, baseDepth, out);
+    }
+    return out;
+  }
+
+  function folderColorVariant(name) {
+    const low = String(name || '').toLowerCase();
+    if (low === 'class materials') return 'amber';
+    if (low === 'recordings') return 'amber';
+    if (low.includes('makhlouf')) return 'purple';
+    if (low.includes('tayel')) return 'green';
+    if (low.includes('tamer')) return 'amber';
+    if (low.includes('sheet')) return 'amber';
+    let h = 0;
+    for (let i = 0; i < low.length; i++) h = ((h << 5) - h + low.charCodeAt(i)) | 0;
+    const pal = ['amber', 'blue', 'green', 'purple'];
+    return pal[Math.abs(h) % pal.length];
+  }
+
+  function svgFolder(name) {
+    const variant = folderColorVariant(name);
+    const colors = {
+      amber: ['#f4b400', '#ffd54f'],
+      green: ['#16a34a', '#4ade80'],
+      purple: ['#a855f7', '#d8b4fe'],
+      blue: ['#2563eb', '#60a5fa'],
+    }[variant];
+    const isReadOnly = /^class materials$/i.test(String(name || '').trim());
+    return '<svg class="te-ico te-ico-folder" viewBox="0 0 24 24" aria-hidden="true">' +
+      '<path d="M2 6.5A2.5 2.5 0 0 1 4.5 4h4.2l2 2H19.5A2.5 2.5 0 0 1 22 8.5v9A2.5 2.5 0 0 1 19.5 20h-15A2.5 2.5 0 0 1 2 17.5v-11Z" fill="' + colors[0] + '"/>' +
+      '<path d="M2 9h20v8.5A2.5 2.5 0 0 1 19.5 20h-15A2.5 2.5 0 0 1 2 17.5V9Z" fill="' + colors[1] + '" opacity=".92"/>' +
+      (isReadOnly ? '<rect x="13" y="12.5" width="6.5" height="5" rx="1.2" fill="#1b1f2c" opacity=".88"/><path d="M14.7 12.5v-1.2a1.55 1.55 0 0 1 3.1 0v1.2" stroke="#1b1f2c" stroke-width="1.3" fill="none"/>' : '') +
+      '</svg>';
+  }
+
+  function svgFileBadge(ftype) {
+    const cfg = {
+      pdf: { bg: '#d92d20', txt: 'PDF' },
+      ppt: { bg: '#d24726', txt: 'P' },
+      word: { bg: '#185abd', txt: 'W' },
+      excel: { bg: '#107c41', txt: 'X' },
+      video: { bg: '#6d28d9', txt: '▶' },
+      image: { bg: '#0891b2', txt: 'IMG' },
+      archive: { bg: '#6b7280', txt: 'ZIP' },
+      other: { bg: '#475569', txt: 'F' },
+    }[ftype] || { bg: '#475569', txt: 'F' };
+    return '<span class="te-file-ico te-ft-' + esc(ftype) + '" style="--ft-bg:' + cfg.bg + '" aria-hidden="true">' + esc(cfg.txt) + '</span>';
+  }
+
+  function svgSourceIcon(key) {
+    if (key === 'teams') {
+      return '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="3" y="7" width="13" height="11" rx="2.5" fill="#5b63d3"/><path d="M7.5 10.5h4M9.5 10.5v5" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/><circle cx="18.2" cy="8.5" r="2.6" fill="#7b83eb"/><path d="M17 12.5h2.5a1.8 1.8 0 0 1 1.8 1.8v2.2a2.3 2.3 0 0 1-2.3 2.3H17" fill="#7b83eb" opacity=".88"/></svg>';
+    }
+    if (key === 'whatsapp') {
+      return '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 3a8.8 8.8 0 0 0-7.6 13.2L3 21l5-1.3A8.8 8.8 0 1 0 12 3Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M9.3 8.8c.4-.4 1-.2 1.2.3l.5 1.1c.1.3 0 .7-.2.9l-.4.4c.6 1 1.4 1.8 2.4 2.4l.4-.4c.2-.2.6-.3.9-.2l1.1.5c.5.2.7.8.3 1.2l-.6.6c-.6.6-1.5.8-2.3.4a9.2 9.2 0 0 1-4-4c-.4-.8-.2-1.7.4-2.3Z" fill="currentColor"/></svg>';
+    }
+    if (key === 'outlook') {
+      return '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+    }
+    return '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+  }
+
+  function renderSourceTabs(opts) {
+    const allMats = Array.isArray(opts.allMaterials) ? opts.allMaterials : [];
+    const active = opts.activeSource || 'teams';
+    const counts = { teams: 0, whatsapp: 0, outlook: 0, manual: 0, all: allMats.length };
+    for (const t of allMats) {
+      const src = getItemSource(t);
+      counts[src] = (counts[src] || 0) + 1;
+    }
+    const tabList = [
+      { key: 'teams', label: 'Microsoft Teams', count: counts.teams },
+      { key: 'whatsapp', label: 'WhatsApp', count: counts.whatsapp },
+    ];
+    if (counts.outlook > 0 || active === 'outlook') {
+      tabList.push({ key: 'outlook', label: 'Outlook', count: counts.outlook });
+    }
+    tabList.push({ key: 'all', label: 'الكل / أخرى', count: counts.all });
+
+    return '<div class="te-source-tabs" role="tablist" aria-label="مصادر المحاضرات">' +
+      tabList.map((tab) => {
+        const isOn = active === tab.key;
+        return '<button type="button" role="tab" class="te-src-tab te-src-' + esc(tab.key) + (isOn ? ' active' : '') +
+          '" data-act="matSource" data-v="' + esc(tab.key) + '" aria-selected="' + isOn + '">' +
+          svgSourceIcon(tab.key) +
+          '<span>' + esc(tab.label) + '</span>' +
+          '<span class="te-src-count">' + tab.count + '</span>' +
+          '</button>';
+      }).join('') +
+      '</div>';
+  }
+
+  function sortFolders(entries) {
+    return entries.sort((a, b) => {
+      const an = a.name.toLowerCase();
+      const bn = b.name.toLowerCase();
+      const prio = (x) => (x === 'class materials' ? 0 : x === 'recordings' ? 1 : 2);
+      const pa = prio(an), pb = prio(bn);
+      if (pa !== pb) return pa - pb;
+      return an.localeCompare(bn, 'ar');
+    });
+  }
+
+  function renderTeamsExplorer(opts) {
+    const courses = Array.isArray(opts.courses) ? opts.courses : [];
+    const items = Array.isArray(opts.items) ? opts.items : [];
+    const getCourseIdentity = opts.getCourseIdentity || ((c) => ({ name: (c && c.name) || 'عام', color: (c && c.color) || '#6874ee' }));
+    const buildPreview = opts.buildPreview || (() => null);
+    const directFileUrl = opts.directFileUrl || ((fid) => '/api/files/' + encodeURIComponent(fid) + '?download=1');
+    const pdfStats = opts.pdfStats || {};
+    const isMobile = Boolean(opts.isMobile);
+    const fileTypeFilter = opts.fileTypeFilter || 'all';
+    const searchQuery = String(opts.searchQuery || '').trim();
+    const searchLow = searchQuery.toLowerCase();
+
+    // Group items by courseId
+    const byCourse = new Map();
+    for (const t of items) {
+      const cid = String(t.courseId || '_general');
+      if (!byCourse.has(cid)) byCourse.set(cid, []);
+      byCourse.get(cid).push(t);
+    }
+
+    // Build course list (all courses with Teams items, plus enrolled courses if requested)
+    const courseEntries = [];
+    const seenIds = new Set();
+    for (const c of courses) {
+      const cid = String(c.id || '');
+      if (!cid || seenIds.has(cid)) continue;
+      const cItems = byCourse.get(cid) || [];
+      if (!cItems.length && !opts.showEmptyCourses) continue;
+      seenIds.add(cid);
+      const ci = getCourseIdentity(c);
+      courseEntries.push({ id: cid, name: ci.name, color: ci.color || '#6874ee', count: cItems.length });
+    }
+    if (byCourse.has('_general')) {
+      courseEntries.push({ id: '_general', name: 'ملفات عامة', color: '#8f99ad', count: byCourse.get('_general').length });
+    }
+    courseEntries.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ar'));
+
+    if (!courseEntries.length) {
+      return '<div class="te-shell te-empty-shell">' +
+        '<div class="te-empty">' + svgSourceIcon('teams') +
+        '<h3>لا توجد ملفات Microsoft Teams مسحوبة بعد</h3>' +
+        '<p>افتح تبويب <strong>Shared</strong> في أي مادة داخل Microsoft Teams واضغط زر <strong>«الحالية فقط»</strong> في الخطوة 3 بالإضافة لسحب كل المجلدات والملفات الفرعية.</p>' +
+        '</div></div>';
+    }
+
+    const activeCourseId = (opts.activeCourseId && byCourse.has(opts.activeCourseId))
+      ? opts.activeCourseId
+      : courseEntries[0].id;
+    const activeCourseObj = courseEntries.find((c) => c.id === activeCourseId) || courseEntries[0];
+    const courseItems = byCourse.get(activeCourseId) || [];
+
+    const tree = buildFolderTree(courseItems);
+    const reqPath = Array.isArray(opts.currentPath) ? opts.currentPath : ['General'];
+    const { node: curNode, resolvedPath } = resolveNodeByPath(tree, reqPath);
+    const activeDepth = resolvedPath.length;
+
+    // Collect subtree files for live file-type pill counts & filtering
+    const subtreeFiles = collectSubtreeFiles(curNode, activeDepth, []);
+    const typeCounts = { all: subtreeFiles.length, word: 0, excel: 0, ppt: 0, pdf: 0, video: 0 };
+    for (const f of subtreeFiles) {
+      if (typeCounts[f.fileType] !== undefined) typeCounts[f.fileType]++;
+    }
+
+    const isFiltering = Boolean(fileTypeFilter !== 'all' || searchLow);
+    const foldersToShow = isFiltering ? [] : sortFolders(Array.from(curNode.folders.values()));
+    let filesToShow = isFiltering
+      ? subtreeFiles.filter((f) => {
+          if (fileTypeFilter !== 'all' && f.fileType !== fileTypeFilter) return false;
+          if (searchLow) {
+            const hay = (f.name + ' ' + f.modifiedBy + ' ' + f.folderPath.join(' ')).toLowerCase();
+            if (!hay.includes(searchLow)) return false;
+          }
+          return true;
+        })
+      : curNode.files.map((f) => ({ ...f, relSubPath: '' }));
+
+    filesToShow = filesToShow.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase(), 'ar'));
+
+    // Sidebar / Course Rail
+    const courseRailHtml = '<aside class="te-rail" aria-label="مواد Microsoft Teams">' +
+      '<div class="te-rail-title">مواد Teams</div>' +
+      '<div class="te-rail-list">' +
+      courseEntries.map((ce) => {
+        const isOn = ce.id === activeCourseId;
+        return '<button type="button" class="te-course-btn' + (isOn ? ' active' : '') +
+          '" data-act="teamsCourse" data-v="' + esc(ce.id) + '" aria-pressed="' + isOn + '">' +
+          '<span class="te-course-dot" style="background:' + esc(safeHexColor(ce.color)) + '"></span>' +
+          '<span class="te-course-name"><bdi>' + esc(ce.name) + '</bdi></span>' +
+          '<span class="te-course-cnt">' + ce.count + '</span>' +
+          '</button>';
+      }).join('') +
+      '</div></aside>';
+
+    // Breadcrumb Navigation (Documents > General > Class Materials > ...)
+    const crumbs = ['Documents', ...resolvedPath];
+    const breadcrumbHtml = '<div class="te-breadcrumb-bar">' +
+      (activeDepth > 1
+        ? '<button type="button" class="te-up-btn" data-act="teamsUp" title="الرجوع للمجلد السابق" aria-label="رجوع">↑</button>'
+        : '') +
+      '<nav class="te-breadcrumbs" aria-label="مسار المجلد" dir="ltr">' +
+      crumbs.map((seg, idx) => {
+        const isLast = idx === crumbs.length - 1;
+        const depthVal = String(idx); // 0 = Documents (root), 1 = General, etc.
+        return (idx > 0 ? '<span class="te-bc-sep" aria-hidden="true">›</span>' : '') +
+          '<button type="button" class="te-bc-item' + (isLast ? ' current' : '') +
+          '" data-act="teamsBreadcrumb" data-v="' + depthVal + '"' +
+          (isLast ? ' aria-current="page"' : '') + '><bdi>' + esc(seg) + '</bdi></button>';
+      }).join('') +
+      '</nav>' +
+      '<span class="te-course-chip" style="--tc:' + esc(safeHexColor(activeCourseObj.color)) + '"><bdi>' + esc(activeCourseObj.name) + '</bdi></span>' +
+      '</div>';
+
+    // Quick Filter Pills (All Documents + Word / Excel / PowerPoint / PDF / Video) + Inline Search
+    const filterBarHtml = '<div class="te-filter-bar">' +
+      '<div class="te-filter-pills" role="group" aria-label="تصفية حسب نوع الملف">' +
+      FILTER_TYPES.map((ft) => {
+        const isOn = fileTypeFilter === ft.key;
+        const cnt = typeCounts[ft.key] || 0;
+        if (ft.key === 'all') {
+          return '<button type="button" class="te-pill-all' + (isOn ? ' active' : '') +
+            '" data-act="teamsFileType" data-v="all" aria-pressed="' + isOn + '">' +
+            '<span>All Documents</span><span class="te-pill-cnt">' + cnt + '</span></button>';
+        }
+        return '<button type="button" class="te-pill-type te-pt-' + ft.key + (isOn ? ' active' : '') +
+          '" data-act="teamsFileType" data-v="' + ft.key + '" aria-pressed="' + isOn + '" title="' + esc(ft.label) + ' (' + cnt + ')">' +
+          svgFileBadge(ft.key) +
+          (cnt > 0 ? '<span class="te-pill-cnt">' + cnt + '</span>' : '') +
+          '</button>';
+      }).join('') +
+      '</div>' +
+      '<input type="search" class="te-search-input" data-teams-search="1" value="' + esc(searchQuery) + '" placeholder="بحث داخل ' + esc(curNode.name) + '..." aria-label="بحث داخل مجلد المادة" />' +
+      '</div>';
+
+    // Folder Rows
+    const folderRowsHtml = foldersToShow.map((fld) => {
+      const encPath = fld.path.map((s) => encodeURIComponent(s)).join('/');
+      return '<div class="te-row te-row-folder" role="row">' +
+        '<div class="te-cell te-col-name" role="gridcell">' +
+        '<button type="button" class="te-name-btn" data-act="teamsOpenFolder" data-v="' + esc(encPath) + '">' +
+        svgFolder(fld.name) +
+        '<span class="te-item-title"><bdi>' + esc(fld.name) + '</bdi></span>' +
+        '<span class="te-folder-cnt">' + fld.totalFiles + ' ملف</span>' +
+        '</button>' +
+        '</div>' +
+        '<div class="te-cell te-col-mod" role="gridcell"><span class="te-mod-txt"><bdi>' + esc(fld.latestModified || '—') + '</bdi></span></div>' +
+        '<div class="te-cell te-col-by" role="gridcell">' +
+        (fld.modifiedBy ? '<span class="te-author-pill"><bdi>' + esc(fld.modifiedBy) + '</bdi></span>' : '<span class="te-mod-txt">—</span>') +
+        '</div>' +
+        '<div class="te-cell te-col-acts" role="gridcell">' +
+        '<button type="button" class="te-act-btn" data-act="teamsOpenFolder" data-v="' + esc(encPath) + '">فتح ›</button>' +
+        '</div>' +
+        '</div>';
+    }).join('');
+
+    // File Rows
+    const fileRowsHtml = filesToShow.map((f) => {
+      const t = f.task;
+      const a = f.att;
+      const attId = String(a.id || '');
+      const pv = buildPreview(a);
+      const canPreview = Boolean(pv && t.id && attId);
+      const primaryAct = canPreview
+        ? 'data-act="previewModal" data-v="' + esc(t.id + '|' + attId) + '"'
+        : (f.localFileId
+          ? (isMobile
+            ? 'data-act="openCloudFile" data-v="' + esc(f.localFileId + '|' + f.name) + '"'
+            : 'data-act="openFile" data-v="' + esc(f.localFileId) + '"')
+          : '');
+      const localStat = f.localFileId && pdfStats[f.localFileId];
+      const localBadge = f.localFileId
+        ? '<span class="te-local-badge" title="' + esc(localStat && localStat.pageCount ? (localStat.pageCount + ' صفحة') : 'متاح أوفلاين') + '">محمّل ✓</span>'
+        : '';
+
+      const nameControl = primaryAct
+        ? '<button type="button" class="te-name-btn" ' + primaryAct + '>' +
+          svgFileBadge(f.fileType) +
+          '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span>' +
+          (f.relSubPath ? '<span class="te-subpath"><bdi>' + esc(f.relSubPath) + '</bdi></span>' : '') +
+          '</span>' + localBadge + '</button>'
+        : (f.originalUrl
+          ? '<a class="te-name-btn" href="' + esc(f.originalUrl) + '" target="_blank" rel="noopener noreferrer">' +
+            svgFileBadge(f.fileType) +
+            '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span>' +
+            (f.relSubPath ? '<span class="te-subpath"><bdi>' + esc(f.relSubPath) + '</bdi></span>' : '') +
+            '</span></a>'
+          : '<span class="te-name-btn">' + svgFileBadge(f.fileType) + '<span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span></span>');
+
+      const previewBtn = canPreview
+        ? '<button type="button" class="te-act-btn te-act-pv" data-act="previewModal" data-v="' + esc(t.id + '|' + attId) + '" title="معاينة PDF">معاينة</button>'
+        : '';
+      const dlBtn = f.localFileId
+        ? (isMobile
+          ? '<button type="button" class="te-act-btn" data-act="openCloudFile" data-v="' + esc(f.localFileId + '|' + f.name) + '" title="تحميل الملف">تحميل</button>'
+          : '<a class="te-act-btn" href="' + esc(directFileUrl(f.localFileId)) + '" download="' + esc(f.name) + '" title="تحميل الملف">تحميل</a>')
+        : (f.originalUrl
+          ? '<a class="te-act-btn" href="' + esc(f.originalUrl) + '" target="_blank" rel="noopener noreferrer" title="فتح/تحميل من Teams">تحميل</a>'
+          : '');
+      const studyBtn = !isMobile
+        ? '<button type="button" class="te-act-btn" data-act="openStudy" data-v="' + esc(t.id) + '" title="فتح في وضع المذاكرة">مذاكرة</button>'
+        : '';
+      const revBtn = '<button type="button" class="te-act-btn te-act-rev' + (f.isReviewed ? ' done' : '') +
+        '" data-act="toggleReviewed" data-v="' + esc(t.id) + '" title="' + (f.isReviewed ? 'تمت المراجعة' : 'تحديد كمُراجَعة') + '">' +
+        (f.isReviewed ? '✓' : '○') + '</button>';
+
+      return '<div class="te-row te-row-file' + (f.isReviewed ? ' is-reviewed' : '') + '" role="row">' +
+        '<div class="te-cell te-col-name" role="gridcell">' + nameControl + '</div>' +
+        '<div class="te-cell te-col-mod" role="gridcell"><span class="te-mod-txt"><bdi>' + esc(f.modifiedAt || '—') + '</bdi></span></div>' +
+        '<div class="te-cell te-col-by" role="gridcell">' +
+        (f.modifiedBy ? '<span class="te-author-pill"><bdi>' + esc(f.modifiedBy) + '</bdi></span>' : '<span class="te-mod-txt">—</span>') +
+        '</div>' +
+        '<div class="te-cell te-col-acts" role="gridcell">' + previewBtn + dlBtn + studyBtn + revBtn + '</div>' +
+        '</div>';
+    }).join('');
+
+    const emptyFolderHtml = (!folderRowsHtml && !fileRowsHtml)
+      ? '<div class="te-empty-folder">' +
+        '<p>' + (isFiltering ? 'لا توجد ملفات مطابقة للفلتر أو البحث داخل هذا المجلد.' : 'هذا المجلد فارغ حالياً — اضغط «الحالية فقط» في الخطوة 3 بالإكستنشن لسحب محتواه.') + '</p>' +
+        '</div>'
+      : '';
+
+    const tableHtml = '<div class="te-table" role="grid" aria-label="ملفات ' + esc(activeCourseObj.name) + '">' +
+      '<div class="te-row te-header" role="row">' +
+      '<div class="te-cell te-col-name" role="columnheader">Name</div>' +
+      '<div class="te-cell te-col-mod" role="columnheader">Modified</div>' +
+      '<div class="te-cell te-col-by" role="columnheader">Modified By</div>' +
+      '<div class="te-cell te-col-acts" role="columnheader">إجراءات</div>' +
+      '</div>' +
+      folderRowsHtml +
+      fileRowsHtml +
+      emptyFolderHtml +
+      '</div>';
+
+    return '<div class="te-shell">' +
+      courseRailHtml +
+      '<section class="te-main">' +
+      breadcrumbHtml +
+      filterBarHtml +
+      tableHtml +
+      '</section></div>';
+  }
+
+  global.MasarTeamsExplorer = {
+    SOURCE_META,
+    FILTER_TYPES,
+    getItemSource,
+    getSourceLabel,
+    detectFileType,
+    normalizeFolderSegments,
+    buildFolderTree,
+    resolveNodeByPath,
+    renderSourceTabs,
+    renderTeamsExplorer,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

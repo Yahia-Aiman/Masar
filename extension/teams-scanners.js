@@ -649,10 +649,24 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
       const siteUrl = spInfo.siteUrl;
       const skipList = Array.isArray(skipSiteUrls) ? skipSiteUrls.map((s) => String(s || '').toLowerCase()) : [];
 
+      const isSpAuthRedirect = (resp) => {
+        if (!resp || !resp.redirected) return false;
+        try {
+          const u = new URL(String(resp.url || ''));
+          return u.protocol === 'https:' && /^(?:login\.microsoftonline\.(?:com|us|de)|login\.windows\.net|login\.microsoft\.com|login\.live\.com|sts\.windows\.net|login\.chinacloudapi\.cn)$/i.test(u.hostname);
+        } catch {
+          return false;
+        }
+      };
+      const spFailStatus = (resp) => ((resp && (resp.status === 401 || resp.status === 429)) ? resp.status : 401);
+
       let webTitle = spInfo.webTitle;
       if (!webTitle && siteUrl) {
         try {
           const wResp = await fetch(siteUrl + '/_api/web?$select=Title', { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' });
+          if (wResp.status === 401 || wResp.status === 429 || isSpAuthRedirect(wResp)) {
+            return { circuitBroken: true, status: spFailStatus(wResp), siteUrl, activeCourse: results.activeCourse, usedRest: false, files: [], folders: [] };
+          }
           if (wResp.ok) {
             const wData = await wResp.json();
             const wt = clean((wData && wData.d && wData.d.Title) || '');
@@ -683,36 +697,67 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
       const collectedMeta = [];
       const seenPaths = new Set();
       const visitedFolders = new Set();
+      const REST_MAX_DEPTH = 6;
+      const REST_MAX_FOLDERS = 60;
+      let restCircuitBroken = false;
+      let restCircuitStatus = 0;
+
+      const detectFileTypeLocal = (fname) => {
+        const ext = (String(fname || '').split('?')[0].split('.').pop() || '').toLowerCase();
+        if (ext === 'pdf') return 'pdf';
+        if (['ppt', 'pptx', 'ppsx'].includes(ext)) return 'ppt';
+        if (['doc', 'docx', 'rtf', 'odt'].includes(ext)) return 'word';
+        if (['xls', 'xlsx', 'csv', 'ods'].includes(ext)) return 'excel';
+        if (['mp4', 'mkv', 'mov', 'avi', 'webm'].includes(ext)) return 'video';
+        if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) return 'image';
+        if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return 'archive';
+        return 'other';
+      };
 
       const fetchSpFolder = async (folderPath, labelPrefix, depth) => {
-        if (!siteUrl) return false;
+        if (!siteUrl || restCircuitBroken || visitedFolders.size >= REST_MAX_FOLDERS) return false;
         const fpKey = String(folderPath || '').toLowerCase().replace(/\/+$/, '');
         if (!fpKey || visitedFolders.has(fpKey)) return false;
         visitedFolders.add(fpKey);
+        if (depth > 0) {
+          await new Promise((r) => setTimeout(r, 800 + Math.floor(Math.random() * 700)));
+        }
 
         const safeFolder = String(folderPath || '').replace(/'/g, "''");
         let resp = await fetch(
           siteUrl + "/_api/web/GetFolderByServerRelativePath(decodedurl='" + encodeURIComponent(safeFolder) + "')?$expand=Folders,Files,Files/ModifiedBy",
           { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' }
         );
+        if (resp.status === 401 || resp.status === 429 || isSpAuthRedirect(resp)) {
+          restCircuitBroken = true;
+          restCircuitStatus = spFailStatus(resp);
+          return false;
+        }
         if (resp.status === 400 || resp.status === 404 || resp.status === 501) {
           resp = await fetch(
             siteUrl + "/_api/web/GetFolderByServerRelativeUrl('" + encodeURIComponent(safeFolder) + "')?$expand=Folders,Files,Files/ModifiedBy",
             { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' }
           );
+          if (resp.status === 401 || resp.status === 429 || isSpAuthRedirect(resp)) {
+            restCircuitBroken = true;
+            restCircuitStatus = spFailStatus(resp);
+            return false;
+          }
         }
         if (!resp.ok) return false;
         const data = await resp.json();
         const d = data && data.d;
         if (!d) return false;
 
+        const folderSegs = (labelPrefix || 'General').split('/').map((s) => s.trim()).filter(Boolean);
+        const normLabel = folderSegs.join(' / ') || 'General';
         const spFiles = (d.Files && (d.Files.results || d.Files)) || [];
         for (const f of spFiles) {
           if (!f || !f.Name) continue;
           const fname = String(f.Name);
           if (junkFileRe.test(fname) || skipExtRe.test(fname)) continue;
           const rel = f.ServerRelativeUrl || '';
-          const relKey = rel.toLowerCase() || (labelPrefix + '|' + fname).toLowerCase();
+          const relKey = rel.toLowerCase() || (normLabel + '|' + fname).toLowerCase();
           if (seenPaths.has(relKey)) continue;
           seenPaths.add(relKey);
           const safeRel = String(rel || '').replace(/'/g, "''");
@@ -723,7 +768,9 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
           const viewUrl = rel ? ((spInfo.origin || location.origin) + rel) : location.href;
           collectedMeta.push({
             name: fname,
-            folder: labelPrefix || 'General',
+            fileType: detectFileTypeLocal(fname),
+            folder: normLabel,
+            folderPath: folderSegs,
             courseGuess: results.activeCourse || webTitle,
             serverRelativeUrl: rel,
             restValueUrl,
@@ -739,12 +786,17 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
 
         const spFolders = (d.Folders && (d.Folders.results || d.Folders)) || [];
         for (const sub of spFolders) {
+          if (restCircuitBroken || visitedFolders.size >= REST_MAX_FOLDERS) break;
           if (!sub || !sub.Name) continue;
           const sname = String(sub.Name);
           if (sname === 'Forms' || sname.startsWith('_') || sname.startsWith('.')) continue;
           if (depth === 0 || (depth === 1 && /^general$/i.test(labelPrefix))) results.folders.push(sname);
-          if (depth < 4 && sub.ServerRelativeUrl) {
-            const nextLabel = labelPrefix ? (labelPrefix + ' / ' + sname) : sname;
+          if (depth < REST_MAX_DEPTH && sub.ServerRelativeUrl) {
+            const confinePrefix = String(libRoot || sitePath || '').toLowerCase().replace(/\/+$/, '');
+            const subRelLow = String(sub.ServerRelativeUrl || '').toLowerCase();
+            if (confinePrefix && !subRelLow.startsWith(confinePrefix + '/')) continue;
+            const basePrefix = labelPrefix ? labelPrefix : (/^class materials$/i.test(sname) ? 'General' : '');
+            const nextLabel = basePrefix ? (basePrefix + ' / ' + sname) : sname;
             await fetchSpFolder(sub.ServerRelativeUrl, nextLabel, depth + 1);
           }
         }
@@ -755,18 +807,27 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
       if (siteUrl && libRoot) {
         ok = await fetchSpFolder(libRoot, '', 0);
       }
-      if ((!ok || collectedMeta.length === 0) && siteUrl && rootFolder) {
+      if (!restCircuitBroken && (!ok || collectedMeta.length === 0) && siteUrl && rootFolder) {
         const okGen = await fetchSpFolder(rootFolder, 'General', 1);
         ok = ok || okGen;
-        if (sitePath) {
-          await fetchSpFolder(sitePath + '/Shared Documents/Class Materials', 'Class Materials', 1);
+        if (!restCircuitBroken && sitePath) {
+          await fetchSpFolder(sitePath + '/Shared Documents/Class Materials', 'General / Class Materials', 1);
         }
+      }
+      if (restCircuitBroken) {
+        return { circuitBroken: true, status: restCircuitStatus || 401, siteUrl, activeCourse: results.activeCourse || webTitle, usedRest: false, files: [], folders: [] };
       }
 
       if (ok && (collectedMeta.length > 0 || results.folders.length > 0)) {
         const fetchBase64Preview = async (dlUrl) => {
+          if (!isSpUrl(dlUrl) || restCircuitBroken) return null;
           try {
             const r = await fetch(dlUrl, { credentials: 'include' });
+            if (r.status === 401 || r.status === 429 || isSpAuthRedirect(r)) {
+              restCircuitBroken = true;
+              restCircuitStatus = spFailStatus(r);
+              return null;
+            }
             if (!r.ok) return null;
             const clLen = Number(r.headers.get('content-length') || 0);
             if (clLen > 4500000) return null;
@@ -791,7 +852,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
         };
 
         const pvCandidates = collectedMeta
-          .filter((fm) => fm.downloadUrl && /\.(pdf|png|jpe?g|webp)$/i.test(fm.name) && (fm.sizeBytes === 0 || fm.sizeBytes <= 4500000))
+          .filter((fm) => fm.downloadUrl && isSpUrl(fm.downloadUrl) && /\.(pdf|png|jpe?g|webp)$/i.test(fm.name) && (fm.sizeBytes === 0 || fm.sizeBytes <= 4500000))
           .sort((a, b) => {
             const ga = gradeHintRe.test(a.name + ' ' + a.folder) ? 0 : 1;
             const gb = gradeHintRe.test(b.name + ' ' + b.folder) ? 0 : 1;
@@ -802,9 +863,13 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
         let totalPvBytes = 0;
         let pvCount = 0;
         for (const fm of pvCandidates) {
-          if (pvCount >= 15 || totalPvBytes >= 10000000) break;
+          if (restCircuitBroken || pvCount >= 15 || totalPvBytes >= 10000000) break;
           if (fm.sizeBytes > 0 && totalPvBytes + fm.sizeBytes > 10000000) continue;
+          if (pvCount > 0) await new Promise((r) => setTimeout(r, 500 + Math.floor(Math.random() * 400)));
           const pv = await fetchBase64Preview(fm.downloadUrl);
+          if (restCircuitBroken) {
+            return { circuitBroken: true, status: restCircuitStatus || 401, siteUrl, activeCourse: results.activeCourse || webTitle, usedRest: false, files: [], folders: [] };
+          }
           if (pv) {
             fm.previewBase64 = pv.b64;
             fm.previewMime = pv.mime;
@@ -827,6 +892,19 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
   const bcNodes = Array.from(document.querySelectorAll('[data-automationid="breadcrumb-item"], [data-automationid*="breadcrumb" i] button, [class*="Breadcrumb"] button, [class*="breadcrumb"] a, nav[aria-label*="breadcrumb" i] button'));
   const bcParts = bcNodes.map((n) => clean(n.textContent)).filter((t) => t && t.length <= 60 && !/^(documents|المستندات)$/i.test(t));
   if (bcParts.length > 0) results.currentFolder = bcParts[bcParts.length - 1];
+  results.breadcrumbPath = bcParts;
+  results.folderItems = [];
+  const detectFileTypeDom = (fname) => {
+    const ext = (String(fname || '').split('?')[0].split('.').pop() || '').toLowerCase();
+    if (ext === 'pdf') return 'pdf';
+    if (['ppt', 'pptx', 'ppsx'].includes(ext)) return 'ppt';
+    if (['doc', 'docx', 'rtf', 'odt'].includes(ext)) return 'word';
+    if (['xls', 'xlsx', 'csv', 'ods'].includes(ext)) return 'excel';
+    if (['mp4', 'mkv', 'mov', 'avi', 'webm'].includes(ext)) return 'video';
+    if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) return 'image';
+    if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return 'archive';
+    return 'other';
+  };
 
   const sitePathB = spInfo.sitePath || '';
   const siteUrlB = spInfo.siteUrl || '';
@@ -873,7 +951,9 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
         : (derivedRel && originB ? (originB + derivedRel) : location.href);
       results.files.push({
         name,
-        folder: results.currentFolder || 'General',
+        fileType: detectFileTypeDom(name),
+        folder: bcParts.length ? bcParts.join(' / ') : (results.currentFolder || 'General'),
+        folderPath: bcParts.length ? [...bcParts] : [results.currentFolder || 'General'],
         courseGuess: results.activeCourse,
         serverRelativeUrl: derivedRel,
         restValueUrl: restValueUrlB,
@@ -884,8 +964,14 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
       });
     } else if (looksLikeFolder) {
       results.folders.push(name);
+      results.folderItems.push({
+        name,
+        modifiedAt: otherCells[0] || '',
+        modifiedBy: otherCells[1] || '',
+      });
     }
   }
+  results.rowSignature = [...results.folders, ...results.files.map((f) => f.name)].sort().join('|').slice(0, 600);
   return results;
 }
 
@@ -909,7 +995,7 @@ function goBackToGeneralSharedInFrame() {
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   for (const el of document.querySelectorAll('[data-automationid="breadcrumb-item"], [data-automationid*="breadcrumb" i] button, [class*="Breadcrumb"] button, [class*="breadcrumb"] a, nav[aria-label*="breadcrumb" i] button, button, a')) {
     const txt = norm(el.textContent);
-    if (txt === 'general' || txt === 'عامة') {
+    if (txt === 'general' || txt === 'عامة' || txt === 'documents' || txt === 'المستندات') {
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) continue;
       if (el.closest('[role="tablist"], [role="tree"]')) continue;
@@ -918,4 +1004,42 @@ function goBackToGeneralSharedInFrame() {
     }
   }
   return { clicked: false };
+}
+
+function navigateBackFromSharedFolder(parentLabel, isLeavingRootReplacement = false) {
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const targetParent = norm(parentLabel);
+  const bcEls = Array.from(document.querySelectorAll('[data-automationid="breadcrumb-item"], [data-automationid*="breadcrumb" i] button, [class*="Breadcrumb"] button, [class*="breadcrumb"] a, nav[aria-label*="breadcrumb" i] button'));
+  if (targetParent) {
+    for (const el of bcEls) {
+      if (el.closest('[role="tablist"], [role="tree"]')) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      if (norm(el.textContent) === targetParent) {
+        el.click();
+        return { navigated: true, method: 'breadcrumb' };
+      }
+    }
+  }
+  if (isLeavingRootReplacement) {
+    for (const el of bcEls) {
+      if (el.closest('[role="tablist"], [role="tree"]')) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      const t = norm(el.textContent);
+      if (t === 'general' || t === 'عامة' || t === 'documents' || t === 'المستندات') {
+        el.click();
+        return { navigated: true, method: 'root_breadcrumb' };
+      }
+    }
+  }
+  const h = location.hostname.toLowerCase();
+  const isSp = /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(h) || h === 'onedrive.cloud.microsoft' || h === 'onedrive.live.com';
+  if (isSp && history.length > 1) {
+    try {
+      history.back();
+      return { navigated: true, method: 'history_back' };
+    } catch {}
+  }
+  return { navigated: false, method: 'none' };
 }

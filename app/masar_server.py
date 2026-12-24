@@ -772,6 +772,29 @@ def normalize_db(data: dict) -> dict:
         t.setdefault("sentReminderKeys", [])
         t.setdefault("sources", [])
         t.setdefault("estimatedMinutes", 240 if t.get("type") == "exam" else 120)
+        if not t.get("source"):
+            st_raw = str(t.get("sourceType") or "").strip().lower()
+            if st_raw in ("teams", "whatsapp", "outlook"):
+                t["source"] = st_raw
+            elif t.get("whatsappGroup") or t.get("type") == "wa_notice":
+                t["source"] = "whatsapp"
+            elif "shared/" in str(t.get("sourceName") or "").lower() or str(t.get("folder") or "").strip():
+                t["source"] = "teams"
+            else:
+                t["source"] = ""
+        raw_fp = t.get("folderPath") if isinstance(t.get("folderPath"), list) else None
+        norm_fstr, norm_fp = sync_engine.normalize_folder_path(str(t.get("folder") or ""), raw_fp)
+        if raw_fp is not None:
+            t["folderPath"] = norm_fp
+            if norm_fstr:
+                t["folder"] = norm_fstr
+        else:
+            t["folderPath"] = norm_fp
+        t.setdefault("modifiedAt", "")
+        t.setdefault("modifiedBy", str(t.get("author") or ""))
+        first_a = (t.get("attachments") or [None])[0]
+        first_aname = str(first_a.get("name") or "") if isinstance(first_a, dict) else ""
+        t["fileType"] = sync_engine.sanitize_file_type(str(t.get("fileType") or ""), first_aname)
 
     if not any(s.get("id") == merged_settings.get("activeSemesterId") for s in semesters):
         active = next((s for s in semesters if s.get("status") == "active"), semesters[0])
@@ -2338,15 +2361,18 @@ def upsert_whatsapp_chat_messages(
 def ingest_synced_payload(payload: dict) -> dict:
     """Core Auto-Sync ingest pipeline (used by Teams/WhatsApp Extension AND Telegram Polling)."""
     global SYNC_VERSION
-    source_type = payload.get("sourceType") if payload.get("sourceType") in ("teams", "whatsapp", "telegram") else "teams"
+    source_type = payload.get("sourceType") if payload.get("sourceType") in ("teams", "whatsapp", "telegram", "outlook") else "teams"
     active_course = str(payload.get("activeCourse") or "").strip()[:120]
-    source_name = str(payload.get("sourceName") or active_course or ("WhatsApp" if source_type == "whatsapp" else "Microsoft Teams"))[:160]
+    default_source_name = (
+        "WhatsApp" if source_type == "whatsapp" else ("Outlook" if source_type == "outlook" else "Microsoft Teams")
+    )
+    source_name = str(payload.get("sourceName") or active_course or default_source_name)[:160]
     channel_url = sanitize_url(str(payload.get("channelUrl") or ""))
     confirmed_only = bool(payload.get("confirmedCoursesOnly", False))
     raw_courses = [str(c).strip()[:120] for c in (payload.get("courses") or []) if str(c).strip()][:40]
     raw_items = list(payload.get("items") or [])[:35]
     raw_structured = list(payload.get("structuredItems") or [])[:40]
-    raw_shared_files = list(payload.get("sharedFiles") or [])[:300]
+    raw_shared_files = list(payload.get("sharedFiles") or [])[:600]
     skip_review = bool(payload.get("skipReview", False))
     page_text = str(payload.get("pageText") or "").strip()
     page_links = [sanitize_url(str(u)) for u in (payload.get("pageLinks") or []) if sanitize_url(str(u))][:35]
@@ -2781,6 +2807,7 @@ def ingest_synced_payload(payload: dict) -> dict:
                     "lastModifiedAt": last_mod,
                     "type": in_type,
                     "dueAt": clean_due,
+                    "source": sync_engine.normalize_source_id(source_type, str(it.get("source") or "")),
                     "sourceType": source_type,
                     "sourceName": source_name,
                     "whatsappGroup": wa_group,
@@ -2825,7 +2852,10 @@ def ingest_synced_payload(payload: dict) -> dict:
             fname = str(sf.get("name") or "").strip()[:140]
             if not fname or fname.startswith(("~$", ".")) or fname.lower() in ("desktop.ini", "thumbs.db"):
                 continue
-            folder = str(sf.get("folder") or "General").strip()[:120]
+            folder, folder_path = sync_engine.normalize_folder_path(str(sf.get("folder") or "General"), sf.get("folderPath"))
+            if not folder:
+                folder, folder_path = "General", ["General"]
+            file_type = sync_engine.sanitize_file_type(str(sf.get("fileType") or ""), fname)
             dl_url = sanitize_url(str(sf.get("downloadUrl") or ""))
             view_url = sanitize_url(str(sf.get("viewUrl") or ""))
             best_url = dl_url or view_url or channel_url
@@ -2834,29 +2864,37 @@ def ingest_synced_payload(payload: dict) -> dict:
             cid = matched_c["id"] if matched_c else ""
             c_label = matched_c["name"] if matched_c else (sf_course if sf_course.lower() not in GENERIC_COURSE_NAMES else "عام")
             mod_by = str(sf.get("modifiedBy") or "").strip()[:120]
-            mod_at = str(sf.get("modifiedAt") or "").strip()[:60]
+            mod_at = str(sf.get("modifiedAt") or "").strip()[:80]
             preview_b64 = str(sf.get("previewBase64") or "").strip()
             preview_mime = str(sf.get("previewMime") or "").strip()
 
-            # 1. If an existing task in this course already lists this exact file, upgrade its link/preview instead of duplicating!
+            # 1. Prefer matching an existing Teams task in this course with the same file (never overwrite WhatsApp/manual tasks!)
             existing_file_owner = None
             existing_att = None
-            for t in DB["tasks"]:
-                if t.get("semesterId") != sem_id:
-                    continue
-                if cid and t.get("courseId") and t.get("courseId") != cid:
-                    continue
-                norm_sf_name = re.sub(r"[\s_\-]+", "", fname.lower())
-                for a in (t.get("attachments") or []):
-                    if re.sub(r"[\s_\-]+", "", str(a.get("name") or "").strip().lower()) == norm_sf_name:
-                        existing_file_owner = t
-                        existing_att = a
+            norm_sf_name = re.sub(r"[\s_\-]+", "", fname.lower())
+            for prefer_teams_only in (True, False):
+                for t in DB["tasks"]:
+                    if t.get("semesterId") != sem_id:
+                        continue
+                    if cid and t.get("courseId") and t.get("courseId") != cid:
+                        continue
+                    t_src = str(t.get("source") or t.get("sourceType") or "").strip().lower()
+                    if prefer_teams_only and t_src != "teams":
+                        continue
+                    for a in (t.get("attachments") or []):
+                        if re.sub(r"[\s_\-]+", "", str(a.get("name") or "").strip().lower()) == norm_sf_name:
+                            existing_file_owner = t
+                            existing_att = a
+                            break
+                    if existing_file_owner:
                         break
                 if existing_file_owner:
                     break
 
             if existing_file_owner and existing_att is not None:
                 att_changed = False
+                owner_src = str(existing_file_owner.get("source") or existing_file_owner.get("sourceType") or "").strip().lower()
+                is_teams_owner = owner_src == "teams"
                 old_u = str(existing_att.get("originalUrl") or "")
                 is_old_generic = (not old_u) or bool(re.search(r"teams\.(microsoft|cloud\.microsoft|live)\.com", old_u, re.I))
                 is_new_direct = bool(best_url) and ("sharepoint.com" in best_url.lower() or "download.aspx" in best_url.lower())
@@ -2870,6 +2908,33 @@ def ingest_synced_payload(payload: dict) -> dict:
                     new_fid = _store_inline_preview_file(fname, preview_b64, preview_mime)
                     if new_fid:
                         existing_att["localFileId"] = new_fid
+                        att_changed = True
+                if is_teams_owner:
+                    ex_f_str, ex_fp = sync_engine.normalize_folder_path(
+                        str(existing_file_owner.get("folder") or ""),
+                        existing_file_owner.get("folderPath"),
+                    )
+                    if folder_path and (
+                        not ex_fp
+                        or len(folder_path) > len(ex_fp)
+                        or (ex_f_str.lower() == "general" and folder.lower() != "general")
+                    ):
+                        existing_file_owner["folder"] = folder
+                        existing_file_owner["folderPath"] = folder_path
+                        att_changed = True
+                    if mod_at and mod_at != str(existing_file_owner.get("modifiedAt") or ""):
+                        existing_file_owner["modifiedAt"] = mod_at
+                        att_changed = True
+                    if mod_by and not existing_file_owner.get("modifiedBy"):
+                        existing_file_owner["modifiedBy"] = mod_by
+                        if not existing_file_owner.get("author"):
+                            existing_file_owner["author"] = mod_by
+                        att_changed = True
+                    if file_type and not existing_file_owner.get("fileType"):
+                        existing_file_owner["fileType"] = file_type
+                        att_changed = True
+                    if not existing_file_owner.get("source"):
+                        existing_file_owner["source"] = "teams"
                         att_changed = True
                 if att_changed:
                     existing_file_owner["updatedAt"] = now
@@ -2906,7 +2971,12 @@ def ingest_synced_payload(payload: dict) -> dict:
                     "title": clean_title,
                     "author": mod_by,
                     "type": sf_type,
+                    "source": "teams",
                     "folder": folder,
+                    "folderPath": folder_path,
+                    "modifiedAt": mod_at,
+                    "modifiedBy": mod_by,
+                    "fileType": file_type,
                     "dueAt": "",
                     "contentHash": sf_hash,
                     "exactMatchOnly": True,

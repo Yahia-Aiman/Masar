@@ -60,6 +60,10 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
           if (u && isAllowedPdfFetchUrl(u)) candidates.push(u);
           for (const cand of candidates) {
             const resp = await fetch(cand, { credentials: 'include' });
+            if (resp.status === 401 || resp.status === 429 || (resp.redirected && /^https:\/\/(?:login\.microsoftonline\.(?:com|us|de)|login\.windows\.net|login\.microsoft\.com|login\.live\.com|sts\.windows\.net|login\.chinacloudapi\.cn)\//i.test(resp.url || ''))) {
+              sendResponse({ ok: false, circuitBroken: true, status: (resp.status === 401 || resp.status === 429) ? resp.status : 401 });
+              return;
+            }
             if (!resp.ok) continue;
             const clLen = Number(resp.headers.get('content-length') || 0);
             if (clLen > 26214400) continue;

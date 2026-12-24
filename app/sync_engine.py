@@ -1125,6 +1125,81 @@ def find_duplicate_task(
     return None
 
 
+SOURCE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}\Z")
+ALLOWED_FILE_TYPES = {"pdf", "ppt", "word", "excel", "video", "image", "archive", "other"}
+CTRL_AND_BIDI_RE = re.compile(r"[\x00-\x1f\x7f\u2066-\u2069]")
+FILE_TYPE_EXT_MAP = {
+    "pdf": "pdf",
+    "ppt": "ppt", "pptx": "ppt", "ppsx": "ppt",
+    "doc": "word", "docx": "word", "rtf": "word", "odt": "word",
+    "xls": "excel", "xlsx": "excel", "csv": "excel", "ods": "excel",
+    "mp4": "video", "mkv": "video", "mov": "video", "avi": "video", "webm": "video",
+    "png": "image", "jpg": "image", "jpeg": "image", "webp": "image", "gif": "image",
+    "zip": "archive", "rar": "archive", "7z": "archive", "tar": "archive", "gz": "archive",
+}
+
+
+def normalize_source_id(source_type: str, explicit_source: str = "") -> str:
+    """Normalizes task/material source to an extensible canonical ID ('teams'|'whatsapp'|'outlook'|'manual'|...)."""
+    exp = str(explicit_source or "").strip().lower()
+    if exp in ("teams", "whatsapp", "outlook", "manual"):
+        return exp
+    if exp and SOURCE_SLUG_RE.match(exp):
+        return exp
+    st = str(source_type or "").strip().lower()
+    if st == "teams":
+        return "teams"
+    if st == "whatsapp":
+        return "whatsapp"
+    if st == "outlook":
+        return "outlook"
+    return "manual"
+
+
+def normalize_folder_path(folder_raw: str = "", folder_path_raw=None) -> tuple:
+    """Normalizes nested SharePoint/Teams folder paths into (joined_str, segments_list)."""
+    raw_parts = []
+    if isinstance(folder_path_raw, list) and folder_path_raw:
+        for item in folder_path_raw[:32]:
+            raw_parts.extend(re.split(r"[/\\]+", str(item or "")))
+    elif isinstance(folder_raw, str) and folder_raw.strip():
+        raw_parts = re.split(r"[/\\]+", folder_raw)
+
+    segs = []
+    for p in raw_parts:
+        s = CTRL_AND_BIDI_RE.sub("", clean_unicode_spaces(p))
+        s = re.sub(r"\s+", " ", s).strip()
+        if not s or s in (".", ".."):
+            continue
+        segs.append(s[:80])
+
+    while segs and segs[0].lower() in ("documents", "shared documents", "المستندات"):
+        segs.pop(0)
+
+    segs = segs[:8]
+    if not segs:
+        return "", []
+    joined = " / ".join(segs)[:300]
+    return joined, segs
+
+
+def sanitize_file_type(raw_ft: str, filename: str = "") -> str:
+    """Validates fileType against canonical allowlist, falling back to filename extension."""
+    ft = str(raw_ft or "").strip().lower()
+    if ft in ALLOWED_FILE_TYPES:
+        return ft
+    return detect_file_type(filename) if filename else ""
+
+
+def detect_file_type(filename: str) -> str:
+    """Maps a filename extension to a normalized fileType used by the Teams File Explorer."""
+    nm = str(filename or "").strip().split("?", 1)[0].split("#", 1)[0]
+    if "." not in nm:
+        return "other"
+    ext = nm.rsplit(".", 1)[-1].lower()
+    return FILE_TYPE_EXT_MAP.get(ext, "other")
+
+
 def merge_or_create_task(
     db: dict,
     semester_id: str,
@@ -1141,18 +1216,23 @@ def merge_or_create_task(
     t_type = incoming.get("type") if incoming.get("type") in ("assignment", "exam", "quiz", "announcement", "project", "material", "grade", "wa_notice") else "assignment"
     due_at = "" if t_type in ("material", "grade") else str(incoming.get("dueAt") or "")
     source_type = str(incoming.get("sourceType") or "teams")
+    source_id = normalize_source_id(source_type, str(incoming.get("source") or ""))
     source_name = str(incoming.get("sourceName") or "Auto-Sync")[:160]
+    folder_str, folder_path = normalize_folder_path(str(incoming.get("folder") or ""), incoming.get("folderPath"))
     completed_hint = bool(incoming.get("completedHint", False))
     orig_msg = str(incoming.get("originalMessage") or "")[:6000]
     notes = str(incoming.get("notes") or "")[:4000]
     author = str(incoming.get("author") or "").strip()[:120]
-    external_msg_id = str(incoming.get("externalMessageId") or "").strip()[:240]
-    last_modified_at = str(incoming.get("lastModifiedAt") or "").strip()[:60]
-    content_hash = str(incoming.get("contentHash") or compute_post_fingerprint(source_name, author, notes or orig_msg, title))
-
+    modified_at = str(incoming.get("modifiedAt") or "").strip()[:80]
+    modified_by = str(incoming.get("modifiedBy") or author or "").strip()[:120]
     raw_reqs = incoming.get("requirements") or []
     clean_reqs = [str(r).strip()[:240] for r in raw_reqs if str(r).strip()][:12]
     in_atts = incoming.get("attachments") or []
+    first_att_name = str(in_atts[0].get("name") or "") if in_atts and isinstance(in_atts[0], dict) else ""
+    file_type = sanitize_file_type(str(incoming.get("fileType") or ""), first_att_name)
+    external_msg_id = str(incoming.get("externalMessageId") or "").strip()[:240]
+    last_modified_at = str(incoming.get("lastModifiedAt") or "").strip()[:60]
+    content_hash = str(incoming.get("contentHash") or compute_post_fingerprint(source_name, author, notes or orig_msg, title))
 
     exact_only = bool(incoming.get("exactMatchOnly", False))
     match = find_duplicate_task(
@@ -1250,6 +1330,27 @@ def merge_or_create_task(
             changed = True
         if author and not match.get("author"):
             match["author"] = author
+        ex_folder_str, ex_folder_path = normalize_folder_path(str(match.get("folder") or ""), match.get("folderPath"))
+        if folder_path and (
+            not ex_folder_path
+            or (len(folder_path) > len(ex_folder_path))
+            or (ex_folder_str.lower() == "general" and folder_str.lower() != "general")
+        ):
+            match["folder"] = folder_str
+            match["folderPath"] = folder_path
+            changed = True
+        if modified_at and modified_at != str(match.get("modifiedAt") or ""):
+            match["modifiedAt"] = modified_at
+            changed = True
+        if modified_by and not match.get("modifiedBy"):
+            match["modifiedBy"] = modified_by
+            changed = True
+        if file_type and not match.get("fileType"):
+            match["fileType"] = file_type
+            changed = True
+        if source_id and not match.get("source"):
+            match["source"] = source_id
+            changed = True
         if changed:
             if match.get("status") != "done" and (deadline_changed or deadline_assigned):
                 match["studyBlocks"] = generate_blocks_fn(match, db["settings"].get("freeSlots") or [])
@@ -1271,7 +1372,12 @@ def merge_or_create_task(
         "seenHashes": [content_hash] if content_hash else [],
         "title": title,
         "type": t_type,
-        "folder": str(incoming.get("folder") or "").strip()[:120],
+        "source": source_id,
+        "folder": folder_str,
+        "folderPath": folder_path,
+        "modifiedAt": modified_at,
+        "modifiedBy": modified_by,
+        "fileType": file_type,
         "whatsappGroup": str(incoming.get("whatsappGroup") or "").strip()[:120],
         "priority": "high" if t_type in ("exam", "quiz") else "medium",
         "status": "done" if completed_hint else "todo",

@@ -1,0 +1,656 @@
+/* Masar Microsoft Teams File Explorer & Source Separation Tabs
+ * Byte-identical between app/ui/ and mobile/. Harmonizes with Masar Glass-Dock dark & light themes.
+ */
+
+/* Source Separation Tabs (Microsoft Teams | WhatsApp | Outlook | All/Other) */
+.te-source-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.te-src-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--edge, rgba(255, 255, 255, 0.1));
+  background: var(--surface, rgba(22, 24, 34, 0.72));
+  color: var(--sub, #a5aec6);
+  font: inherit;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.16s, border-color 0.16s, color 0.16s, transform 0.12s;
+}
+
+.te-src-tab:hover {
+  border-color: rgba(123, 131, 235, 0.5);
+  color: var(--text, #f3f5fd);
+}
+
+.te-src-tab.active {
+  background: rgba(91, 99, 211, 0.2);
+  border-color: rgba(123, 131, 235, 0.75);
+  color: var(--text, #f3f5fd);
+  box-shadow: 0 0 0 1px rgba(123, 131, 235, 0.25) inset;
+}
+
+.te-src-tab.te-src-whatsapp.active {
+  background: rgba(37, 211, 102, 0.14);
+  border-color: rgba(89, 218, 186, 0.65);
+  color: #8bf0d0;
+}
+
+.te-src-tab.te-src-outlook.active {
+  background: rgba(15, 108, 189, 0.18);
+  border-color: rgba(56, 152, 236, 0.68);
+  color: #93c5fd;
+}
+
+.te-src-count {
+  min-width: 22px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  font-size: 0.76rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+}
+
+.mat-source-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--sub, #a5aec6);
+}
+
+.mat-source-badge.src-teams {
+  background: rgba(91, 99, 211, 0.18);
+  border-color: rgba(123, 131, 235, 0.45);
+  color: #c4cbff;
+}
+
+.mat-source-badge.src-whatsapp {
+  background: rgba(37, 211, 102, 0.14);
+  border-color: rgba(89, 218, 186, 0.4);
+  color: #7ee8c4;
+}
+
+.mat-source-badge.src-outlook {
+  background: rgba(15, 108, 189, 0.18);
+  border-color: rgba(56, 152, 236, 0.45);
+  color: #93c5fd;
+}
+
+/* Explorer Two-Pane Shell */
+.te-shell {
+  display: grid;
+  grid-template-columns: 245px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.te-empty-shell {
+  display: block;
+}
+
+.te-rail {
+  background: #14151c;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 16px;
+  padding: 12px;
+}
+
+.te-rail-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--sub, #9aa3bc);
+  padding: 2px 8px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  margin-bottom: 8px;
+}
+
+.te-rail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 520px;
+  overflow-y: auto;
+}
+
+.te-course-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--sub, #b4bcd0);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  text-align: right;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.te-course-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text, #f5f7ff);
+}
+
+.te-course-btn.active {
+  background: rgba(91, 99, 211, 0.22);
+  border-color: rgba(123, 131, 235, 0.55);
+  color: #fff;
+}
+
+.te-course-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.te-course-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.te-course-cnt {
+  flex-shrink: 0;
+  font-size: 0.72rem;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+}
+
+/* Main Teams Documents Surface */
+.te-main {
+  background: #141418;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 16px;
+  overflow: hidden;
+  min-width: 0;
+}
+
+/* Breadcrumb Bar (Documents > General > Class Materials > ...) */
+.te-breadcrumb-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 14px 18px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.te-up-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #1f2027;
+  color: #e5e7eb;
+  font-size: 0.95rem;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.te-up-btn:hover {
+  background: #2b2d38;
+  border-color: rgba(123, 131, 235, 0.55);
+}
+
+.te-breadcrumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.te-bc-item {
+  border: 0;
+  background: transparent;
+  color: #a9b1c6;
+  font: inherit;
+  font-size: 0.96rem;
+  font-weight: 500;
+  padding: 4px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.te-bc-item:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.te-bc-item.current {
+  color: #f5f7ff;
+  font-weight: 700;
+}
+
+.te-bc-sep {
+  color: #6b7280;
+  font-size: 1rem;
+  padding: 0 2px;
+  user-select: none;
+}
+
+.te-course-chip {
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-inline-start: 3px solid var(--tc, #6874ee);
+  color: #d6dcf0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Teams Filter Bar (All Documents + Colored File Type Pills + Search) */
+.te-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 18px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.te-filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.te-pill-all,
+.te-pill-type {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #1c1d24;
+  color: #d7dce9;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.te-pill-type {
+  padding: 0 9px;
+}
+
+.te-pill-all:hover,
+.te-pill-type:hover {
+  background: #252731;
+  border-color: rgba(123, 131, 235, 0.55);
+}
+
+.te-pill-all.active,
+.te-pill-type.active {
+  background: rgba(91, 99, 211, 0.24);
+  border-color: #7b83eb;
+  color: #fff;
+}
+
+.te-pill-cnt {
+  font-size: 0.72rem;
+  opacity: 0.85;
+}
+
+.te-search-input {
+  min-width: 190px;
+  max-width: 280px;
+  flex: 1;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #0f1015;
+  color: var(--text, #f5f7ff);
+  font: inherit;
+  font-size: 0.8rem;
+  outline: none;
+}
+
+.te-search-input:focus {
+  border-color: #7b83eb;
+  box-shadow: 0 0 0 2px rgba(123, 131, 235, 0.22);
+}
+
+/* Teams-Style Table View */
+.te-table {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.te-row {
+  display: grid;
+  grid-template-columns: minmax(220px, 2.5fr) minmax(110px, 0.85fr) minmax(140px, 1.1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 18px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  transition: background 0.12s;
+}
+
+.te-row:last-child {
+  border-bottom: 0;
+}
+
+.te-row.te-header {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #969fb5;
+  background: rgba(255, 255, 255, 0.02);
+  padding-top: 9px;
+  padding-bottom: 9px;
+}
+
+.te-row:not(.te-header):hover {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.te-row.is-reviewed {
+  opacity: 0.78;
+}
+
+.te-cell {
+  min-width: 0;
+}
+
+.te-name-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  border: 0;
+  background: transparent;
+  color: #eef1fa;
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 500;
+  text-decoration: none;
+  text-align: right;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.te-name-btn:hover .te-item-title {
+  color: #a9b2ff;
+  text-decoration: underline;
+}
+
+.te-item-title-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.te-item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 460px;
+}
+
+.te-subpath {
+  font-size: 0.7rem;
+  color: #8b95ad;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.te-ico-folder {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+}
+
+.te-file-ico {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  background: var(--ft-bg, #475569);
+  color: #fff;
+  font-size: 0.56rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.te-pill-type .te-file-ico {
+  width: 20px;
+  height: 20px;
+  font-size: 0.52rem;
+}
+
+.te-folder-cnt {
+  flex-shrink: 0;
+  font-size: 0.72rem;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #9ba5bc;
+}
+
+.te-local-badge {
+  flex-shrink: 0;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(89, 218, 186, 0.14);
+  border: 1px solid rgba(89, 218, 186, 0.35);
+  color: #7ee8c4;
+}
+
+.te-mod-txt {
+  font-size: 0.8rem;
+  color: #9ca5bc;
+  white-space: nowrap;
+}
+
+.te-author-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: #23242c;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  color: #cbd2e3;
+  font-size: 0.76rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.te-col-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+
+.te-act-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #1f2027;
+  color: #d6dcf0;
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.te-act-btn:hover {
+  background: #2c2f3b;
+  border-color: rgba(123, 131, 235, 0.55);
+  color: #fff;
+}
+
+.te-act-pv {
+  background: rgba(91, 99, 211, 0.2);
+  border-color: rgba(123, 131, 235, 0.45);
+  color: #c4cbff;
+}
+
+.te-act-rev.done {
+  background: rgba(25, 122, 90, 0.28);
+  border-color: rgba(89, 218, 186, 0.55);
+  color: #7ee8c4;
+}
+
+.te-empty,
+.te-empty-folder {
+  text-align: center;
+  padding: 36px 20px;
+  color: var(--sub, #9ca5bc);
+}
+
+.te-empty h3 {
+  margin: 10px 0 6px;
+  color: var(--text, #f5f7ff);
+}
+
+/* Light theme support */
+:root[data-theme="light"] .te-rail,
+:root[data-theme="light"] .te-main {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+:root[data-theme="light"] .te-row:not(.te-header):hover {
+  background: rgba(79, 70, 229, 0.05);
+}
+
+:root[data-theme="light"] .te-name-btn,
+:root[data-theme="light"] .te-bc-item.current {
+  color: #0f172a;
+}
+
+:root[data-theme="light"] .te-author-pill {
+  background: #f1f5f9;
+  border-color: #e2e8f0;
+  color: #334155;
+}
+
+:root[data-theme="light"] .te-pill-all,
+:root[data-theme="light"] .te-pill-type,
+:root[data-theme="light"] .te-act-btn,
+:root[data-theme="light"] .te-up-btn {
+  background: #f8fafc;
+  border-color: #e2e8f0;
+  color: #1e293b;
+}
+
+:root[data-theme="light"] .te-search-input {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+/* Responsive (Mobile PWA & narrow windows) */
+@media (max-width: 900px) {
+  .te-shell {
+    grid-template-columns: 1fr;
+  }
+
+  .te-rail-list {
+    flex-direction: row;
+    overflow-x: auto;
+    max-height: none;
+    padding-bottom: 4px;
+  }
+
+  .te-course-btn {
+    width: auto;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .te-row.te-header {
+    display: none;
+  }
+
+  .te-row {
+    grid-template-columns: 1fr auto;
+    gap: 6px 10px;
+    padding: 11px 12px;
+  }
+
+  .te-col-name {
+    grid-column: 1 / -1;
+  }
+
+  .te-col-mod {
+    display: inline-block;
+  }
+
+  .te-col-by {
+    display: inline-block;
+    justify-self: start;
+  }
+
+  .te-col-acts {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+
+  .te-item-title {
+    max-width: 78vw;
+  }
+}
