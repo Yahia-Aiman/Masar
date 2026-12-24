@@ -10,7 +10,7 @@ function isAllowedPdfFetchUrl(u) {
       h === 'sharepoint.com' || h.endsWith('.sharepoint.com')
       || h === 'sharepoint-df.com' || h.endsWith('.sharepoint-df.com')
       || h === 'teams.microsoft.com' || h.endsWith('.teams.microsoft.com')
-      || h === 'teams.cloud.microsoft' || h === 'teams.live.com'
+      || h === 'teams.cloud.microsoft' || h === 'onedrive.cloud.microsoft' || h === 'teams.live.com'
       || h === 'assignments.onenote.com'
       || h === 'drive.google.com' || h === 'docs.google.com' || h.endsWith('.googleusercontent.com')
       || h === 'onedrive.live.com' || h === '1drv.ms'
@@ -194,20 +194,33 @@ function detectActiveCourseAndPosts() {
 
   const sharedFiles = [];
   const fileExtRe = /\.(pdf|docx?|pptx?|xlsx?|csv|zip|rar|7z|mp4|mkv|mov|avi|png|jpe?g|txt|java|py|cpp|ipynb)$/i;
-  const bcNodes = Array.from(document.querySelectorAll('[data-automationid="breadcrumb-item"], [class*="Breadcrumb"] button'));
+  const isSpSharedHost = /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(host) || host === 'onedrive.cloud.microsoft' || host === 'onedrive.live.com';
+  const bcNodes = Array.from(document.querySelectorAll('[data-automationid="breadcrumb-item"], [data-automationid*="breadcrumb" i] button, [class*="Breadcrumb"] button, nav[aria-label*="breadcrumb" i] button'));
   const bcParts = bcNodes.map((n) => clean(n.textContent)).filter((t) => t && t.length <= 60 && !/^(documents|المستندات)$/i.test(t));
   const curFolder = bcParts.length ? bcParts[bcParts.length - 1] : 'General';
-  document.querySelectorAll('[data-automationid="DetailsRow"], [role="row"][data-item-index], [role="row"][aria-rowindex]').forEach((row) => {
-    if (row.getAttribute('aria-rowindex') === '1') return;
-    const nameEl = row.querySelector('[data-automationid="FieldRenderer-name"], [data-automationid="name"], [role="gridcell"] button, [role="gridcell"] a');
-    const nm = clean(nameEl ? (nameEl.getAttribute('title') || nameEl.textContent) : '');
+  const rowQuery = isSpSharedHost
+    ? '[data-automationid="DetailsRow"], [role="row"][data-item-index], [role="row"][aria-rowindex], [role="grid"] [role="row"], [role="treegrid"] [role="row"], [data-testid="list-row"], [data-automationid="list-row"]'
+    : '[data-automationid="DetailsRow"], [role="row"][data-item-index], [role="row"][aria-rowindex]';
+  const isSpDownloadHost = (u) => {
+    try { return /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(new URL(u).hostname); } catch { return false; }
+  };
+  document.querySelectorAll(rowQuery).forEach((row) => {
+    if (row.getAttribute('aria-rowindex') === '1' || row.querySelector('[role="columnheader"]')) return;
+    const nameEl = row.querySelector('[data-automationid="FieldRenderer-name"], [data-automationid="name"], [data-automationid="field-LinkFilename"], [data-automationid*="LinkFilename" i], [data-automationid*="heroField" i]')
+      || row.querySelector('[role="rowheader"] button, [role="rowheader"] a, [role="rowheader"] [title], [role="rowheader"]')
+      || row.querySelector('[role="gridcell"] button, [role="gridcell"] a')
+      || row.querySelector('button[title*="."], a[title*="."], span[title*="."]');
+    const rawNameAttr = nameEl ? nameEl.getAttribute('title') : '';
+    const rawNameText = nameEl ? nameEl.textContent : '';
+    const titleChild = (nameEl && !rawNameAttr && !fileExtRe.test(clean(rawNameText))) ? nameEl.querySelector('[title]') : null;
+    const nm = clean(rawNameAttr || (titleChild && titleChild.getAttribute('title')) || rawNameText);
     if (!nm || !fileExtRe.test(nm)) return;
     const linkEl = row.querySelector('a[href^="https://"]');
     const rowUrl = linkEl ? linkEl.href : location.href;
-    const cells = Array.from(row.querySelectorAll('[role="gridcell"], [data-automationid="DetailsRowCell"]')).map((c) => clean(c.textContent)).filter((c) => c && c !== nm);
+    const cells = Array.from(row.querySelectorAll('[role="gridcell"], [data-automationid="DetailsRowCell"]')).filter((c) => !nameEl || !c.contains(nameEl)).map((c) => clean(c.textContent)).filter((c) => c && c !== nm);
     sharedFiles.push({
       name: nm.slice(0, 140), folder: curFolder, courseGuess: activeCourse,
-      downloadUrl: rowUrl.includes('sharepoint.com') ? rowUrl : '', viewUrl: rowUrl,
+      downloadUrl: isSpDownloadHost(rowUrl) ? rowUrl : '', viewUrl: rowUrl,
       modifiedAt: cells[0] || '', modifiedBy: cells[1] || '',
     });
   });

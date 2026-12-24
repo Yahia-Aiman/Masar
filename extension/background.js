@@ -141,7 +141,7 @@ function isAllowedPdfFetchUrl(u) {
       h === 'sharepoint.com' || h.endsWith('.sharepoint.com')
       || h === 'sharepoint-df.com' || h.endsWith('.sharepoint-df.com')
       || h === 'teams.microsoft.com' || h.endsWith('.teams.microsoft.com')
-      || h === 'teams.cloud.microsoft' || h === 'teams.live.com'
+      || h === 'teams.cloud.microsoft' || h === 'onedrive.cloud.microsoft' || h === 'teams.live.com'
       || h === 'assignments.onenote.com'
       || h === 'drive.google.com' || h === 'docs.google.com' || h.endsWith('.googleusercontent.com')
       || h === 'onedrive.live.com' || h === '1drv.ms'
@@ -1076,18 +1076,18 @@ const SweepRunner = {
   },
 
   async collectSharedForCourse(tabId, courseName, progressLabel, basePct, skipSiteUrls = []) {
-    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
+    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
     let base = { usedRest: false, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', files: [], folders: [] };
 
     for (let attempt = 0; attempt < 11; attempt++) {
       if (this.stopRequested) break;
       await sleep(1000);
-      if ((attempt === 2 || attempt === 5) && !base.usedRest && base.files.length === 0) {
+      if ((attempt === 3 || attempt === 6) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
         await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
       }
       base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls);
       if (base.usedRest && (base.files.length > 0 || attempt >= 2)) break;
-      if (!base.usedRest && base.files.length > 0 && attempt >= 4) break;
+      if (!base.usedRest && base.files.length > 0 && attempt >= 3) break;
     }
 
     const resolvedCourse = courseName || base.activeCourse;
@@ -1142,6 +1142,8 @@ const SweepRunner = {
           const clickedCh = await this.clickChannel(tabId, cname, chName);
           if (!clickedCh) continue;
           await sleep(1400);
+          await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensurePostsTabSelectedOnly });
+        } else {
           await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensurePostsTabSelectedOnly });
         }
         await sleep(1500);
@@ -1252,7 +1254,7 @@ const SweepRunner = {
     if (isCatalogBatch && !catalogTargets.length) {
       return { ok: false, error: 'فعّل مادة واحدة على الأقل في خانة «للكتالوج» من الخطوة 1 أولاً.' };
     }
-    if (!isCatalogBatch && kind !== 'publish_catalog_open' && !confirmed.length) {
+    if (!isCatalogBatch && kind !== 'publish_catalog_open' && kind !== 'scan_shared_open' && !confirmed.length) {
       return { ok: false, error: 'فعّل مادة واحدة على الأقل في خانة «عندي» من الخطوة 1 أولاً.' };
     }
 
@@ -1306,6 +1308,61 @@ const SweepRunner = {
               : ('الكتالوج محدّث بالكامل ✓ (' + diff.totalAlreadySynced + ' ملف موجود مسبقاً).'),
             statusKind: 'ok',
           });
+        } else if (kind === 'scan_shared_open') {
+          await this.updateState({ pct: 18, label: 'فتح تبويب Shared وقراءة كل المجلدات والملفات...' });
+          const shared = await this.collectSharedForCourse(tabId, '', 'سحب ملفات القناة الحالية', 35, []);
+          const cname = shared.activeCourse || 'SharePoint';
+          if (!shared.files.length) {
+            await this.updateState({
+              running: false,
+              pct: 0,
+              statusText: 'لم يتم العثور على ملفات داخل Shared لهذه القناة.\n• تأكد أن تبويب Shared مفتوح وظاهر فيه قائمة الملفات.\n• لو تستخدم Brave وتظهر أيقونة Shields مفعّلة على SharePoint أو Teams، جرّب إيقافها للموقع ثم أعد المحاولة.',
+              statusKind: 'err',
+            });
+          } else {
+            const pdfCount = shared.files.filter((f) => /\.pdf$/i.test(f.name || '')).length;
+            const folderList = Array.from(new Set([...(shared.folders || []), ...shared.files.map((f) => f.folder || 'General')])).filter(Boolean);
+            let added = 0, updated = 0, dupes = 0, sentFiles = 0, errMsg = '';
+            for (let off = 0; off < shared.files.length; off += 40) {
+              if (this.stopRequested) break;
+              const chunk = shared.files.slice(off, off + 40);
+              const pct = Math.min(96, Math.round(55 + ((off + chunk.length) / shared.files.length) * 40));
+              await this.updateState({ pct, label: 'إرسال ' + Math.min(off + chunk.length, shared.files.length) + ' / ' + shared.files.length + ' ملف إلى مسار...' });
+              const res = await executePushSync({
+                type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: cname, activeCourse: cname,
+                sourceTabId: tabId, sharePointFrameId: shared.sharePointFrameId,
+                channelUrl: shared.channelUrl || '', confirmedCoursesOnly: true,
+                courses: shared.activeCourse ? [shared.activeCourse] : [], items: [], sharedFiles: chunk, force: true,
+              });
+              if (!res.ok) { errMsg = res.error || 'فشلت المزامنة.'; break; }
+              sentFiles += chunk.length;
+              added += res.addedCount || 0;
+              updated += res.updatedCount || 0;
+              dupes += res.duplicateCount || 0;
+            }
+            if (errMsg) {
+              await this.updateState({ running: false, pct: 0, statusText: 'فشلت المزامنة:\n' + errMsg, statusKind: 'err' });
+            } else if (this.stopRequested) {
+              await this.updateState({
+                running: false,
+                pct: 0,
+                label: 'تم الإيقاف',
+                statusText: 'تم إيقاف سحب ملفات Shared\n• تم إرسال: ' + sentFiles + ' من ' + shared.files.length + ' ملف · جديد: ' + added,
+                statusKind: 'err',
+              });
+            } else {
+              await this.updateState({
+                running: false,
+                pct: 100,
+                label: 'اكتمل',
+                statusText: 'تم سحب ملفات Shared ✓\n• المادة: ' + cname +
+                  '\n• إجمالي: ' + shared.files.length + ' ملف (' + pdfCount + ' PDF)' +
+                  (folderList.length ? '\n• المجلدات: ' + folderList.slice(0, 6).join('، ') : '') +
+                  '\n• جديد: ' + added + (updated ? ' · محدّث: ' + updated : '') + (dupes ? ' · مكرر: ' + dupes : ''),
+                statusKind: 'ok',
+              });
+            }
+          }
         } else if (kind === 'publish_catalog_open') {
           await this.updateState({ pct: 25, label: 'قراءة المحاضرات والـ PDF من القناة الحالية...' });
           const shared = await this.collectSharedForCourse(tabId, '', 'نشر للكتالوج', 55);

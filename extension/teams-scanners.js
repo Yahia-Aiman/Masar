@@ -127,13 +127,14 @@ async function inlineFrameScanner(allowedGroups) {
     '[data-tid="team-channel-header"] [dir="auto"]',
     '[data-tid="team-header-title"]',
     '[data-tid="channel-header-title"]',
+    '[data-tid*="team-header"] [title]',
     '[data-tid*="team-name-text"]',
     '[data-tid*="channel-header"] h1',
     '[data-tid*="channel-header"] h2',
   ];
   for (const sel of headerSelectors) {
     const el = document.querySelector(sel);
-    const txt = cleanLabel(el ? el.textContent : '');
+    const txt = cleanLabel(el ? (el.getAttribute('title') || el.textContent) : '');
     if (txt.length >= 3 && txt.length <= 100 && !ignoreRe.test(txt)) { activeCourse = txt; break; }
   }
   if (!activeCourse && document.title) {
@@ -141,9 +142,9 @@ async function inlineFrameScanner(allowedGroups) {
     if (parts.length > 0) activeCourse = parts[parts.length - 1];
   }
 
-  const courseSelectors = ['[data-tid="team-name-text"]', '[data-tid="team-name"]', '[data-tid*="team-name"]', '[data-tid="channel-list-team-header-title"]', '[data-tid*="team-card"] [dir="auto"]', '[data-tid*="team-card"] span', '[data-tid="class-name"]', '[data-test*="class-name"]', '[role="treeitem"][aria-level="1"] [dir="auto"]', '[role="treeitem"][aria-level="1"] span', '[class*="fui-TreeItem"] [dir="auto"]'];
+  const courseSelectors = ['[data-tid="team-name-text"]', '[data-tid="team-name"]', '[data-tid*="team-name"]', '[data-tid="channel-list-team-header-title"]', '[data-tid*="team-header"] [title]', '[data-tid*="team-card"] [dir="auto"]', '[data-tid*="team-card"] span', '[data-tid*="team-card"]', '[data-tid="class-name"]', '[data-test*="class-name"]', '[role="treeitem"][aria-level="1"] [dir="auto"]', '[role="treeitem"][aria-level="1"] span', '[class*="fui-TreeItem"] [dir="auto"]'];
   document.querySelectorAll(courseSelectors.join(',')).forEach((el) => {
-    const txt = cleanLabel(el.textContent);
+    const txt = cleanLabel(el.getAttribute('title') || el.textContent);
     if (txt.length >= 3 && txt.length <= 95 && !ignoreRe.test(txt) && !/^\d+$/.test(txt) && !/^\d+\s*(unread|new|members|channels)/i.test(txt)) {
       courses.add(txt);
     }
@@ -151,7 +152,7 @@ async function inlineFrameScanner(allowedGroups) {
   if (activeCourse && activeCourse.length >= 3 && !ignoreRe.test(activeCourse)) courses.add(activeCourse);
 
   const seen = new Set();
-  const postSelectors = ['[data-tid="channel-pane-message"]', '[data-tid="post-message-container"]', '[data-tid="chat-pane-message"]', '[data-tid*="channel-message"]', '[data-tid*="assignment"]', '[data-test*="assignment"]', '[data-tid*="submission"]', '[class*="assignment-card"]', 'article'];
+  const postSelectors = ['[data-tid="channel-pane-message"]', '[data-tid="post-message-container"]', '[data-tid="chat-pane-message"]', '[data-tid*="channel-message"]', '[data-tid="message-body"]', '[role="listitem"][data-tid*="message"]', '[data-tid="control-message-renderer"]', '[data-tid*="assignment"]', '[data-test*="assignment"]', '[data-tid*="submission"]', '[class*="assignment-card"]', 'article'];
   const mainPane = document.querySelector('[data-tid="message-pane-list-viewport"]') || document.querySelector('[data-tid="channel-pane-viewport"]') || document.querySelector('[role="main"]') || document.body;
   const academicRe = /due|deadline|assign|hw|homework|project|report|lab|sheet|task|presentation|exam|quiz|midterm|final|submit|submission|upload|form|pdf|doc|ppt|xls|mp4|zip|points|grade|grades|marks|scores|results|turned in|handed in|lecture|\blec\b|slides|recording|video|section|\bsec\b|material|notes|summary|chapter|موعد|تسليم|واجب|تكليف|اسايمنت|أساينمنت|ريبورت|تقرير|بروجكت|مشروع|لاب|برزنتيشن|امتحان|كويز|ميدتيرم|فاينال|شيت|درجة|درجات|نتائج|نتيجة|تم التسليم|مطلوب|مرفق|لينك|رابط|نزل|محاضرة|محاضرات|سكشن|سلايدز|فيديو|ريكورد|تسجيل|ماتيريال|ملخص|ملف|شابتر/i;
   const fileNameRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.(?:pdf|docx?|pptx?|xlsx?|csv|zip|rar|7z|mp4|mkv|mov|png|jpe?g|txt|java|py|cpp))/i;
@@ -171,8 +172,10 @@ async function inlineFrameScanner(allowedGroups) {
       }
       return '';
     };
-    mainPane.querySelectorAll(postSelectors.join(',')).forEach((node) => {
+    const postSelectorStr = postSelectors.join(',');
+    mainPane.querySelectorAll(postSelectorStr).forEach((node) => {
       if (node.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) return;
+      if (node.parentElement && node.parentElement.closest(postSelectorStr)) return;
       const text = (node.innerText || '').trim();
       if (!text || text.length < 15 || text.length > 3500 || seen.has(text)) return;
       const hasFileCard = Boolean(node.querySelector(fileCardSel));
@@ -254,6 +257,8 @@ function clickCourseInTeams(targetCourseName) {
     '[data-tid*="team-name"]',
     '[data-tid*="team-card"] [dir="auto"]',
     '[data-tid*="team-card"] span',
+    '[data-tid*="team-card"]',
+    '[data-tid*="class-card"]',
     '[class*="fui-TreeItem"] [dir="auto"]',
     '[role="treeitem"][aria-level="1"] [dir="auto"]',
     '[role="treeitem"][aria-level="1"] span',
@@ -267,7 +272,7 @@ function clickCourseInTeams(targetCourseName) {
     if (el.closest('[data-tid*="channel-header"], [data-tid="message-pane-list-viewport"], [role="main"] article')) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) continue;
-    const txt = norm(el.textContent);
+    const txt = norm(el.getAttribute('title') || el.getAttribute('aria-label') || el.textContent);
     if (!txt) continue;
     if (txt === target || (txt.includes(target) && txt.length <= target.length + 14) || (target.includes(txt) && txt.length >= 6 && txt.length >= target.length * 0.65)) {
       const treeItem = el.closest('[role="treeitem"]');
@@ -435,6 +440,8 @@ function ensurePostsTabSelectedOnly() {
   for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"], button, a')) {
     const txt = norm(tabEl.textContent);
     if (txt === 'posts' || txt === 'المنشورات') {
+      const rect = tabEl.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
       if (tabEl.getAttribute('aria-selected') !== 'true') { tabEl.click(); return { switchedToPosts: true }; }
     }
   }
@@ -448,7 +455,8 @@ function ensureSharedTabOpen(forceClick = false) {
     if (txt === 'shared' || txt === 'files' || txt === 'المشتركة' || txt === 'الملفات' || /^shared\b/.test(txt) || /^files\b/.test(txt)) {
       const rect = tabEl.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) continue;
-      if (forceClick || tabEl.getAttribute('aria-selected') !== 'true') {
+      const isSelected = tabEl.getAttribute('aria-selected') === 'true';
+      if (forceClick || !isSelected) {
         tabEl.click();
         return { switched: true };
       }
@@ -460,14 +468,125 @@ function ensureSharedTabOpen(forceClick = false) {
 
 async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
   const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  const safeDecode = (s) => { try { return decodeURIComponent(String(s || '')); } catch { return String(s || ''); } };
+  const isSpHost = (h) => /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(String(h || ''));
+  const isOneDriveHost = (h) => {
+    const low = String(h || '').toLowerCase();
+    return low === 'onedrive.cloud.microsoft' || low === 'onedrive.live.com';
+  };
+  const isSpUrl = (raw) => {
+    try {
+      const u = new URL(String(raw || ''));
+      return u.protocol === 'https:' && isSpHost(u.hostname);
+    } catch {
+      return false;
+    }
+  };
   const host = location.hostname.toLowerCase();
-  const isSp = host.includes('sharepoint.com') || host.includes('sharepoint-df.com');
+  const isSp = isSpHost(host) || isOneDriveHost(host);
   const fileExtRe = /\.(pdf|docx?|pptx?|xlsx?|csv|zip|rar|7z|mp4|mkv|mov|avi|png|jpe?g|txt|java|py|cpp|c|h|ipynb|html|js)$/i;
   const ignoreRowRe = /^(name|modified|modified by|file size|type|add column|all documents|in messages|add view|share|copy link|documents|general|microsoft teams|الاسم|تاريخ التعديل|تم التعديل بواسطة)$/i;
   const ignoreCourseRe = /^(general|posts|shared|files|microsoft teams|all teams|teams|documents|activity|chat|عامة|الملفات|المشتركة)$/i;
   const junkFileRe = /^(~\$|\.|desktop\.ini$|thumbs\.db$)/i;
   const skipExtRe = /\.(tmp|url|lnk)$/i;
   const gradeHintRe = /(?:midterm|mid-term|quiz|marks|grades|scores|results|درجات|ميدتيرم|ميدترم|كويز)/i;
+
+  const resolveSpSiteInfo = () => {
+    const ctx = window._spPageContextInfo || {};
+    let siteUrl = (ctx.webAbsoluteUrl && isSpUrl(ctx.webAbsoluteUrl)) ? String(ctx.webAbsoluteUrl).replace(/\/+$/, '') : '';
+    let sitePath = siteUrl && ctx.webServerRelativeUrl ? safeDecode(ctx.webServerRelativeUrl).replace(/\/+$/, '') : '';
+    let rootFolder = '';
+    const webTitle = (ctx.webTitle && !ignoreCourseRe.test(clean(ctx.webTitle))) ? clean(ctx.webTitle) : '';
+
+    const setSitePair = (url, path) => {
+      if (siteUrl || !isSpUrl(url)) return;
+      const cleanPath = safeDecode(path).replace(/\/+$/, '');
+      if (!/^\/(?:sites|teams)\/[^/?#]+$/i.test(cleanPath)) return;
+      siteUrl = String(url).replace(/\/+$/, '');
+      sitePath = cleanPath;
+    };
+
+    const parseSpCandidate = (rawVal) => {
+      const val = String(rawVal || '').trim();
+      if (!val) return;
+      try {
+        if (/^https?:\/\//i.test(val)) {
+          const u = new URL(val);
+          if (u.protocol === 'https:' && isSpHost(u.hostname)) {
+            const decPath = safeDecode(u.pathname);
+            const mp = decPath.match(/^(\/(?:sites|teams)\/[^/?#]+)/i);
+            if (mp) {
+              setSitePair(u.origin + mp[1], mp[1]);
+              if (!rootFolder && /^\/(?:sites|teams|personal)\//i.test(decPath) && /\/Shared Documents/i.test(decPath)) {
+                rootFolder = decPath.replace(/\/+$/, '');
+              }
+            }
+          }
+          return;
+        }
+      } catch {}
+      const decoded = safeDecode(val);
+      const mp = decoded.match(/^(\/(?:sites|teams)\/[^/?#]+)/i);
+      if (mp && isSpHost(location.hostname)) {
+        setSitePair(location.origin + mp[1], mp[1]);
+      }
+      if (!rootFolder && /^\/(?:sites|teams|personal)\//i.test(decoded) && /\/Shared Documents/i.test(decoded)) {
+        rootFolder = decoded.replace(/\/+$/, '');
+      }
+    };
+
+    const mPath = safeDecode(location.pathname).match(/^(\/(?:sites|teams)\/[^/?#]+)/i);
+    if (mPath && isSpHost(location.hostname)) {
+      setSitePair(location.origin + mPath[1], mPath[1]);
+    }
+
+    const qs = new URLSearchParams(location.search);
+    for (const k of ['RootFolder', 'rootFolder', 'id', 'siteUrl', 'webUrl', 'listurl']) {
+      const v = qs.get(k);
+      if (!v) continue;
+      if (k === 'RootFolder' || k === 'rootFolder' || k === 'id') {
+        const dec = safeDecode(v).trim();
+        if (!rootFolder && /^\/(?:sites|teams|personal)\//i.test(dec)) {
+          rootFolder = dec.replace(/\/+$/, '');
+        }
+      }
+      parseSpCandidate(v);
+    }
+
+    if (!siteUrl && typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      try {
+        const resEntries = performance.getEntriesByType('resource') || [];
+        const spResRe = /^(https:\/\/(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com)(\/(?:sites|teams)\/[^/?#]+)/i;
+        let fallbackMatch = null;
+        for (let i = resEntries.length - 1; i >= 0; i--) {
+          const name = String((resEntries[i] && resEntries[i].name) || '');
+          const mr = name.match(spResRe);
+          if (!mr) continue;
+          if (/\/_api\/|\/Shared(?:%20|\s)Documents/i.test(name)) {
+            setSitePair(mr[1] + mr[2], mr[2]);
+            break;
+          }
+          if (!fallbackMatch) fallbackMatch = mr;
+        }
+        if (!siteUrl && fallbackMatch) {
+          setSitePair(fallbackMatch[1] + fallbackMatch[2], fallbackMatch[2]);
+        }
+      } catch {}
+    }
+
+    if (!siteUrl) {
+      const el = document.querySelector('a[href*=".sharepoint.com/sites/"], a[href*=".sharepoint.com/teams/"], link[href*=".sharepoint.com/sites/"], link[href*=".sharepoint.com/teams/"]');
+      if (el) parseSpCandidate(el.getAttribute('href') || '');
+    }
+
+    let origin = '';
+    if (siteUrl && isSpUrl(siteUrl)) {
+      try { origin = new URL(siteUrl).origin; } catch {}
+    }
+    if (!origin && isSpHost(location.hostname)) origin = location.origin;
+    if (!rootFolder && sitePath) rootFolder = sitePath + '/Shared Documents/General';
+    return { siteUrl, sitePath, origin, rootFolder, webTitle };
+  };
 
   const stopWords = new Set(['fall', 'spring', 'summer', 'winter', '2024', '2025', '2026', '2027', '24', '25', '26', '27', 'anu', 'fcds', 'intro', 'introduction', 'to', 'and', 'of', 'the', 'in', 'for', 'level', 'course', 'shared', 'documents']);
   const sigTokens = (raw) => {
@@ -502,13 +621,14 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
       '[data-tid="team-channel-header"] [dir="auto"]',
       '[data-tid="team-header-title"]',
       '[data-tid="channel-header-title"]',
+      '[data-tid*="team-header"] [title]',
       '[data-tid*="team-name-text"]',
       'nav h1', 'nav h2', 'aside h1', 'aside h2',
       '[data-tid*="channel-header"] h1', '[data-tid*="channel-header"] h2',
     ];
     for (const sel of hdrSels) {
       const el = document.querySelector(sel);
-      const t = clean(el ? el.textContent : '');
+      const t = clean(el ? (el.getAttribute('title') || el.textContent) : '');
       if (t.length >= 3 && t.length <= 100 && !ignoreCourseRe.test(t)) {
         results.activeCourse = t;
         break;
@@ -520,16 +640,16 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
     }
   }
 
-  if (isSp) {
+  const spInfo = resolveSpSiteInfo();
+  if (spInfo.siteUrl) results.siteUrl = spInfo.siteUrl;
+
+  if (isSp && spInfo.siteUrl && isSpUrl(spInfo.siteUrl)) {
     try {
-      const ctx = window._spPageContextInfo || {};
-      const mSite = location.pathname.match(/^(\/(?:sites|teams)\/[^/]+)/i);
-      const sitePath = ctx.webServerRelativeUrl || (mSite ? mSite[1] : '');
-      const siteUrl = (ctx.webAbsoluteUrl || (sitePath ? (location.origin + sitePath) : '')).replace(/\/+$/, '');
-      results.siteUrl = siteUrl;
+      const sitePath = spInfo.sitePath;
+      const siteUrl = spInfo.siteUrl;
       const skipList = Array.isArray(skipSiteUrls) ? skipSiteUrls.map((s) => String(s || '').toLowerCase()) : [];
 
-      let webTitle = (ctx.webTitle && !ignoreCourseRe.test(clean(ctx.webTitle))) ? clean(ctx.webTitle) : '';
+      let webTitle = spInfo.webTitle;
       if (!webTitle && siteUrl) {
         try {
           const wResp = await fetch(siteUrl + '/_api/web?$select=Title', { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' });
@@ -550,8 +670,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
       }
       if (!results.activeCourse && webTitle) results.activeCourse = webTitle;
 
-      const qs = new URLSearchParams(location.search);
-      let rootFolder = qs.get('id') || qs.get('RootFolder') || '';
+      let rootFolder = spInfo.rootFolder || '';
       if (!rootFolder && sitePath) rootFolder = sitePath + '/Shared Documents/General';
 
       let libRoot = '';
@@ -566,13 +685,22 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
       const visitedFolders = new Set();
 
       const fetchSpFolder = async (folderPath, labelPrefix, depth) => {
+        if (!siteUrl) return false;
         const fpKey = String(folderPath || '').toLowerCase().replace(/\/+$/, '');
         if (!fpKey || visitedFolders.has(fpKey)) return false;
         visitedFolders.add(fpKey);
 
         const safeFolder = String(folderPath || '').replace(/'/g, "''");
-        const apiUrl = siteUrl + "/_api/web/GetFolderByServerRelativePath(decodedurl='" + encodeURIComponent(safeFolder) + "')?$expand=Folders,Files,Files/ModifiedBy";
-        const resp = await fetch(apiUrl, { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' });
+        let resp = await fetch(
+          siteUrl + "/_api/web/GetFolderByServerRelativePath(decodedurl='" + encodeURIComponent(safeFolder) + "')?$expand=Folders,Files,Files/ModifiedBy",
+          { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' }
+        );
+        if (resp.status === 400 || resp.status === 404 || resp.status === 501) {
+          resp = await fetch(
+            siteUrl + "/_api/web/GetFolderByServerRelativeUrl('" + encodeURIComponent(safeFolder) + "')?$expand=Folders,Files,Files/ModifiedBy",
+            { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' }
+          );
+        }
         if (!resp.ok) return false;
         const data = await resp.json();
         const d = data && data.d;
@@ -592,7 +720,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
             ? (siteUrl + "/_api/web/GetFileByServerRelativePath(decodedurl='" + encodeURIComponent(safeRel) + "')/$value")
             : '';
           const dlUrl = rel ? (siteUrl + '/_layouts/15/download.aspx?SourceUrl=' + encodeURIComponent(rel)) : '';
-          const viewUrl = rel ? (location.origin + rel) : location.href;
+          const viewUrl = rel ? ((spInfo.origin || location.origin) + rel) : location.href;
           collectedMeta.push({
             name: fname,
             folder: labelPrefix || 'General',
@@ -696,25 +824,31 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
   if (courseFallback && results.activeCourse && !courseMatchesSp(courseFallback, results.activeCourse, '', true)) {
     return { skippedMismatch: true, siteUrl: results.siteUrl, activeCourse: results.activeCourse, usedRest: false, files: [], folders: [] };
   }
-  const bcNodes = Array.from(document.querySelectorAll('[data-automationid="breadcrumb-item"], [class*="Breadcrumb"] button, [class*="breadcrumb"] a'));
+  const bcNodes = Array.from(document.querySelectorAll('[data-automationid="breadcrumb-item"], [data-automationid*="breadcrumb" i] button, [class*="Breadcrumb"] button, [class*="breadcrumb"] a, nav[aria-label*="breadcrumb" i] button'));
   const bcParts = bcNodes.map((n) => clean(n.textContent)).filter((t) => t && t.length <= 60 && !/^(documents|المستندات)$/i.test(t));
   if (bcParts.length > 0) results.currentFolder = bcParts[bcParts.length - 1];
 
-  const spCtxB = (isSp && window._spPageContextInfo) ? window._spPageContextInfo : null;
-  const mSiteB = isSp ? location.pathname.match(/^(\/(?:sites|teams)\/[^/]+)/i) : null;
-  const sitePathB = (spCtxB && spCtxB.webServerRelativeUrl) || (mSiteB ? mSiteB[1] : '');
-  const siteUrlB = ((spCtxB && spCtxB.webAbsoluteUrl) || (sitePathB ? (location.origin + sitePathB) : '')).replace(/\/+$/, '');
-  const qsB = new URLSearchParams(location.search);
-  const currentRelFolderB = qsB.get('id') || qsB.get('RootFolder') || (sitePathB ? (sitePathB + '/Shared Documents/' + (results.currentFolder || 'General')) : '');
+  const sitePathB = spInfo.sitePath || '';
+  const siteUrlB = spInfo.siteUrl || '';
+  const originB = spInfo.origin || '';
+  const currentRelFolderB = spInfo.rootFolder || (sitePathB ? (sitePathB + '/Shared Documents/' + (results.currentFolder || 'General')) : '');
 
-  const rows = Array.from(document.querySelectorAll('[data-automationid="DetailsRow"], [role="row"][data-item-index], [role="row"][aria-rowindex]'));
+  const rowSelectorB = isSp
+    ? '[data-automationid="DetailsRow"], [role="row"][data-item-index], [role="row"][aria-rowindex], [role="grid"] [role="row"], [role="treegrid"] [role="row"], [data-testid="list-row"], [data-automationid="list-row"]'
+    : '[data-automationid="DetailsRow"], [role="row"][data-item-index], [role="row"][aria-rowindex]';
+  const rows = Array.from(document.querySelectorAll(rowSelectorB));
   const seenNames = new Set();
   for (const row of rows) {
-    if (row.getAttribute('aria-rowindex') === '1') continue;
-    const nameEl = row.querySelector('[data-automationid="FieldRenderer-name"], [data-automationid="name"], button[data-automationid="FieldRenderer-name"], a[data-automationid="FieldRenderer-name"]')
-      || row.querySelector('[role="gridcell"] button, [role="gridcell"] a');
-    let name = clean(nameEl ? (nameEl.getAttribute('title') || nameEl.textContent) : '');
-    const cells = Array.from(row.querySelectorAll('[role="gridcell"], [data-automationid="DetailsRowCell"]')).map((c) => clean(c.textContent)).filter(Boolean);
+    if (row.getAttribute('aria-rowindex') === '1' || row.querySelector('[role="columnheader"]')) continue;
+    const nameEl = row.querySelector('[data-automationid="FieldRenderer-name"], [data-automationid="name"], [data-automationid="field-LinkFilename"], [data-automationid*="LinkFilename" i], [data-automationid*="heroField" i]')
+      || row.querySelector('[role="rowheader"] button, [role="rowheader"] a, [role="rowheader"] [title], [role="rowheader"]')
+      || row.querySelector('[role="gridcell"] button, [role="gridcell"] a')
+      || row.querySelector('button[title*="."], a[title*="."], span[title*="."]');
+    const rawNameAttr = nameEl ? nameEl.getAttribute('title') : '';
+    const rawNameText = nameEl ? nameEl.textContent : '';
+    const titleChild = (nameEl && !rawNameAttr && !fileExtRe.test(clean(rawNameText))) ? nameEl.querySelector('[title]') : null;
+    let name = clean(rawNameAttr || (titleChild && titleChild.getAttribute('title')) || rawNameText);
+    const cells = Array.from(row.querySelectorAll('[role="gridcell"], [data-automationid="DetailsRowCell"]')).filter((c) => !nameEl || !c.contains(nameEl)).map((c) => clean(c.textContent)).filter(Boolean);
     if (!name && cells.length > 0) name = cells[0];
     if (!name || name.length < 2 || name.length > 140 || ignoreRowRe.test(name) || junkFileRe.test(name) || seenNames.has(name.toLowerCase())) continue;
     seenNames.add(name.toLowerCase());
@@ -722,7 +856,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
     const linkEl = row.querySelector('a[href^="https://"]');
     const rowUrl = linkEl ? linkEl.href : location.href;
     const otherCells = cells.filter((c) => c !== name);
-    const looksLikeFile = fileExtRe.test(name) || Boolean(row.querySelector('[data-icon-name*="PDF" i], [data-icon-name*="Doc" i], [data-icon-name*="Video" i], [aria-label*=".pdf" i]'));
+    const looksLikeFile = fileExtRe.test(name) || Boolean(row.querySelector('[data-icon-name*="PDF" i], [data-icon-name*="Doc" i], [data-icon-name*="Video" i], [aria-label*=".pdf" i], [aria-label*="pdf" i], img[alt*="pdf" i], img[src*="pdf" i]'));
     const looksLikeFolder = !looksLikeFile && (Boolean(row.querySelector('[data-icon-name*="Folder" i], [aria-label*="Folder" i], svg[class*="folder" i]')) || (!name.includes('.') && name.length <= 50));
 
     if (looksLikeFile) {
@@ -731,9 +865,12 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
       const restValueUrlB = (siteUrlB && derivedRel)
         ? (siteUrlB + "/_api/web/GetFileByServerRelativePath(decodedurl='" + encodeURIComponent(safeRelB) + "')/$value")
         : '';
-      const dlUrlB = rowUrl.includes('sharepoint.com') && rowUrl !== location.href
+      const dlUrlB = isSpUrl(rowUrl) && rowUrl !== location.href
         ? rowUrl
         : ((siteUrlB && derivedRel) ? (siteUrlB + '/_layouts/15/download.aspx?SourceUrl=' + encodeURIComponent(derivedRel)) : '');
+      const viewUrlB = (rowUrl !== location.href)
+        ? rowUrl
+        : (derivedRel && originB ? (originB + derivedRel) : location.href);
       results.files.push({
         name,
         folder: results.currentFolder || 'General',
@@ -741,7 +878,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
         serverRelativeUrl: derivedRel,
         restValueUrl: restValueUrlB,
         downloadUrl: dlUrlB,
-        viewUrl: (rowUrl !== location.href) ? rowUrl : (derivedRel && siteUrlB ? (new URL(siteUrlB).origin + derivedRel) : location.href),
+        viewUrl: viewUrlB,
         modifiedAt: otherCells[0] || '',
         modifiedBy: otherCells[1] || '',
       });
@@ -755,7 +892,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
 function clickSharedFolderInFrame(folderName) {
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const target = norm(folderName);
-  for (const el of document.querySelectorAll('[data-automationid="FieldRenderer-name"], [data-automationid="name"], [role="row"] button, [role="row"] a, [role="gridcell"] button, [role="gridcell"] a')) {
+  for (const el of document.querySelectorAll('[data-automationid="FieldRenderer-name"], [data-automationid="name"], [data-automationid*="LinkFilename" i], [role="rowheader"] button, [role="rowheader"] a, [role="rowheader"] [title], [role="rowheader"], [role="row"] button, [role="row"] a, [role="gridcell"] button, [role="gridcell"] a')) {
     const txt = norm(el.getAttribute('title') || el.textContent);
     if (txt === target) {
       const rect = el.getBoundingClientRect();
@@ -770,7 +907,7 @@ function clickSharedFolderInFrame(folderName) {
 
 function goBackToGeneralSharedInFrame() {
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
-  for (const el of document.querySelectorAll('[data-automationid="breadcrumb-item"], [class*="Breadcrumb"] button, [class*="breadcrumb"] a, button, a')) {
+  for (const el of document.querySelectorAll('[data-automationid="breadcrumb-item"], [data-automationid*="breadcrumb" i] button, [class*="Breadcrumb"] button, [class*="breadcrumb"] a, nav[aria-label*="breadcrumb" i] button, button, a')) {
     const txt = norm(el.textContent);
     if (txt === 'general' || txt === 'عامة') {
       const rect = el.getBoundingClientRect();

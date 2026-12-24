@@ -645,7 +645,18 @@ scanOpenPostsBtn.addEventListener('click', async () => {
   try {
     const { tab, err } = await getActiveTeamsTab(true);
     if (err) { setStatus(err, 'err'); return; }
-    setProgress(true, 35, 'قراءة منشورات القناة المفتوحة...');
+    let isWaTab = false;
+    try { isWaTab = new URL(tab.url || '').hostname.toLowerCase() === 'web.whatsapp.com'; } catch {}
+    if (!isWaTab) {
+      try {
+        const swRes = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: ensurePostsTabSelectedOnly });
+        if ((swRes || []).some((fr) => fr && fr.result && fr.result.switchedToPosts)) {
+          setProgress(true, 22, 'الانتقال لتبويب Posts...');
+          await new Promise((r) => setTimeout(r, 1800));
+        }
+      } catch {}
+    }
+    setProgress(true, 45, 'قراءة منشورات القناة المفتوحة...');
     const allowedGroups = waGroupsEl.value.split('\n').map((s) => s.trim()).filter(Boolean);
     const frameResults = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: inlineFrameScanner, args: [allowedGroups] });
     const items = [], links = new Set(), textChunks = [], chatMessages = [];
@@ -672,7 +683,7 @@ scanOpenPostsBtn.addEventListener('click', async () => {
     }
     const pageText = textChunks.join('\n===\n').slice(0, 12000);
     if (!items.length && pageText.length < 30) {
-      setStatus(note || 'لم يتم العثور على منشورات في القناة المفتوحة.', 'err');
+      setStatus(note || 'لم يتم العثور على منشورات في تبويب Posts لهذه القناة — تأكد أن القناة بها منشورات، أو استخدم الخطوة 3 لسحب ملفات Shared.', 'err');
       return;
     }
     setProgress(true, 80, 'إرسال منشورات «' + cname + '» لمسار...');
@@ -685,52 +696,29 @@ scanOpenPostsBtn.addEventListener('click', async () => {
       sharedFiles: [], pageText, pageLinks: Array.from(links), force: true,
     });
     if (!res.ok) { setStatus('فشلت المزامنة:\n' + res.error, 'err'); return; }
+    const totalHandled = (res.addedCount || 0) + (res.updatedCount || 0) + (res.duplicateCount || 0) + (res.reviewQueuedCount || 0);
+    if (items.length === 0 && totalHandled === 0) {
+      setStatus(
+        sourceType === 'whatsapp'
+          ? 'لم تُرصد رسائل أكاديمية جديدة في الجروب المفتوح على WhatsApp Web.'
+          : 'لم تُرصد منشورات أكاديمية في تبويب Posts لهذه القناة — تأكد إن القناة فيها منشورات، أو استخدم الخطوة 3 لسحب ملفات Shared.',
+        'err'
+      );
+      return;
+    }
     setStatus(
-      'تم مسح منشورات «' + (cname || 'القناة') + '» ✓\n• جديد: ' + (res.addedCount || 0) +
+      'تم مسح منشورات «' + (cname || 'القناة') + '» ✓\n• الممسوح: ' + items.length +
+      ' · جديد: ' + (res.addedCount || 0) +
       (res.updatedCount ? ' · محدّث: ' + res.updatedCount : '') +
-      (res.duplicateCount ? ' · مكرر: ' + res.duplicateCount : ''),
+      (res.duplicateCount ? ' · مكرر: ' + res.duplicateCount : '') +
+      (res.reviewQueuedCount ? ' · للمراجعة: ' + res.reviewQueuedCount : ''),
       'ok'
     );
   } catch (e) { setStatus('خطأ: ' + (e.message || e), 'err'); }
   finally { setProgress(false); setBusy(false); }
 });
 
-scanOpenSharedBtn.addEventListener('click', async () => {
-  setBusy(true);
-  try {
-    const { tab, err } = await getActiveTeamsTab(false);
-    if (err) { setStatus(err, 'err'); return; }
-    setProgress(true, 30, 'فتح تبويب Shared وقراءة كل المجلدات...');
-    await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
-    await new Promise((r) => setTimeout(r, 1800));
-    const frameResults = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: scanSharedFrameAsync, args: ['', []] });
-    const files = [];
-    const seen = new Set();
-    let cname = '', chUrl = '', spFrameId = null;
-    for (const fr of frameResults || []) {
-      const r = fr && fr.result;
-      if (!r || r.skippedStale || r.skippedMismatch) continue;
-      if (r.usedRest && typeof fr.frameId === 'number') spFrameId = fr.frameId;
-      if (r.activeCourse && !cname) cname = r.activeCourse;
-      if (r.channelUrl && !chUrl) chUrl = r.channelUrl;
-      for (const f of (r.files || [])) {
-        const k = (String(f.folder || '') + '|' + String(f.name || '')).toLowerCase();
-        if (!seen.has(k)) { seen.add(k); files.push({ ...f, sharePointFrameId: typeof fr.frameId === 'number' ? fr.frameId : spFrameId }); }
-      }
-    }
-    if (!files.length) { setStatus('لم يتم العثور على ملفات داخل Shared لهذه القناة.', 'err'); return; }
-    const pdfCount = files.filter((f) => /\.pdf$/i.test(f.name || '')).length;
-    setProgress(true, 85, 'إرسال ' + files.length + ' ملف (' + pdfCount + ' PDF)...');
-    const res = await sendMsgPromise({
-      type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: cname, activeCourse: cname,
-      sourceTabId: tab.id, sharePointFrameId: spFrameId, channelUrl: chUrl || tab.url || '',
-      confirmedCoursesOnly: true, courses: cname ? [cname] : [], items: [], sharedFiles: files, force: true,
-    });
-    if (!res.ok) { setStatus('فشلت المزامنة:\n' + res.error, 'err'); return; }
-    setStatus('تم سحب ملفات Shared ✓\n• المادة: ' + (cname || 'SharePoint') + '\n• إجمالي: ' + files.length + ' ملف (' + pdfCount + ' PDF) · جديد: ' + (res.addedCount || 0), 'ok');
-  } catch (e) { setStatus('خطأ: ' + (e.message || e), 'err'); }
-  finally { setProgress(false); setBusy(false); }
-});
+scanOpenSharedBtn.addEventListener('click', () => { void startBackgroundJob('scan_shared_open', false); });
 
 // =========================================================
 // RESILIENT BACKGROUND MULTI-COURSE & CATALOG JOBS

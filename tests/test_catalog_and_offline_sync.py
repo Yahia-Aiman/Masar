@@ -536,7 +536,15 @@ class TestExtensionCatalogUpgrades(unittest.TestCase):
 
         if not shutil.which("node"):
             self.skipTest("node not installed")
-        for fname in ("background.js", "popup.js", "teams-scanners.js", "teams-content.js", "whatsapp-content.js"):
+        for fname in (
+            "background.js",
+            "popup.js",
+            "teams-scanners.js",
+            "teams-content.js",
+            "teams-net-hook.js",
+            "whatsapp-content.js",
+            "whatsapp-blob-hook.js",
+        ):
             res = subprocess.run(
                 ["node", "--check", str(ROOT / "extension" / fname)],
                 capture_output=True,
@@ -544,6 +552,43 @@ class TestExtensionCatalogUpgrades(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(res.returncode, 0, f"node --check failed for extension/{fname}: {res.stderr}")
+
+    def test_extension_teams_cloud_microsoft_fixes(self):
+        files = eb.build_extension_files("http://127.0.0.1:47821", "msr_test", [])
+        popup_js = files["popup.js"]
+        bg_js = files["background.js"]
+        scanners_js = files["teams-scanners.js"]
+        content_js = files["teams-content.js"]
+
+        # Step 2 auto-switches to Posts tab before scanning
+        posts_handler_idx = popup_js.index("scanOpenPostsBtn.addEventListener")
+        shared_handler_idx = popup_js.index("scanOpenSharedBtn.addEventListener")
+        self.assertIn("ensurePostsTabSelectedOnly", popup_js[posts_handler_idx:shared_handler_idx])
+        self.assertIn("لم تُرصد منشورات أكاديمية", popup_js[posts_handler_idx:shared_handler_idx])
+
+        # Step 3 open-channel scan runs as resilient background job
+        self.assertIn("startBackgroundJob('scan_shared_open', false)", popup_js[shared_handler_idx:])
+        self.assertIn("kind === 'scan_shared_open'", bg_js)
+        self.assertIn("kind !== 'scan_shared_open'", bg_js)
+        self.assertIn("ensureSharedTabOpen, args: [false]", bg_js)
+
+        # Modern teams.cloud.microsoft / Fluent UI v9 Shared listview & isolated-world SP resolution
+        self.assertIn("onedrive.cloud.microsoft", scanners_js)
+        self.assertIn("performance.getEntriesByType('resource')", scanners_js)
+        self.assertIn("GetFolderByServerRelativeUrl", scanners_js)
+        self.assertIn("isSpHost", scanners_js)
+        self.assertIn("resp.status === 400 || resp.status === 404 || resp.status === 501", scanners_js)
+        self.assertIn("node.parentElement.closest(postSelectorStr)", scanners_js)
+        self.assertIn('[role="rowheader"]', scanners_js)
+        self.assertIn("LinkFilename", scanners_js)
+
+        # Explicit Microsoft hosts allowed in PDF fetch allowlist (no wildcard *.cloud.microsoft)
+        self.assertIn("h === 'onedrive.cloud.microsoft'", bg_js)
+        self.assertNotIn("h.endsWith('.cloud.microsoft')", bg_js)
+        self.assertIn("h === 'onedrive.cloud.microsoft'", content_js)
+        self.assertNotIn("h.endsWith('.cloud.microsoft')", content_js)
+        self.assertIn('[role="rowheader"]', content_js)
+        self.assertIn("LinkFilename", content_js)
 
 
 if __name__ == "__main__":
