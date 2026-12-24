@@ -1,0 +1,988 @@
+#!/usr/bin/env python3
+"""
+Masar Personal Grades Engine (Privacy-First Grade Sheet Parser & Student Matcher)
+- Zero new dependencies: uses already-installed PyMuPDF (`pymupdf` / `fitz`) for PDFs,
+  plus Python stdlib (`zipfile` + `xml.etree.ElementTree` + `csv`) for Excel (.xlsx) & CSV.
+- Handles all 5 real university grade table layouts (English/Arabic headers, LTR/RTL order,
+  multi-assessment columns, merged Section/Group cells, row-index columns, missing Name column,
+  minimal 2-column ID/Total tables, and stray margin numbers).
+- Privacy-First: raw class-wide PDFs are NEVER saved to disk or exposed to students;
+  `build_student_personal_grades` returns ONLY records matching the authenticated student's ID.
+"""
+
+import csv
+import datetime
+import io
+import math
+import re
+import secrets
+import unicodedata
+import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
+import zipfile
+from collections import Counter
+
+try:
+    import pymupdf
+except Exception:
+    try:
+        import fitz as pymupdf  # noqa: N813
+    except Exception:
+        pymupdf = None
+
+MAX_GRADE_FILE_BYTES = 15 * 1024 * 1024  # 15 MB
+MAX_PDF_PAGES = 60
+MAX_XLSX_ENTRY_BYTES = 20 * 1024 * 1024  # 20 MB per-entry zip-bomb guard
+MAX_XLSX_TOTAL_BYTES = 25 * 1024 * 1024  # 25 MB combined uncompressed budget
+MAX_XLSX_SHARED_STRINGS = 100_000
+MAX_PARSED_ROWS = 5000
+MAX_RECORDS_PER_SHEET = 5000
+
+ARABIC_DIGITS_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+BIDI_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+
+ID_HEADER_RE = re.compile(
+    r"(الرقم\s*الجامع[يی]|رقم\s*الطالب|كود\s*الطالب|الكود|student\s*id|univ(?:ersity)?\s*id|acad(?:emic)?\s*id|\bid\b|code)",
+    re.IGNORECASE,
+)
+NAME_HEADER_RE = re.compile(
+    r"(اسم\s*الطالب|الاسم\s*رباع[يی]|الاسم\s*بالكامل|الاسم|student\s*name|full\s*name|\bname\b)",
+    re.IGNORECASE,
+)
+INDEX_HEADER_RE = re.compile(r"^(?:م|مسلسل|رقم|no\.?|sr\.?|s\.?no\.?|#|idx|index)$", re.IGNORECASE)
+GROUP_SEC_HEADER_RE = re.compile(r"(مجموع[ةه]|السكشن|سكشن|فرقة|group|grp|section|sec|class|lab\s*grp)", re.IGNORECASE)
+ASSESSMENT_HEADER_RE = re.compile(
+    r"(quiz|mid(?:term)?|final|total|lab|sheet|assign(?:ment)?|hw|homework|project|bonus|exam|score|grade|mark|practical|oral|attendance|coursework|year\s*work|"
+    r"كويز|ميدتيرم|ميدترم|فاينال|فاينل|(?:ال)?مجموع(?![ةه])|الاجمالي|الإجمالي|لاب|شيت|واجب|تكليف|مشروع|امتحان|درج[ةه]|درجات|عملي|أعمال|اعمال|حضور|تقييم)",
+    re.IGNORECASE,
+)
+ABSENT_TOKENS = frozenset({
+    "", "-", "—", "–", "n/a", "na", "ab", "abs", "absent", "غ", "غائب", "غائبه", "غائبة", "لم يحضر", "none", "null",
+})
+NON_NAME_VALUES_RE = re.compile(r"^(?:sec(?:tion)?|group|grp|مجموع[ةه]|سكشن)\s*\(?\d+\)?$", re.IGNORECASE)
+SCORE_MAX_IN_HEADER_RE = re.compile(r"(?:\(\s*(\d+(?:\.\d+)?)\s*\)|\[\s*(\d+(?:\.\d+)?)\s*\]|/\s*(\d+(?:\.\d+)?)|(?:from|of|من)\s*(\d+(?:\.\d+)?))", re.IGNORECASE)
+TRAILING_MAX_RE = re.compile(r"^(total|mid(?:term)?|final|exam|score|grade|marks?|المجموع|الإجمالي|الاجمالي)\s+(\d+(?:\.\d+)?)$", re.IGNORECASE)
+LETTER_RE = re.compile(r"[A-Za-z\u0600-\u06FF]")
+XLSX_SHEET_MEMBER_RE = re.compile(r"^xl/worksheets/sheet\d+\.xml$")
+
+
+def _iso_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _safe_id(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(6)}"
+
+
+def _clean_text(raw) -> str:
+    s = unicodedata.normalize("NFKC", str(raw if raw is not None else ""))
+    s = BIDI_CTRL_RE.sub("", s)
+    s = s.replace("\r", " ").replace("\n", " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _looks_reversed_arabic(s: str) -> bool:
+    """Heuristic for reversed Arabic words extracted from older PDF text streams."""
+    if not re.search(r"[\u0600-\u06FF]{3,}", s):
+        return False
+    reversed_markers = ("دمحأ", "دمحم", "ديمح", "يلع", "رمع", "ديس", "بلاط", "مسا", "عماج", "مقر", "عومجم")
+    normal_markers = ("احمد", "أحمد", "محمد", "علي", "عمر", "سيد", "عبد", "اسم", "طالب", "الجامعي", "الرقم", "محمود", "يوسف", "مصطفى", "ابراهيم", "إبراهيم")
+    rev_hits = sum(1 for m in reversed_markers if m in s)
+    norm_hits = sum(1 for m in normal_markers if m in s)
+    return rev_hits >= 2 and rev_hits > norm_hits
+
+
+def normalize_student_name(raw) -> str:
+    s = _clean_text(raw)
+    if not s:
+        return ""
+    if _looks_reversed_arabic(s):
+        words = s.split(" ")
+        if all(re.search(r"[\u0600-\u06FF]", w) for w in words):
+            s = " ".join(w[::-1] for w in reversed(words))
+    return re.sub(r"\s+", " ", s).strip()[:160]
+
+
+def normalize_university_id(raw) -> str:
+    """Normalizes a University ID (converts Arabic-Indic digits, strips noise, validates length 4-15)."""
+    s = _clean_text(raw).translate(ARABIC_DIGITS_TRANS)
+    if re.fullmatch(r"\d+\.0+", s):
+        s = s.split(".", 1)[0]
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", s)
+    if not (4 <= len(cleaned) <= 15):
+        return ""
+    digits = re.sub(r"\D", "", cleaned)
+    if len(digits) < 4:
+        return ""
+    return cleaned.upper()
+
+
+def parse_score_cell(raw) -> tuple:
+    """
+    Parses a score cell into (score_float_or_None, status).
+    status: 'scored' | 'absent' | 'error'
+    """
+    s = _clean_text(raw).translate(ARABIC_DIGITS_TRANS)
+    low = s.lower()
+    if low in ABSENT_TOKENS:
+        return None, "absent"
+    cand = s.replace(",", ".").replace("٪", "").replace("%", "").strip()
+    m_frac = re.fullmatch(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", cand)
+    if m_frac:
+        try:
+            return round(float(m_frac.group(1)), 2), "scored"
+        except ValueError:
+            return None, "error"
+    if re.fullmatch(r"\d+(?:\.\d+)?", cand):
+        try:
+            val = float(cand)
+            if val < 0 or val > 1000:
+                return None, "error"
+            return round(val, 2), "scored"
+        except ValueError:
+            return None, "error"
+    return None, "error"
+
+
+def parse_header_assessment(header_text: str, default_name: str = "", default_max=None) -> tuple:
+    """Extracts (assessment_name, max_score_or_None) from headers like 'Quiz 1 (10)', 'Total 20', 'QUIZ 1'."""
+    h = _clean_text(header_text).translate(ARABIC_DIGITS_TRANS)
+    max_score = None
+    name = h
+
+    m_paren = SCORE_MAX_IN_HEADER_RE.search(h)
+    if m_paren:
+        raw_num = next((g for g in m_paren.groups() if g is not None), None)
+        if raw_num is not None:
+            try:
+                val = float(raw_num)
+                if 0 < val <= 1000:
+                    max_score = round(val, 2)
+            except ValueError:
+                pass
+        name = _clean_text(h[:m_paren.start()] + " " + h[m_paren.end():])
+    else:
+        m_trail = TRAILING_MAX_RE.match(h)
+        if m_trail:
+            try:
+                val = float(m_trail.group(2))
+                if 0 < val <= 1000:
+                    max_score = round(val, 2)
+                    name = _clean_text(m_trail.group(1))
+            except ValueError:
+                pass
+
+    if not name:
+        name = _clean_text(default_name) or "Assessment"
+    if max_score is None and default_max is not None:
+        try:
+            dm = float(default_max)
+            if 0 < dm <= 1000:
+                max_score = round(dm, 2)
+        except (TypeError, ValueError):
+            pass
+    return name[:100], max_score
+
+
+def _extract_pdf_grids(raw_bytes: bytes) -> list:
+    if not raw_bytes.startswith(b"%PDF"):
+        raise ValueError("الملف المرفوع ليس ملف PDF صالحاً.")
+    if pymupdf is None:
+        raise RuntimeError("مكتبة PyMuPDF غير متوفرة لقراءة ملفات PDF.")
+
+    doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+    all_grids = []
+    try:
+        for page_idx in range(min(len(doc), MAX_PDF_PAGES)):
+            page = doc[page_idx]
+            page_rows = []
+            try:
+                tf = page.find_tables()
+                tables = tf.tables if tf is not None else []
+            except Exception:
+                tables = []
+
+            for tbl in tables:
+                try:
+                    raw_tbl = tbl.extract()
+                except Exception:
+                    continue
+                if not raw_tbl:
+                    continue
+                for r in raw_tbl:
+                    if not r:
+                        continue
+                    cleaned = [_clean_text(c) for c in r]
+                    if any(cleaned):
+                        page_rows.append(cleaned)
+
+            if len(page_rows) >= 2:
+                all_grids.append(page_rows)
+                continue
+
+            # Fallback: coordinate-based word clustering (handles borderless or RTL PDFs)
+            try:
+                words = page.get_text("words") or []
+            except Exception:
+                words = []
+            if not words:
+                continue
+            words_sorted = sorted(words, key=lambda w: (round(w[1], 1), w[0]))
+            line_buckets = []
+            for w in words_sorted:
+                x0, y0, x1, y1, txt = float(w[0]), float(w[1]), float(w[2]), float(w[3]), _clean_text(w[4])
+                if not txt:
+                    continue
+                if not line_buckets or abs(y0 - line_buckets[-1]["y"]) > 4.5:
+                    line_buckets.append({"y": y0, "items": [(x0, x1, txt)]})
+                else:
+                    line_buckets[-1]["items"].append((x0, x1, txt))
+
+            fallback_rows = []
+            for b in line_buckets:
+                items = sorted(b["items"], key=lambda it: it[0])
+                cells = []
+                cur_txt = items[0][2]
+                cur_x1 = items[0][1]
+                for x0, x1, txt in items[1:]:
+                    if x0 - cur_x1 <= 10.0:
+                        cur_txt = f"{cur_txt} {txt}"
+                    else:
+                        cells.append(_clean_text(cur_txt))
+                        cur_txt = txt
+                    cur_x1 = max(cur_x1, x1)
+                cells.append(_clean_text(cur_txt))
+                if any(cells):
+                    fallback_rows.append(cells)
+            if fallback_rows:
+                all_grids.append(fallback_rows)
+    finally:
+        doc.close()
+
+    return all_grids
+
+
+def _col_letter_to_idx(ref: str) -> int:
+    letters = "".join(ch for ch in ref if ch.isalpha()).upper()
+    if not letters or len(letters) > 4:
+        return 0
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _reject_xml_dtd_and_entities(data: bytes) -> None:
+    """Rejects DOCTYPE/ENTITY/NOTATION declarations across UTF-8, UTF-16, and UTF-32 XML."""
+    parser = expat.ParserCreate()
+    try:
+        parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    except Exception:
+        pass
+
+    def _forbid(*_args, **_kwargs):
+        raise ValueError("ملف Excel يحتوي على بنية XML غير مسموح بها.")
+
+    parser.StartDoctypeDeclHandler = _forbid
+    parser.EntityDeclHandler = _forbid
+    parser.UnparsedEntityDeclHandler = _forbid
+    parser.NotationDeclHandler = _forbid
+    parser.ExternalEntityRefHandler = _forbid
+    try:
+        parser.Parse(data, True)
+    except ValueError:
+        raise
+    except expat.ExpatError:
+        raise ValueError("ملف Excel يحتوي على XML تالف أو غير صالح.")
+
+
+def _extract_xlsx_grid(raw_bytes: bytes) -> list:
+    if not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+        raise ValueError("ملف Excel (.xlsx) غير صالح.")
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+        names = set(zf.namelist())
+        if "xl/worksheets/sheet1.xml" not in names:
+            sheet_cands = sorted(n for n in names if XLSX_SHEET_MEMBER_RE.match(n))
+            if not sheet_cands:
+                raise ValueError("لم يتم العثور على ورقة بيانات داخل ملف Excel.")
+            sheet_name = sheet_cands[0]
+        else:
+            sheet_name = "xl/worksheets/sheet1.xml"
+
+        total_uncompressed = 0
+
+        def _safe_read_xml(member_name: str):
+            nonlocal total_uncompressed
+            remaining = MAX_XLSX_TOTAL_BYTES - total_uncompressed
+            if remaining <= 0:
+                raise ValueError("حجم بيانات Excel الإجمالي أكبر من الحد المسموح به.")
+            cap = min(MAX_XLSX_ENTRY_BYTES, remaining)
+            with zf.open(member_name, "r") as mf:
+                data = mf.read(cap + 1)
+            if len(data) > cap:
+                raise ValueError("حجم بيانات Excel أكبر من الحد المسموح به.")
+            total_uncompressed += len(data)
+            _reject_xml_dtd_and_entities(data)
+            return ET.fromstring(data)
+
+        shared_strings = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = _safe_read_xml("xl/sharedStrings.xml")
+            for si in ss_root.iter():
+                if si.tag.endswith("}si") or si.tag == "si":
+                    if len(shared_strings) >= MAX_XLSX_SHARED_STRINGS:
+                        break
+                    parts = [t.text or "" for t in si.iter() if t.tag.endswith("}t") or t.tag == "t"]
+                    shared_strings.append(_clean_text("".join(parts)))
+
+        ws_root = _safe_read_xml(sheet_name)
+        rows = []
+        for row_el in ws_root.iter():
+            if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                continue
+            if len(rows) >= MAX_PARSED_ROWS:
+                break
+            row_map = {}
+            max_c = 0
+            for c_el in row_el:
+                if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                    continue
+                ref = c_el.attrib.get("r", "")
+                c_idx = _col_letter_to_idx(ref) if ref else max_c
+                max_c = max(max_c, c_idx)
+                c_type = c_el.attrib.get("t", "")
+                val = ""
+                if c_type == "inlineStr":
+                    val = "".join(t.text or "" for t in c_el.iter() if t.tag.endswith("}t") or t.tag == "t")
+                else:
+                    v_el = next((ch for ch in c_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
+                    if v_el is not None and v_el.text is not None:
+                        if c_type == "s":
+                            try:
+                                s_i = int(v_el.text)
+                                val = shared_strings[s_i] if 0 <= s_i < len(shared_strings) else ""
+                            except ValueError:
+                                val = ""
+                        else:
+                            val = v_el.text
+                row_map[c_idx] = _clean_text(val)
+            if row_map:
+                row_list = [row_map.get(i, "") for i in range(min(max_c + 1, 40))]
+                if any(row_list):
+                    rows.append(row_list)
+        return rows
+
+
+def _extract_csv_grid(raw_bytes: bytes) -> list:
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "cp1256", "latin-1"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise ValueError("تعذر فك ترميز ملف CSV.")
+    sample = text[:4096]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+        delim = dialect.delimiter
+    except Exception:
+        delim = "\t" if sample.count("\t") > sample.count(",") else (";" if sample.count(";") > sample.count(",") else ",")
+    reader = csv.reader(io.StringIO(text), delimiter=delim)
+    rows = []
+    for r in reader:
+        if len(rows) >= MAX_PARSED_ROWS:
+            break
+        cleaned = [_clean_text(c) for c in r[:40]]
+        if any(cleaned):
+            rows.append(cleaned)
+    return rows
+
+
+def _is_header_row(row: list) -> bool:
+    joined = " ".join(c for c in row if c)
+    if not joined:
+        return False
+    hits = 0
+    if ID_HEADER_RE.search(joined):
+        hits += 2
+    if NAME_HEADER_RE.search(joined):
+        hits += 2
+    if ASSESSMENT_HEADER_RE.search(joined):
+        hits += 1
+    if GROUP_SEC_HEADER_RE.search(joined):
+        hits += 1
+    id_like = sum(1 for c in row if re.fullmatch(r"\d{5,10}", _clean_text(c).translate(ARABIC_DIGITS_TRANS)))
+    if id_like >= 1:
+        return False
+    return hits >= 2
+
+
+def _is_sequential_index_col(values: list) -> bool:
+    nums = []
+    for v in values:
+        s = _clean_text(v).translate(ARABIC_DIGITS_TRANS)
+        if not s:
+            continue
+        if not re.fullmatch(r"\d{1,4}", s):
+            return False
+        nums.append(int(s))
+    if len(nums) < 3:
+        return False
+    diffs = [nums[i + 1] - nums[i] for i in range(len(nums) - 1)]
+    return nums[0] in (1, 0) and sum(1 for d in diffs if d == 1) >= max(2, int(len(diffs) * 0.75))
+
+
+def _pad_rows(rows: list) -> list:
+    if not rows:
+        return []
+    width = min(max(len(r) for r in rows), 40)
+    return [r[:width] + [""] * max(0, width - len(r)) for r in rows]
+
+
+def _classify_columns(headers: list, data_rows: list) -> dict:
+    ncols = len(headers)
+    id_col = None
+    name_col = None
+    ignored_cols = set()
+    score_cols = []
+
+    for c in range(ncols):
+        h = headers[c]
+        if INDEX_HEADER_RE.match(h.strip()):
+            ignored_cols.add(c)
+        elif GROUP_SEC_HEADER_RE.search(h) and not ID_HEADER_RE.search(h):
+            ignored_cols.add(c)
+        elif id_col is None and ID_HEADER_RE.search(h):
+            id_col = c
+        elif name_col is None and NAME_HEADER_RE.search(h) and not ID_HEADER_RE.search(h):
+            name_col = c
+
+    for c in range(ncols):
+        if c == id_col or c == name_col or c in ignored_cols:
+            continue
+        col_vals = [r[c] for r in data_rows if r[c]]
+        if not col_vals:
+            continue
+        if _is_sequential_index_col(col_vals):
+            ignored_cols.add(c)
+            continue
+
+        id_hits = 0
+        for v in col_vals:
+            uid_cand = normalize_university_id(v)
+            if not uid_cand:
+                continue
+            sc_cand, st_cand = parse_score_cell(v)
+            if st_cand == "scored" and sc_cand is not None and 0 <= sc_cand <= 200 and uid_cand.isdigit():
+                continue
+            id_hits += 1
+        if id_col is None and id_hits >= max(1, int(len(col_vals) * 0.6)):
+            id_col = c
+            continue
+
+        alpha_hits = sum(
+            1 for v in col_vals
+            if LETTER_RE.search(v) and not NON_NAME_VALUES_RE.match(v.strip()) and v.strip().lower() not in ABSENT_TOKENS
+        )
+        if name_col is None and alpha_hits >= max(2, int(len(col_vals) * 0.5)) and not ASSESSMENT_HEADER_RE.search(headers[c]):
+            name_col = c
+            continue
+
+        h_is_assess = bool(ASSESSMENT_HEADER_RE.search(headers[c]))
+        num_hits = 0
+        for v in col_vals:
+            sc, st = parse_score_cell(v)
+            if st == "scored" and sc is not None and 0 <= sc <= 200:
+                num_hits += 1
+        if (h_is_assess and (num_hits > 0 or len(col_vals) == 0)) or (
+            num_hits >= max(1, int(len(col_vals) * 0.4)) and id_hits < max(1, int(len(col_vals) * 0.5))
+        ):
+            score_cols.append(c)
+
+    if not score_cols:
+        for c in range(ncols):
+            if c == id_col or c == name_col or c in ignored_cols:
+                continue
+            if ASSESSMENT_HEADER_RE.search(headers[c]):
+                score_cols.append(c)
+
+    if id_col is not None and not score_cols and ncols == 2:
+        other = 1 - id_col
+        if other != name_col and other not in ignored_cols:
+            score_cols.append(other)
+
+    return {
+        "idCol": id_col,
+        "nameCol": name_col,
+        "scoreCols": score_cols,
+        "ignoredCols": sorted(ignored_cols),
+    }
+
+
+def classify_grade_grid(raw_rows: list, default_assessment: str = "", default_max_score=None) -> dict:
+    """Classifies columns across a 2D grade grid and returns structured preview records + stats."""
+    rows = _pad_rows([r for r in (raw_rows or []) if any(_clean_text(c) for c in r)])
+    if not rows:
+        return {
+            "assessments": [],
+            "rows": [],
+            "stats": {"totalRows": 0, "okCount": 0, "blankCount": 0, "errorCount": 0, "duplicateIds": []},
+        }
+
+    header_idx = None
+    for idx, r in enumerate(rows[:6]):
+        if _is_header_row(r):
+            header_idx = idx
+            break
+
+    if header_idx is not None:
+        headers = rows[header_idx]
+        data_rows = rows[header_idx + 1:]
+    else:
+        headers = [""] * len(rows[0])
+        data_rows = rows
+
+    filtered_data = [r for r in data_rows if not _is_header_row(r)]
+    col_map = _classify_columns(headers, filtered_data)
+    id_col = col_map["idCol"]
+    name_col = col_map["nameCol"]
+    score_cols = col_map["scoreCols"]
+
+    if id_col is None or not score_cols:
+        return {
+            "assessments": [],
+            "rows": [],
+            "stats": {
+                "totalRows": len(filtered_data),
+                "okCount": 0,
+                "blankCount": 0,
+                "errorCount": len(filtered_data),
+                "duplicateIds": [],
+            },
+            "error": "تعذر تحديد عمود الرقم الجامعي أو عمود الدرجة تلقائياً — تأكد أن الملف جدول واضح.",
+        }
+
+    assessments = []
+    for idx, sc_idx in enumerate(score_cols):
+        raw_hdr = headers[sc_idx] if sc_idx < len(headers) else ""
+        a_name, a_max = parse_header_assessment(raw_hdr, default_assessment, default_max_score)
+        if len(score_cols) == 1 and default_assessment.strip():
+            a_name = _clean_text(default_assessment)[:100]
+        if len(score_cols) == 1 and default_max_score is not None:
+            try:
+                dm = float(default_max_score)
+                if 0 < dm <= 1000:
+                    a_max = round(dm, 2)
+            except (TypeError, ValueError):
+                pass
+        assessments.append({
+            "key": f"col_{idx}",
+            "colIndex": sc_idx,
+            "name": a_name,
+            "maxScore": a_max,
+            "scoredCount": 0,
+            "blankCount": 0,
+        })
+
+    parsed_rows = []
+    id_counts = Counter()
+
+    for r_idx, r in enumerate(filtered_data):
+        if len(parsed_rows) >= MAX_PARSED_ROWS:
+            break
+        raw_id_cell = r[id_col] if id_col < len(r) else ""
+        raw_name_cell = r[name_col] if (name_col is not None and name_col < len(r)) else ""
+        norm_id = normalize_university_id(raw_id_cell)
+        norm_name = normalize_student_name(raw_name_cell)
+
+        has_any_score = False
+        scores = {}
+        absent = {}
+        issues = []
+        row_status = "ok"
+
+        for a in assessments:
+            ci = a["colIndex"]
+            raw_sc = r[ci] if ci < len(r) else ""
+            sc_val, sc_st = parse_score_cell(raw_sc)
+            if sc_st == "scored":
+                has_any_score = True
+                scores[a["key"]] = sc_val
+                absent[a["key"]] = False
+                a["scoredCount"] += 1
+                if a["maxScore"] is not None and sc_val > a["maxScore"]:
+                    issues.append(f"الدرجة ({sc_val}) أكبر من العظمى ({a['maxScore']}) في {a['name']}")
+                    row_status = "warning"
+            elif sc_st == "absent":
+                scores[a["key"]] = None
+                absent[a["key"]] = True
+                a["blankCount"] += 1
+            else:
+                scores[a["key"]] = None
+                absent[a["key"]] = False
+                issues.append(f"قيمة غير صالحة «{raw_sc[:24]}» في {a['name']}")
+                row_status = "error"
+
+        if not norm_id and not has_any_score:
+            continue
+        if not norm_id:
+            issues.insert(0, f"رقم جامعي غير صالح «{raw_id_cell[:20]}»")
+            row_status = "error"
+        else:
+            id_counts[norm_id] += 1
+
+        if row_status == "ok" and not has_any_score:
+            row_status = "blank"
+
+        parsed_rows.append({
+            "rowNum": r_idx + 1,
+            "studentId": norm_id or _clean_text(raw_id_cell)[:20],
+            "studentName": norm_name,
+            "scores": scores,
+            "absent": absent,
+            "status": row_status,
+            "issue": " · ".join(issues),
+        })
+
+    duplicate_ids = sorted(sid for sid, cnt in id_counts.items() if cnt > 1)
+    dup_set = set(duplicate_ids)
+    for pr in parsed_rows:
+        if pr["studentId"] in dup_set:
+            pr["status"] = "warning" if pr["status"] != "error" else "error"
+            pr["issue"] = (pr["issue"] + " · " if pr["issue"] else "") + "رقم جامعي مكرر"
+
+    clean_assessments = [{k: v for k, v in a.items() if k != "colIndex"} for a in assessments]
+    ok_count = sum(1 for pr in parsed_rows if pr["status"] == "ok")
+    blank_count = sum(1 for pr in parsed_rows if pr["status"] == "blank")
+    error_count = sum(1 for pr in parsed_rows if pr["status"] in ("error", "warning"))
+
+    return {
+        "assessments": clean_assessments,
+        "rows": parsed_rows,
+        "stats": {
+            "totalRows": len(parsed_rows),
+            "okCount": ok_count,
+            "blankCount": blank_count,
+            "errorCount": error_count,
+            "duplicateIds": duplicate_ids,
+        },
+    }
+
+
+def parse_grade_file(raw_bytes: bytes, filename: str, default_assessment: str = "", default_max_score=None) -> dict:
+    """Entry point: parses PDF, Excel (.xlsx), or CSV grade sheets into structured preview JSON."""
+    if not raw_bytes:
+        raise ValueError("الملف فارغ.")
+    if len(raw_bytes) > MAX_GRADE_FILE_BYTES:
+        raise ValueError("حجم الملف يتجاوز الحد الأقصى المسموح به (15 ميجابايت).")
+
+    fname_low = str(filename or "").strip().lower()
+    if fname_low.endswith(".pdf") or raw_bytes.startswith(b"%PDF"):
+        fmt = "pdf"
+        grids = _extract_pdf_grids(raw_bytes)
+        if not grids:
+            raise ValueError("لم يتم العثور على أي جداول أو نصوص داخل ملف الـ PDF.")
+        merged_rows = []
+        for g in grids:
+            merged_rows.extend(g)
+        result = classify_grade_grid(merged_rows, default_assessment, default_max_score)
+    elif fname_low.endswith(".xlsx"):
+        fmt = "xlsx"
+        rows = _extract_xlsx_grid(raw_bytes)
+        result = classify_grade_grid(rows, default_assessment, default_max_score)
+    elif fname_low.endswith(".csv"):
+        fmt = "csv"
+        rows = _extract_csv_grid(raw_bytes)
+        result = classify_grade_grid(rows, default_assessment, default_max_score)
+    else:
+        raise ValueError("صيغة غير مدعومة — استخدم PDF أو Excel (.xlsx) أو CSV.")
+
+    if result.get("error"):
+        return {"ok": False, "format": fmt, **result}
+    return {"ok": True, "format": fmt, **result}
+
+
+def normalize_student_profile(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {"fullName": "", "universityId": "", "updatedAt": ""}
+    full_name = normalize_student_name(raw.get("fullName") or raw.get("name") or "")
+    uid = normalize_university_id(raw.get("universityId") or raw.get("studentId") or "")
+    return {
+        "fullName": full_name,
+        "universityId": uid,
+        "updatedAt": str(raw.get("updatedAt") or "").strip()[:60],
+    }
+
+
+def normalize_grade_sheet(raw, now_iso: str = ""):
+    if not isinstance(raw, dict):
+        return None
+    now = now_iso or _iso_now()
+    course_name = _clean_text(raw.get("courseName") or "")[:160]
+    assessment_name = _clean_text(raw.get("assessmentName") or "")[:120]
+    if not course_name or not assessment_name:
+        return None
+    try:
+        max_score = round(float(raw.get("maxScore") or 10), 2)
+        if not (0 < max_score <= 1000):
+            max_score = 10.0
+    except (TypeError, ValueError):
+        max_score = 10.0
+
+    raw_recs = raw.get("records")
+    records = {}
+    if isinstance(raw_recs, dict):
+        items = raw_recs.items()
+    elif isinstance(raw_recs, list):
+        items = ((r.get("studentId"), r) for r in raw_recs if isinstance(r, dict))
+    else:
+        items = []
+
+    for k, rec in items:
+        if len(records) >= MAX_RECORDS_PER_SHEET:
+            break
+        if not isinstance(rec, dict):
+            continue
+        sid = normalize_university_id(rec.get("studentId") or k)
+        if not sid:
+            continue
+        score_raw = rec.get("score")
+        if score_raw is None or rec.get("absent"):
+            score_val = None
+            is_absent = True
+        else:
+            try:
+                score_val = round(float(score_raw), 2)
+                if not math.isfinite(score_val) or score_val < 0 or score_val > 1000:
+                    continue
+                is_absent = False
+            except (TypeError, ValueError):
+                continue
+        records[sid] = {
+            "studentId": sid,
+            "studentName": normalize_student_name(rec.get("studentName") or ""),
+            "score": score_val,
+            "absent": is_absent,
+        }
+
+    return {
+        "id": _clean_text(raw.get("id") or _safe_id("gs"))[:64],
+        "courseId": _clean_text(raw.get("courseId") or "")[:80],
+        "courseName": course_name,
+        "courseCode": _clean_text(raw.get("courseCode") or "")[:32],
+        "assessmentName": assessment_name,
+        "maxScore": max_score,
+        "updatedAt": str(raw.get("updatedAt") or now).strip()[:60],
+        "records": records,
+    }
+
+
+def summarize_grade_sheet_meta(sheet: dict) -> dict:
+    recs = sheet.get("records") if isinstance(sheet.get("records"), dict) else {}
+    scored = sum(1 for r in recs.values() if isinstance(r, dict) and r.get("score") is not None and not r.get("absent"))
+    return {
+        "id": sheet.get("id", ""),
+        "courseId": sheet.get("courseId", ""),
+        "courseName": sheet.get("courseName", ""),
+        "courseCode": sheet.get("courseCode", ""),
+        "assessmentName": sheet.get("assessmentName", ""),
+        "maxScore": sheet.get("maxScore", 10.0),
+        "recordCount": len(recs),
+        "scoredCount": scored,
+        "updatedAt": sheet.get("updatedAt", ""),
+    }
+
+
+def build_student_personal_grades(grade_sheets: list, student_profile: dict, courses: list = None) -> dict:
+    """
+    Privacy-strict matcher: returns ONLY assessments matching student_profile['universityId'].
+    NEVER exposes any other student's ID, name, or score.
+    """
+    profile = normalize_student_profile(student_profile)
+    uid = profile["universityId"]
+    now = _iso_now()
+
+    if not uid:
+        return {
+            "ok": True,
+            "needsOnboarding": True,
+            "profile": profile,
+            "courses": [],
+            "summary": {"totalEarned": 0, "totalGradedMax": 0, "percentage": 0, "assessmentCount": 0, "courseCount": 0},
+            "syncedAt": now,
+        }
+
+    course_by_id = {}
+    course_by_norm = {}
+    for c in (courses or []):
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "")
+        cname = _clean_text(c.get("name") or "")
+        if cid:
+            course_by_id[cid] = c
+        if cname:
+            course_by_norm[cname.lower()] = c
+
+    grouped = {}
+    total_earned = 0.0
+    total_graded_max = 0.0
+    total_assessments = 0
+
+    for sheet in (grade_sheets or []):
+        if not isinstance(sheet, dict):
+            continue
+        recs = sheet.get("records") if isinstance(sheet.get("records"), dict) else {}
+        rec = recs.get(uid)
+        if not isinstance(rec, dict):
+            continue
+
+        cid = str(sheet.get("courseId") or "")
+        cname = str(sheet.get("courseName") or "مادة")
+        cobj = course_by_id.get(cid) or course_by_norm.get(cname.lower())
+        group_key = cid if cid else f"name:{cname.lower()}"
+        if group_key not in grouped:
+            grouped[group_key] = {
+                "courseId": cid or (cobj.get("id", "") if cobj else ""),
+                "courseName": (cobj.get("name") if cobj else cname) or cname,
+                "courseCode": sheet.get("courseCode") or (cobj.get("code", "") if cobj else ""),
+                "color": (cobj.get("color") if cobj else "") or "#6874ee",
+                "assessments": [],
+                "earnedTotal": 0.0,
+                "gradedMaxTotal": 0.0,
+                "percentage": 0.0,
+                "hasPublishedGrades": True,
+            }
+
+        max_s = float(sheet.get("maxScore") or 10.0)
+        is_absent = bool(rec.get("absent") or rec.get("score") is None)
+        score_val = None if is_absent else round(float(rec.get("score")), 2)
+        pct = None if is_absent or max_s <= 0 else round((score_val / max_s) * 100.0, 1)
+
+        grouped[group_key]["assessments"].append({
+            "sheetId": str(sheet.get("id") or ""),
+            "name": str(sheet.get("assessmentName") or "تقييم"),
+            "score": score_val,
+            "maxScore": round(max_s, 2),
+            "absent": is_absent,
+            "percentage": pct,
+            "updatedAt": str(sheet.get("updatedAt") or ""),
+        })
+        total_assessments += 1
+        if not is_absent and score_val is not None:
+            grouped[group_key]["earnedTotal"] = round(grouped[group_key]["earnedTotal"] + score_val, 2)
+            grouped[group_key]["gradedMaxTotal"] = round(grouped[group_key]["gradedMaxTotal"] + max_s, 2)
+            total_earned = round(total_earned + score_val, 2)
+            total_graded_max = round(total_graded_max + max_s, 2)
+
+    for c in (courses or []):
+        if not isinstance(c, dict):
+            continue
+        cid = str(c.get("id") or "")
+        cname = _clean_text(c.get("name") or "")
+        if not cname:
+            continue
+        if cid in grouped or f"name:{cname.lower()}" in grouped:
+            continue
+        grouped[cid or f"name:{cname.lower()}"] = {
+            "courseId": cid,
+            "courseName": cname,
+            "courseCode": str(c.get("code") or ""),
+            "color": str(c.get("color") or "#6874ee"),
+            "assessments": [],
+            "earnedTotal": 0.0,
+            "gradedMaxTotal": 0.0,
+            "percentage": 0.0,
+            "hasPublishedGrades": False,
+        }
+
+    course_cards = []
+    for card in grouped.values():
+        if card["gradedMaxTotal"] > 0:
+            card["percentage"] = round((card["earnedTotal"] / card["gradedMaxTotal"]) * 100.0, 1)
+        course_cards.append(card)
+
+    course_cards.sort(key=lambda c: (0 if c["hasPublishedGrades"] else 1, c["courseName"].lower()))
+
+    overall_pct = round((total_earned / total_graded_max) * 100.0, 1) if total_graded_max > 0 else 0.0
+    return {
+        "ok": True,
+        "needsOnboarding": False,
+        "profile": profile,
+        "courses": course_cards,
+        "summary": {
+            "totalEarned": total_earned,
+            "totalGradedMax": total_graded_max,
+            "percentage": overall_pct,
+            "assessmentCount": total_assessments,
+            "courseCount": sum(1 for c in course_cards if c["hasPublishedGrades"]),
+        },
+        "syncedAt": now,
+    }
+
+
+def _finite_float(val, default: float = 0.0) -> float:
+    try:
+        n = float(val)
+        return round(n, 2) if math.isfinite(n) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def sanitize_personal_grades_cache(raw):
+    """Validates and caps `myGradesCache` before persisting or syncing to Firestore."""
+    if not isinstance(raw, dict):
+        return None
+    profile = normalize_student_profile(raw.get("profile"))
+    clean_courses = []
+    for c in (raw.get("courses") if isinstance(raw.get("courses"), list) else [])[:40]:
+        if not isinstance(c, dict):
+            continue
+        color_raw = str(c.get("color") or "#6874ee").strip()
+        color = color_raw if re.fullmatch(r"#[0-9a-fA-F]{6}", color_raw) else "#6874ee"
+        clean_assess = []
+        for a in (c.get("assessments") if isinstance(c.get("assessments"), list) else [])[:50]:
+            if not isinstance(a, dict):
+                continue
+            is_abs = bool(a.get("absent") or a.get("score") is None)
+            sc = None if is_abs else _finite_float(a.get("score"), 0.0)
+            ms = max(0.0, min(1000.0, _finite_float(a.get("maxScore"), 10.0)))
+            pct = None if is_abs or a.get("percentage") is None else _finite_float(a.get("percentage"), 0.0)
+            clean_assess.append({
+                "sheetId": _clean_text(a.get("sheetId") or "")[:64],
+                "name": _clean_text(a.get("name") or "تقييم")[:100],
+                "score": sc,
+                "maxScore": ms,
+                "absent": is_abs,
+                "percentage": pct,
+                "updatedAt": str(a.get("updatedAt") or "").strip()[:60],
+            })
+        clean_courses.append({
+            "courseId": _clean_text(c.get("courseId") or "")[:80],
+            "courseName": _clean_text(c.get("courseName") or "مادة")[:160],
+            "courseCode": _clean_text(c.get("courseCode") or "")[:32],
+            "color": color,
+            "assessments": clean_assess,
+            "earnedTotal": max(0.0, _finite_float(c.get("earnedTotal"), 0.0)),
+            "gradedMaxTotal": max(0.0, _finite_float(c.get("gradedMaxTotal"), 0.0)),
+            "percentage": max(0.0, min(1000.0, _finite_float(c.get("percentage"), 0.0))),
+            "hasPublishedGrades": bool(c.get("hasPublishedGrades") and clean_assess),
+        })
+    s_raw = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
+    return {
+        "ok": True,
+        "needsOnboarding": bool(raw.get("needsOnboarding") or not profile["universityId"]),
+        "profile": profile,
+        "courses": clean_courses,
+        "summary": {
+            "totalEarned": max(0.0, _finite_float(s_raw.get("totalEarned"), 0.0)),
+            "totalGradedMax": max(0.0, _finite_float(s_raw.get("totalGradedMax"), 0.0)),
+            "percentage": max(0.0, min(1000.0, _finite_float(s_raw.get("percentage"), 0.0))),
+            "assessmentCount": max(0, int(_finite_float(s_raw.get("assessmentCount"), 0))),
+            "courseCount": max(0, int(_finite_float(s_raw.get("courseCount"), 0))),
+        },
+        "syncedAt": str(raw.get("syncedAt") or _iso_now()).strip()[:60],
+    }

@@ -14,6 +14,8 @@ const APP_SHELL = [
   './masar-catalog.js',
   './masar-teams-explorer.js',
   './masar-teams-explorer.css',
+  './masar-personal-grades.js',
+  './masar-personal-grades.css',
   './ar.ttf',
   './arb.ttf',
   './en.ttf',

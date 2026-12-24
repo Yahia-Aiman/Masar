@@ -462,6 +462,7 @@ let teamsPath = ['General'];
 let teamsFileType = 'all';
 let teamsSearch = '';
 let gradeKindFilter = 'all'; // 'all' | 'quiz' | 'exam' | 'other'
+let gradesSubTab = 'official'; // 'official' | 'tracker'
 let waGroupFilter = '';
 let waCatFilter = 'all';
 let waViewMode = 'chat';
@@ -2201,8 +2202,20 @@ function gradesView() {
   if (loadState === 'loading') {
     return '<div class="empty">' + icon('clock') + '<h2>جاري تحميل الدرجات...</h2></div>';
   }
+  const pgMod = window.MasarPersonalGrades;
+  const subTabsHtml = '<div class="tabbar" style="margin-bottom:12px"><div class="tabs">' +
+    '<button type="button" data-act="gradesSubTab" data-v="official" class="tab ' + (gradesSubTab === 'official' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'official') + '">درجاتي الرسمية</button>' +
+    '<button type="button" data-act="gradesSubTab" data-v="tracker" class="tab ' + (gradesSubTab === 'tracker' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'tracker') + '">حاسبة الفاينال والمنشورات</button>' +
+    '</div></div>';
+  if (gradesSubTab === 'official' && pgMod) {
+    return subTabsHtml + pgMod.renderSection({
+      courses: semesterCourses(),
+      studentProfile: dbState.settings?.studentProfile,
+      myGradesCache: dbState.myGradesCache,
+    });
+  }
   const allGrades = semesterGrades().filter((t) => (!courseFilter || t.courseId === courseFilter) && (!search || matches(t)));
-  const tabsBar = courseworkTrackerHTML() + '<div class="tabbar"><div class="tabs">' +
+  const tabsBar = subTabsHtml + courseworkTrackerHTML() + '<div class="tabbar"><div class="tabs">' +
     GRADE_KINDS.map((gk) => {
       const cnt = gk.key === 'all' ? allGrades.length : allGrades.filter((t) => gradeKind(t) === gk.key).length;
       return '<button data-act="gradeKind" data-v="' + gk.key + '" class="tab ' + (gradeKindFilter === gk.key ? 'active' : '') + '" aria-pressed="' + (gradeKindFilter === gk.key) + '">' +
@@ -3730,6 +3743,11 @@ function settingsDialog(tabOverride) {
 
   let paneHtml = '';
   if (settingsTab === 'account') {
+    const studentProfilePanel =
+      '<div class="panel secondary">' +
+      '<div class="between"><strong>بياناتي الجامعية (لعرض الدرجات)</strong><span class="' + (s.studentProfile?.universityId ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.studentProfile?.universityId ? esc(s.studentProfile.universityId) : 'لم يُضبط بعد') + '</span></div>' +
+      '<p class="quiet">' + (s.studentProfile?.universityId ? ('الاسم: ' + esc(s.studentProfile.fullName || '—') + ' · الآي دي: ' + esc(s.studentProfile.universityId)) : 'أدخل اسمك ورقمك الجامعي لتظهر درجاتك الرسمية الخاصة بك فقط.') + '</p>' +
+      '<div class="actions">' + btn('editStudentProfile', s.studentProfile?.universityId ? 'تعديل الاسم / الرقم الجامعي' : 'إدخال الرقم الجامعي', 'grades', 'control') + '</div></div>';
     paneHtml = isFriend
       ? '<div class="panel secondary">' +
         '<div class="between"><strong>حسابك والمزامنة مع الموبايل</strong><span class="' + (s.cloudConnected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.cloudConnected ? 'متصل ✓' : 'غير متصل') + '</span></div>' +
@@ -3737,7 +3755,8 @@ function settingsDialog(tabOverride) {
         '<div class="actions">' +
         btn('cloudSync', 'إدارة الحساب ورابط الموبايل', 'bolt', 'primary') +
         btn('openOnboarding', 'معالج البدء السريع', 'reset', 'control') +
-        '</div></div>'
+        '</div></div>' +
+        studentProfilePanel
       : '<div class="panel secondary">' +
         '<div class="between"><strong>تطبيق الموبايل والمزامنة السحابية (Google)</strong><span class="' + (s.cloudConnected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.cloudConnected ? 'متصل ✓' : 'جاهز للإعداد') + '</span></div>' +
         '<p class="quiet">إصدار الكمبيوتر: <bdi dir="ltr">v' + esc(sys.localVersion?.version || '4.0.0') + '</bdi> · إصدار الويب: <bdi dir="ltr">' + esc(sys.webVersionCheck?.web?.version ? (/^\d/.test(sys.webVersionCheck.web.version) ? 'v' + sys.webVersionCheck.web.version : sys.webVersionCheck.web.version) : 'اضغط للفحص') + '</bdi>' +
@@ -3746,6 +3765,7 @@ function settingsDialog(tabOverride) {
         btn('cloudSync', 'مقارنة الإصدار والنشر على الويب', 'bolt', 'primary') +
         (sys.webVersionCheck?.status === 'outdated' ? btn('deployWebNow', 'نشر الآن', 'download', 'control') : '') +
         '</div></div>' +
+        studentProfilePanel +
 
         '<div class="panel secondary">' +
         '<div class="between"><strong>مشاركة مسار مع أصدقائك</strong><span class="good" style="font-size:.82rem">آمن بدون أسرار ✓</span></div>' +
@@ -4149,6 +4169,31 @@ async function action(a, v) {
       examsOnly = false;
       screen = 'grades';
       folded.clear();
+      render(true);
+      if (window.MasarPersonalGrades && gradesSubTab === 'official') {
+        void window.MasarPersonalGrades.refreshFromServer(() => render());
+      }
+      break;
+    case 'gradesSubTab':
+      gradesSubTab = v === 'tracker' ? 'tracker' : 'official';
+      render(true);
+      if (gradesSubTab === 'official' && window.MasarPersonalGrades) {
+        void window.MasarPersonalGrades.refreshFromServer(() => render());
+      }
+      break;
+    case 'editStudentProfile':
+      close();
+      chosen = '';
+      typeFilter = '';
+      weekOnly = false;
+      examsOnly = false;
+      screen = 'grades';
+      gradesSubTab = 'official';
+      if (window.MasarPersonalGrades) {
+        window.MasarPersonalGrades.state.showAdmin = false;
+        window.MasarPersonalGrades.state.editingProfile = true;
+        window.MasarPersonalGrades.state.statusMsg = '';
+      }
       render(true);
       break;
     case 'gradeKind':
@@ -5850,6 +5895,17 @@ async function boot() {
   render();
   try {
     await syncFromServer();
+    if (window.MasarPersonalGrades) {
+      window.MasarPersonalGrades.bindEvents(() => ({
+        courses: semesterCourses(),
+        render: () => render(),
+        onProfileSaved: (prof, pg) => {
+          dbState.settings = dbState.settings || {};
+          dbState.settings.studentProfile = prof;
+          dbState.myGradesCache = pg;
+        },
+      }));
+    }
     loadState = 'ready';
     applyHashRoute();
     render();

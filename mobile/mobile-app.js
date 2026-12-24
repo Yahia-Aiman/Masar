@@ -627,6 +627,16 @@ function mergeCloudSnapshot(cloudSnap) {
       catNeedPush = true;
     }
   }
+  if (cloudSnap.myGradesCache && typeof cloudSnap.myGradesCache === 'object') {
+    const locMgTs = parseTs(dbState.myGradesCache?.syncedAt || dbState.myGradesCache?.profile?.updatedAt || '');
+    const cldMgTs = parseTs(cloudSnap.myGradesCache?.syncedAt || cloudSnap.myGradesCache?.profile?.updatedAt || '');
+    if (!dbState.myGradesCache || cldMgTs > locMgTs + 500) {
+      dbState.myGradesCache = cloudSnap.myGradesCache;
+      if (window.MasarPersonalGrades?.saveOfflineCache) {
+        window.MasarPersonalGrades.saveOfflineCache(cloudSnap.myGradesCache);
+      }
+    }
+  }
   saveLocalState(false);
   return { needPush: sRes.needPush || cRes.needPush || tRes.needPush || gRes.needPush || chatsNeedPush || snRes.needPush || catNeedPush || delChanged || settingsNewer || localStorage.getItem(LS_PENDING) === '1', newlyArrived };
 }
@@ -722,6 +732,7 @@ async function pushStateToCloud() {
         ? dbState.catalog
         : { version: 1, updatedAt: isoNow(), courses: [] },
       enrolledCourseIds: Array.isArray(dbState.enrolledCourseIds) ? dbState.enrolledCourseIds : [],
+      myGradesCache: dbState.myGradesCache || null,
       deletedIds: dbState.deletedIds || {}
     };
     await fbModules.setDoc(ref, {
@@ -1135,6 +1146,7 @@ let teamsPath = ['General'];
 let teamsFileType = 'all';
 let teamsSearch = '';
 let gradeKindFilter = 'all';
+let gradesSubTab = 'official';
 let waGroupFilter = '';
 let waCatFilter = 'all';
 let waViewMode = 'chat';
@@ -2400,6 +2412,20 @@ function agenda() {
 
 function specialListView(kind) {
   const isGrd = kind === 'grades';
+  if (isGrd) {
+    const pgMod = window.MasarPersonalGrades;
+    const subTabsHtml = '<div class="tabbar" style="margin-bottom:12px"><div class="tabs">' +
+      '<button type="button" data-act="gradesSubTab" data-v="official" class="tab ' + (gradesSubTab === 'official' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'official') + '">درجاتي الرسمية</button>' +
+      '<button type="button" data-act="gradesSubTab" data-v="tracker" class="tab ' + (gradesSubTab === 'tracker' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'tracker') + '">حاسبة الفاينال والمنشورات</button>' +
+      '</div></div>';
+    if (gradesSubTab === 'official' && pgMod) {
+      return topBanners() + subTabsHtml + pgMod.renderSection({
+        courses: semesterCourses(),
+        studentProfile: dbState.settings?.studentProfile,
+        myGradesCache: dbState.myGradesCache,
+      });
+    }
+  }
   const Explorer = !isGrd ? window.MasarTeamsExplorer : null;
   const allSemPool = isGrd ? semesterGrades() : semesterMaterials();
   const revBar = !isGrd && allSemPool.length
@@ -2483,7 +2509,13 @@ function specialListView(kind) {
       cgShown.slice(0, 12).map((g) => '<span class="cg-item"><bdi>' + esc(g.title) + ': ' + esc(g.earned) + '/' + esc(g.max) + '</bdi></span>').join('') +
       '</div></div>'
     : '';
-  const tabsBar = topBanners() + mobileCourseBar() + cgSummary + revBar + '<div class="tabbar"><div class="tabs">' +
+  const grdSubTabs = isGrd
+    ? '<div class="tabbar" style="margin-bottom:12px"><div class="tabs">' +
+      '<button type="button" data-act="gradesSubTab" data-v="official" class="tab ' + (gradesSubTab === 'official' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'official') + '">درجاتي الرسمية</button>' +
+      '<button type="button" data-act="gradesSubTab" data-v="tracker" class="tab ' + (gradesSubTab === 'tracker' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'tracker') + '">حاسبة الفاينال والمنشورات</button>' +
+      '</div></div>'
+    : '';
+  const tabsBar = topBanners() + grdSubTabs + mobileCourseBar() + cgSummary + revBar + '<div class="tabbar"><div class="tabs">' +
     tabsMeta.map((mk) => {
       const cnt = mk.key === 'all' ? pool.length : pool.filter((t) => kindFn(t) === mk.key).length;
       return '<button data-act="' + actName + '" data-v="' + mk.key + '" class="tab ' + (activeFilter === mk.key ? 'active' : '') + '">' + mk.label + '<span class="count">' + cnt + '</span></button>';
@@ -3207,7 +3239,15 @@ async function action(a, v) {
     case 'filterCourseMenu': filterCourseMenuDialog(); break;
     case 'setCourseFilter': courseFilter = v || ''; close(); render(); break;
     case 'materials': chosen = ''; typeFilter = ''; screen = 'materials'; folded.clear(); close(); render(true); break;
-    case 'grades': chosen = ''; typeFilter = ''; screen = 'grades'; folded.clear(); close(); render(true); break;
+    case 'grades':
+      chosen = ''; typeFilter = ''; screen = 'grades'; folded.clear(); close(); render(true);
+      if (window.MasarPersonalGrades && gradesSubTab === 'official') void window.MasarPersonalGrades.refreshFromServer(() => render());
+      break;
+    case 'gradesSubTab':
+      gradesSubTab = v === 'tracker' ? 'tracker' : 'official';
+      render(true);
+      if (gradesSubTab === 'official' && window.MasarPersonalGrades) void window.MasarPersonalGrades.refreshFromServer(() => render());
+      break;
     case 'matKind': matKindFilter = v || 'all'; render(); break;
     case 'matSource':
       matSourceFilter = v || 'all';
@@ -4080,6 +4120,18 @@ window.addEventListener('masar:catalog-synced', () => {
   if (currentUser) scheduleCloudPush();
 });
 
+window.MasarPersonalGrades?.bindEvents(() => ({
+  courses: semesterCourses(),
+  render: () => render(),
+  onProfileSaved: (prof, pg) => {
+    dbState.settings = dbState.settings || {};
+    dbState.settings.studentProfile = prof;
+    dbState.settings.updatedAt = isoNow();
+    dbState.myGradesCache = pg;
+    saveLocalState(true);
+    if (currentUser) scheduleCloudPush();
+  },
+}));
 render();
 void syncAlertsCacheForSW();
 void initFirebase();

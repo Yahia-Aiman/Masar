@@ -20,6 +20,7 @@ import urllib.request
 from pathlib import Path
 
 import catalog_engine
+import grades_engine
 
 SECURE_TOKEN_URL = "https://securetoken.googleapis.com/v1/token"
 FIRESTORE_BASE = "https://firestore.googleapis.com/v1"
@@ -40,6 +41,7 @@ SYNCABLE_SETTINGS_KEYS = (
     "compact",
     "sort",
     "displayName",
+    "studentProfile",
     "activeSemesterId",
     "soundEnabled",
     "freeSlots",
@@ -519,6 +521,7 @@ def build_cloud_snapshot(db: dict) -> dict:
         "studyNotes": _compact_study_notes_for_cloud(db.get("studyNotes") or {}),
         "catalog": catalog_engine.normalize_catalog(db.get("catalog")),
         "enrolledCourseIds": catalog_engine.normalize_enrolled_course_ids(db.get("enrolledCourseIds")),
+        "myGradesCache": grades_engine.sanitize_personal_grades_cache(db.get("myGradesCache")),
         "deletedIds": dict(db.get("deletedIds") or {}),
     }
 
@@ -659,6 +662,11 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     merged_db["studyNotes"] = study_notes
     merged_db["catalog"] = merged_cat
     merged_db["enrolledCourseIds"] = merged_enrolled
+    loc_mg = grades_engine.sanitize_personal_grades_cache(local_db.get("myGradesCache"))
+    cld_mg = grades_engine.sanitize_personal_grades_cache(cloud_snap.get("myGradesCache"))
+    loc_mg_ts = parse_iso_ts((loc_mg or {}).get("syncedAt") or (loc_mg or {}).get("profile", {}).get("updatedAt") or "")
+    cld_mg_ts = parse_iso_ts((cld_mg or {}).get("syncedAt") or (cld_mg or {}).get("profile", {}).get("updatedAt") or "")
+    merged_db["myGradesCache"] = cld_mg if (cld_mg and cld_mg_ts > loc_mg_ts + 0.5) else loc_mg
     merged_db["deletedIds"] = merged_del
 
     pulled_total = p1 + p2 + p3 + p4 + p5 + p6 + (1 if p7 else 0) + enr_pulled + pulled_settings

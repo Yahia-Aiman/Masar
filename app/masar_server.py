@@ -42,6 +42,7 @@ import firebase_sync  # noqa: E402
 import pdf_library  # noqa: E402
 import pdf_schedule_parser  # noqa: E402
 import release_builder  # noqa: E402
+import grades_engine  # noqa: E402
 import sync_engine  # noqa: E402
 
 PORT = int(os.environ.get("MASAR_PORT", "47821"))
@@ -80,6 +81,10 @@ DB_MUTATION_SEQ = 0
 ADMIN_SIGNING_SECRET = str(os.environ.get("MASAR_ADMIN_SIGNING_SECRET") or "").strip() or secrets.token_hex(32)
 _ADMIN_LOGIN_FAILURES = {}
 _ADMIN_AUTH_LOCK = threading.Lock()
+_GRADE_PARSE_SEM = threading.Semaphore(2)
+_PROFILE_ID_CHANGES = {}
+_PROFILE_RL_LOCK = threading.Lock()
+MAX_STORED_GRADE_SHEETS = 200
 
 LOG_FILE = DATA_DIR / "masar.log"
 _LOG_HANDLER = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
@@ -594,6 +599,7 @@ def default_db() -> dict:
             "seenAlertsDate": "",
             "focusSession": None,
             "displayName": "مسار",
+            "studentProfile": {"fullName": "", "universityId": "", "updatedAt": ""},
             "activeSemesterId": sem_id,
             "soundEnabled": True,
             "desktopNotificationsEnabled": True,
@@ -644,6 +650,8 @@ def default_db() -> dict:
         "courses": [],
         "tasks": [],
         "courseGrades": [],
+        "gradeSheets": [],
+        "myGradesCache": None,
         "reviewInbox": [],
         "whatsappChats": {},
         "catalog": catalog_engine.default_catalog(),
@@ -807,6 +815,11 @@ def normalize_db(data: dict) -> dict:
         "courses": courses,
         "tasks": tasks,
         "courseGrades": data.get("courseGrades") if isinstance(data.get("courseGrades"), list) else [],
+        "gradeSheets": [
+            gs for gs in (grades_engine.normalize_grade_sheet(x) for x in (data.get("gradeSheets") or []))
+            if gs is not None
+        ] if isinstance(data.get("gradeSheets"), list) else [],
+        "myGradesCache": grades_engine.sanitize_personal_grades_cache(data.get("myGradesCache")),
         "reviewInbox": data.get("reviewInbox") if isinstance(data.get("reviewInbox"), list) else [],
         "whatsappChats": normalize_whatsapp_chats(data.get("whatsappChats")),
         "studyNotes": normalize_study_notes(data.get("studyNotes")),
@@ -1004,6 +1017,8 @@ def run_cloud_sync_once() -> dict:
             DB["courseGrades"] = merged.get("courseGrades") if isinstance(merged.get("courseGrades"), list) else []
             DB["whatsappChats"] = normalize_whatsapp_chats(merged.get("whatsappChats"))
             DB["studyNotes"] = normalize_study_notes(merged.get("studyNotes"))
+            if isinstance(merged.get("myGradesCache"), dict):
+                DB["myGradesCache"] = merged["myGradesCache"]
             DB["deletedIds"] = merged.get("deletedIds") or {}
             DB["cloudSyncedFileIds"] = list(dict.fromkeys([*(DB.get("cloudSyncedFileIds") or []), *(merged.get("cloudSyncedFileIds") or [])]))
             for k in firebase_sync.SYNCABLE_SETTINGS_KEYS:
@@ -3925,6 +3940,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "courses": DB["courses"],
                     "tasks": DB["tasks"],
                     "courseGrades": DB.get("courseGrades") or [],
+                    "myGradesCache": DB.get("myGradesCache") if isinstance(DB.get("myGradesCache"), dict) else None,
                     "reviewInbox": [r for r in (DB.get("reviewInbox") or []) if r.get("status", "pending") == "pending"],
                     "whatsappChats": DB.get("whatsappChats") or {},
                     "studyNotes": DB.get("studyNotes") or {},
@@ -3957,6 +3973,49 @@ if (!cfg.apiKey || !cfg.projectId) {{
 
         if p == "/api/activity/status":
             self._send_json({"ok": True, "activity": get_activity_state()})
+            return
+
+        if p == "/api/profile/student":
+            with DB_LOCK:
+                prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
+            self._send_json({"ok": True, "profile": prof})
+            return
+
+        if p == "/api/grades/me":
+            # Privacy-First: STRICTLY ignore any query params; match ONLY the authenticated user's saved profile ID!
+            with DB_LOCK:
+                sem_id = DB["settings"].get("activeSemesterId")
+                sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
+                res = grades_engine.build_student_personal_grades(DB.get("gradeSheets") or [], prof, sem_courses)
+                if not res["needsOnboarding"]:
+                    DB["myGradesCache"] = res
+            self._send_json(res)
+            return
+
+        if p == "/api/grades/admin/sheets":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            with DB_LOCK:
+                qs_g = parse_qs(parsed.query)
+                req_sid = str((qs_g.get("sheetId") or [""])[0]).strip()
+                sheets = DB.get("gradeSheets") or []
+                if req_sid:
+                    found = next((s for s in sheets if s.get("id") == req_sid), None)
+                    if not found:
+                        self._send_json({"error": "الشيت غير موجود"}, 404)
+                        return
+                    self._send_json({"ok": True, "sheet": found})
+                    return
+                self._send_json({
+                    "ok": True,
+                    "sheets": [grades_engine.summarize_grade_sheet_meta(s) for s in sheets],
+                })
             return
 
         if p == "/api/catalog/meta":
@@ -4182,6 +4241,11 @@ if (!cfg.apiKey || !cfg.projectId) {{
             with DB_LOCK:
                 export_db = dict(DB)
                 export_db["settings"] = redact_settings_for_client(DB["settings"])
+                # Never expose raw class-wide grade sheets in non-admin backup export
+                client_ip = str(self.client_address[0] if self.client_address else "local")
+                is_adm, _ = _is_request_admin_authenticated(self.headers, DB, client_ip)
+                if not is_adm:
+                    export_db.pop("gradeSheets", None)
                 raw = json.dumps(export_db, ensure_ascii=False, indent=2).encode("utf-8")
             self._send_bytes(
                 raw,
@@ -4499,6 +4563,195 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 save_db(DB)
             tok = catalog_engine.sign_admin_token(ADMIN_SIGNING_SECRET)
             self._send_json({"ok": True, "token": tok, "hasPasscode": True, "unlocked": True})
+            return
+
+        if p == "/api/profile/student":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            full_name = grades_engine.normalize_student_name(body.get("fullName") or "")
+            raw_uid = str(body.get("universityId") or "").strip()
+            uid = grades_engine.normalize_university_id(raw_uid)
+            if not uid:
+                self._send_json({"error": "أدخل رقم جامعي صحيح (4 إلى 15 خانة، أرقام أساسية)."}, 400)
+                return
+            if not full_name:
+                self._send_json({"error": "أدخل اسمك الكامل."}, 400)
+                return
+            with DB_LOCK:
+                prev_uid = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))["universityId"]
+            if prev_uid != uid:
+                now_ts = time.time()
+                with _PROFILE_RL_LOCK:
+                    hits = [ts for ts in _PROFILE_ID_CHANGES.get(client_ip, []) if now_ts - ts < 600]
+                    if len(hits) >= 10:
+                        self._send_json({"error": "محاولات تغيير الرقم الجامعي كثيرة — حاول بعد دقائق."}, 429)
+                        return
+                    hits.append(now_ts)
+                    _PROFILE_ID_CHANGES[client_ip] = hits
+            now = iso_now()
+            with DB_LOCK:
+                prof = {"fullName": full_name, "universityId": uid, "updatedAt": now}
+                DB["settings"]["studentProfile"] = prof
+                DB["settings"]["updatedAt"] = now
+                sem_id = DB["settings"].get("activeSemesterId")
+                sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                personal = grades_engine.build_student_personal_grades(DB.get("gradeSheets") or [], prof, sem_courses)
+                DB["myGradesCache"] = personal
+                SYNC_VERSION += 1
+                save_db(DB)
+            self._send_json({"ok": True, "profile": prof, "personalGrades": personal})
+            return
+
+        if p == "/api/grades/admin/parse":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            b64_data = str(body.get("base64Data") or "").strip()
+            filename = str(body.get("fileName") or "grades.pdf").strip()[:160]
+            default_assessment = str(body.get("assessmentName") or "").strip()[:100]
+            default_max = body.get("maxScore")
+            if not b64_data or len(b64_data) > 21_000_000:
+                self._send_json({"error": "ملف الدرجات فارغ أو أكبر من 15 ميجابايت."}, 400)
+                return
+            if not _GRADE_PARSE_SEM.acquire(blocking=False):
+                self._send_json({"error": "جاري تحليل ملفات أخرى حالياً — حاول بعد لحظات."}, 429)
+                return
+            try:
+                try:
+                    raw_bytes = base64.b64decode(b64_data, validate=True)
+                except Exception:
+                    self._send_json({"error": "بيانات الملف غير صالحة (Base64)."}, 400)
+                    return
+                try:
+                    parsed_res = grades_engine.parse_grade_file(raw_bytes, filename, default_assessment, default_max)
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                    return
+                except Exception as exc:
+                    LOGGER.warning("Grade file parse failed: %s", exc)
+                    self._send_json({"error": "تعذر قراءة جدول الدرجات من الملف."}, 400)
+                    return
+            finally:
+                _GRADE_PARSE_SEM.release()
+            # Raw bytes stay strictly in RAM and are NEVER written to disk!
+            self._send_json(parsed_res, 200 if parsed_res.get("ok") else 400)
+            return
+
+        if p == "/api/grades/admin/publish":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            replace_all = bool(body.get("replaceAll"))
+            with DB_LOCK:
+                course_id = str(body.get("courseId") or "").strip()[:80]
+                course_name = str(body.get("courseName") or "").strip()[:160]
+                course_code = str(body.get("courseCode") or "").strip()[:32]
+                if course_id and not course_name:
+                    cobj = next((c for c in (DB.get("courses") or []) if c.get("id") == course_id), None)
+                    if not cobj:
+                        cobj = next((c for c in ((DB.get("catalog") or {}).get("courses") or []) if c.get("id") == course_id), None)
+                    if cobj:
+                        course_name = str(cobj.get("name") or "")
+                        course_code = course_code or str(cobj.get("code") or "")
+                if not course_name:
+                    self._send_json({"error": "اختر المادة أولاً."}, 400)
+                    return
+                incoming_sheets = body.get("sheets")
+                if not isinstance(incoming_sheets, list) or not incoming_sheets:
+                    self._send_json({"error": "لا توجد تقييمات للنشر."}, 400)
+                    return
+                now = iso_now()
+                db_sheets = DB.setdefault("gradeSheets", [])
+                published_meta = []
+                for raw_sh in incoming_sheets[:20]:
+                    if not isinstance(raw_sh, dict):
+                        continue
+                    norm_sh = grades_engine.normalize_grade_sheet({
+                        "courseId": course_id,
+                        "courseName": course_name,
+                        "courseCode": course_code,
+                        "assessmentName": raw_sh.get("assessmentName") or "",
+                        "maxScore": raw_sh.get("maxScore") or 10,
+                        "records": raw_sh.get("rows") or raw_sh.get("records") or [],
+                        "updatedAt": now,
+                    }, now)
+                    if not norm_sh or not norm_sh["records"]:
+                        continue
+                    existing = next(
+                        (
+                            s for s in db_sheets
+                            if (
+                                (course_id and s.get("courseId") == course_id)
+                                or str(s.get("courseName") or "").strip().lower() == course_name.strip().lower()
+                            )
+                            and str(s.get("assessmentName") or "").strip().lower() == norm_sh["assessmentName"].lower()
+                        ),
+                        None,
+                    )
+                    if existing is not None:
+                        if replace_all:
+                            existing["records"] = norm_sh["records"]
+                        else:
+                            merged_recs = dict(existing.get("records") or {})
+                            merged_recs.update(norm_sh["records"])
+                            existing["records"] = merged_recs
+                        existing["maxScore"] = norm_sh["maxScore"]
+                        existing["courseName"] = course_name
+                        if course_code:
+                            existing["courseCode"] = course_code
+                        existing["updatedAt"] = now
+                        published_meta.append(grades_engine.summarize_grade_sheet_meta(existing))
+                    else:
+                        if len(db_sheets) >= MAX_STORED_GRADE_SHEETS:
+                            self._send_json({"error": f"تم بلوغ الحد الأقصى لعدد شيتات الدرجات ({MAX_STORED_GRADE_SHEETS})."}, 400)
+                            return
+                        db_sheets.append(norm_sh)
+                        published_meta.append(grades_engine.summarize_grade_sheet_meta(norm_sh))
+                if not published_meta:
+                    self._send_json({"error": "لا توجد صفوف درجات صالحة للنشر."}, 400)
+                    return
+                # Refresh local user's personal grades cache if they already saved their University ID
+                prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
+                if prof["universityId"]:
+                    sem_id = DB["settings"].get("activeSemesterId")
+                    sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                    DB["myGradesCache"] = grades_engine.build_student_personal_grades(db_sheets, prof, sem_courses)
+                SYNC_VERSION += 1
+                save_db(DB)
+            self._send_json({"ok": True, "publishedCount": len(published_meta), "sheets": published_meta})
+            return
+
+        if p.startswith("/api/grades/admin/sheets/") and p.endswith("/delete"):
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            sid = p[len("/api/grades/admin/sheets/"):-len("/delete")].strip("/")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            with DB_LOCK:
+                sheets = DB.get("gradeSheets") or []
+                new_sheets = [s for s in sheets if s.get("id") != sid]
+                if len(new_sheets) == len(sheets):
+                    self._send_json({"error": "الشيت غير موجود"}, 404)
+                    return
+                DB["gradeSheets"] = new_sheets
+                prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
+                if prof["universityId"]:
+                    sem_id = DB["settings"].get("activeSemesterId")
+                    sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                    DB["myGradesCache"] = grades_engine.build_student_personal_grades(new_sheets, prof, sem_courses)
+                SYNC_VERSION += 1
+                save_db(DB)
+            self._send_json({"ok": True})
             return
 
         if p == "/api/catalog/admin/login":
@@ -5635,9 +5888,20 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not isinstance(incoming, dict):
                 self._send_json({"error": "ملف النسخة الاحتياطية غير صالح"}, 400)
                 return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            allow_grade_sheets = False
+            if isinstance(incoming.get("gradeSheets"), list) and incoming.get("gradeSheets"):
+                with DB_LOCK:
+                    db_snap = {"settings": dict(DB.get("settings") or {})}
+                ok_adm, _st, _err = _check_admin_auth(self.headers, db_snap, client_ip)
+                allow_grade_sheets = bool(ok_adm)
             with DB_LOCK:
                 restored = normalize_db(incoming)
-                # Preserve existing secrets when importing a redacted backup
+                # Preserve existing server-only gradeSheets unless caller is authenticated as Admin
+                if not allow_grade_sheets:
+                    restored["gradeSheets"] = list(DB.get("gradeSheets") or [])
+                elif not restored.get("gradeSheets") and DB.get("gradeSheets"):
+                    restored["gradeSheets"] = list(DB.get("gradeSheets") or [])
                 for sk in ("geminiApiKey", "telegramBotToken", "firebaseRefreshToken", "syncToken", "adminPasscodeHash"):
                     if sk == "adminPasscodeHash" and str(DB["settings"].get(sk) or "").strip():
                         restored["settings"][sk] = DB["settings"].get(sk, "")

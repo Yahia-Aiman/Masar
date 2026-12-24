@@ -64,5 +64,25 @@ service cloud.firestore {
         && (!('schedule' in request.resource.data) || (request.resource.data.schedule is list && request.resource.data.schedule.size() <= 60));
       allow delete: if request.auth != null && request.auth.token.admin == true;
     }
+
+    // Personal Grades (Privacy-First: strict ownership binding, NO enumeration/listing!)
+    match /student_grades/{studentId} {
+      allow get: if request.auth != null
+        && studentId.matches('^[A-Z0-9]{4,15}$')
+        && (
+          request.auth.token.admin == true
+          || request.auth.token.universityId == studentId
+          || (resource != null && resource.data.ownerUid == request.auth.uid)
+        );
+      allow list: if false;
+      allow create, update: if request.auth != null
+        && request.auth.token.admin == true
+        && studentId.matches('^[A-Z0-9]{4,15}$')
+        && request.resource.data.keys().hasOnly(['universityId', 'ownerUid', 'courses', 'summary', 'syncedAt'])
+        && request.resource.data.universityId == studentId
+        && request.resource.data.syncedAt is string
+        && request.resource.data.syncedAt.size() <= 40;
+      allow delete: if request.auth != null && request.auth.token.admin == true;
+    }
   }
 }
