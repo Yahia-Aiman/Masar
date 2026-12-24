@@ -13,6 +13,7 @@ const APP_SHELL = [
   './firebase-config.js',
   './mobile-app.js',
   './masar.svg',
+  './masar-night.jpg',
   './icon-192.png',
   './icon-512.png',
   './arabic.woff2',

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0e1017">
+<meta name="theme-color" content="#0b0b12">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -21,33 +21,41 @@
 <script type="module" src="mobile-app.js"></script>
 </head>
 <body>
+<a class="skip-link" href="#main">انتقل إلى المحتوى</a>
 <nav id="rail" aria-label="التنقل الرئيسي"></nav>
 <div id="page">
 <header>
   <div class="topinner">
     <div class="headtitle">
-      <h1 id="heading">الجدول الزمني</h1>
-      <span class="vline"></span>
-      <button data-act="pick" class="quiet datepick" id="today"></button>
-      <div class="head-pills">
-        <button data-act="cloudSync" id="syncPill" class="sync-pill" title="حالة المزامنة السحابية"><i class="sync-dot"></i><span>جاري التحميل...</span></button>
-        <button data-act="checkMobileUpdate" id="verPill" class="ver-pill" dir="ltr" title="إصدار التطبيق — اضغط لفحص التحديثات">v3.7.2</button>
-      </div>
+      <div class="mobile-mark" aria-hidden="true"><img src="masar.svg" alt=""></div>
+      <div><p class="page-kicker">مساحة الدراسة</p><h1 id="heading">نظرة عامة</h1></div>
     </div>
     <div class="tools">
-      <button id="search" class="control" data-act="search" aria-label="البحث" data-icon="search"><span>ابحث...</span><kbd dir="ltr">Ctrl K</kbd></button>
+      <button id="search" class="control" data-act="search" aria-label="البحث" data-icon="search"><span>البحث في مسار</span><kbd dir="ltr">Ctrl K</kbd></button>
       <button id="notifs" data-act="alerts" aria-label="التنبيهات" title="التنبيهات" class="square control" data-icon="bell"></button>
-      <button id="add" data-act="new" class="primary" data-icon="plus"><span>إضافة مهمة</span></button>
+      <button id="add" data-act="new" class="primary" aria-label="إضافة مهمة" data-icon="plus"><span>إضافة مهمة</span></button>
     </div>
   </div>
 </header>
 <div class="layout">
- <main id="main" tabindex="-1"></main>
+ <section id="overview" aria-label="ملخص الفصل الدراسي" hidden></section>
+ <div class="main-stack">
+  <main id="main" tabindex="-1"></main>
+  <div id="quickAccess" hidden></div>
+ </div>
  <aside class="side" aria-label="التقويم والمواد">
   <section id="mini" class="surface"></section>
   <section id="progress" class="surface"></section>
   <section id="courses" class="surface"></section>
  </aside>
+ <footer id="workspace-footer">
+  <div id="workspaceExtras"></div>
+  <button data-act="pick" class="quiet datepick" id="today"></button>
+  <div class="head-pills">
+   <button data-act="cloudSync" id="syncPill" class="sync-pill" title="حالة المزامنة السحابية"><i class="sync-dot"></i><span>غير متصل بالسحابة</span></button>
+   <button data-act="checkMobileUpdate" id="verPill" class="ver-pill" dir="ltr" aria-label="فحص تحديثات التطبيق"></button>
+  </div>
+ </footer>
 </div>
 </div>
 <dialog id="modal" aria-labelledby="dialogTitle"></dialog>

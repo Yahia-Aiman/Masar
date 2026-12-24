@@ -48,6 +48,7 @@ ALLOWED_DEPLOY_FILES = {
     "version.json",
     "firebase-config.js",
     "masar.svg",
+    "masar-night.jpg",
     "ibm-plex-arabic-400.woff2",
     "ibm-plex-arabic-500.woff2",
     "ibm-plex-arabic-600.woff2",

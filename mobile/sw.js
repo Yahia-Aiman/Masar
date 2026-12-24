@@ -14,6 +14,7 @@ const APP_SHELL = [
   './mobile-app.js',
   './image-ocr.js',
   './masar.svg',
+  './masar-night.jpg',
   './icon-192.png',
   './icon-512.png',
   './ibm-plex-arabic-400.woff2',

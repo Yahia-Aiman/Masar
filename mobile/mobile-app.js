@@ -234,7 +234,7 @@ function defaultState() {
     schemaVersion: 3,
     updatedAt: now,
     settings: {
-      theme: 'light',
+      theme: 'dark',
       compact: false,
       sort: 'time',
       soundEnabled: true,
@@ -1007,65 +1007,120 @@ function nav() {
   document.body.classList.toggle('compact', compact);
   document.documentElement.classList.toggle('light', dbState.settings.theme === 'light');
   const metaTheme = $('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.content = dbState.settings.theme === 'light' ? '#f6f7fb' : '#141321';
+  if (metaTheme) metaTheme.content = dbState.settings.theme === 'light' ? '#f6f7fb' : '#0b0b12';
+  refreshDashboardTimer();
 }
 
-const plannerArt = `<svg class="planner-art" viewBox="0 0 405 242" fill="none" aria-hidden="true">
-  <defs><linearGradient id="page-fill" x1="109" y1="29" x2="281" y2="203" gradientUnits="userSpaceOnUse"><stop stop-color="#f7f1ff"/><stop offset="1" stop-color="#c0a9fc"/></linearGradient>
-  <pattern id="planner-grid" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0v22" stroke="#b5a3ee" stroke-opacity=".19"/></pattern></defs>
-  <path d="M0 0h405v242H0z" fill="url(#planner-grid)"/>
-  <g stroke="#ad92f5" stroke-opacity=".48"><ellipse cx="191" cy="135" rx="176" ry="58" transform="rotate(-21 191 135)"/><ellipse cx="191" cy="135" rx="187" ry="77" transform="rotate(-21 191 135)" stroke-dasharray="4 6"/><path d="M30 181c63 33 167-9 214-53 39-37 62-68 133-75"/></g>
-  <g transform="translate(107 52) rotate(-10 75 64)">
-    <rect x="10" y="12" width="150" height="130" rx="19" fill="#1d123d" fill-opacity=".52"/>
-    <rect width="150" height="130" rx="19" fill="url(#page-fill)" stroke="#e7dcff" stroke-width="2"/>
-    <path d="M1 19A18 18 0 0 1 19 1h112a18 18 0 0 1 18 18v15H1z" fill="#ab8cf4"/>
-    <path d="M36-6v20m77-20v20" stroke="#eee4ff" stroke-width="7" stroke-linecap="round"/>
-    <g fill="#784ec8" fill-opacity=".35"><rect x="23" y="48" width="18" height="14" rx="4"/><rect x="65" y="48" width="18" height="14" rx="4"/><rect x="107" y="48" width="18" height="14" rx="4"/><rect x="23" y="77" width="18" height="14" rx="4"/><rect x="107" y="77" width="18" height="14" rx="4"/><rect x="23" y="105" width="18" height="10" rx="4"/><rect x="65" y="105" width="18" height="10" rx="4"/></g>
-    <rect x="60" y="72" width="28" height="24" rx="7" fill="#6744be"/><path d="m68 84 4 4 8-9" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-  </g>
-  <g transform="translate(233 132) rotate(12 47 31)"><rect width="94" height="63" rx="16" fill="#59428a" stroke="#bba5f7"/><circle cx="24" cy="31" r="12" fill="#baf0db"/><path d="m19 31 4 4 6-8" stroke="#23483d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M44 26h32m-32 11h22" stroke="#dfd0ff" stroke-width="3" stroke-linecap="round"/></g>
-  <circle cx="54" cy="161" r="5" fill="#baf0db"/><circle cx="346" cy="91" r="3" fill="#d5bdff"/><circle cx="91" cy="54" r="3" fill="#c9b4ff"/><path d="M294 42v22m-11-11h22M72 109v14m-7-7h14" stroke="#e0ceff" stroke-width="2" stroke-linecap="round"/>
-</svg>`;
+const digitRows = [
+  ['01110','11011','10001','10001','10001','11011','01110'],
+  ['00100','01100','00100','00100','00100','00100','01110'],
+  ['01110','10001','00001','00010','00100','01000','11111'],
+  ['11110','00001','00001','01110','00001','00001','11110'],
+  ['00010','00110','01010','10010','11111','00010','00010'],
+  ['11111','10000','10000','11110','00001','10001','01110'],
+  ['01110','10000','10000','11110','10001','10001','01110'],
+  ['11111','00001','00010','00100','01000','01000','01000'],
+  ['01110','10001','10001','01110','10001','10001','01110'],
+  ['01110','10001','10001','01111','00001','00001','01110']
+];
+
+function dotDigits(value) {
+  const chars = String(value).split('');
+  const cells = chars.flatMap((ch, n) => {
+    const rows = ch === ':' ? ['00000','00000','00100','00000','00100','00000','00000'] : (digitRows[Number(ch)] || digitRows[0]);
+    return rows.flatMap((row, y) => Array.from(row, (on, x) =>
+      '<circle class="' + (on === '1' ? 'dot-on' : 'dot-off') + '" cx="' + (2 + x * 4 + n * 24) + '" cy="' + (2 + y * 4) + '" r="1.48"/>'));
+  });
+  return '<svg aria-hidden="true" class="dot-digits" viewBox="0 0 ' + (chars.length * 24 - 4) + ' 28" style="--digit-width:' + (chars.length * 24 - 4) + 'px">' + cells.join('') + '</svg>';
+}
+
+function dotChart(values, labels, caption) {
+  const peak = Math.max(4, ...values);
+  return '<div class="dot-chart" role="img" aria-label="' + esc(caption + ': ' + labels.map((label, i) => label + ' ' + values[i]).join('، ')) + '">' +
+    values.map((n) => '<span class="dot-column">' + [4, 3, 2, 1].map((row) =>
+      '<i class="' + (row <= Math.ceil(n * 4 / peak) ? 'lit' : '') + '"></i>').join('') + '</span>').join('') + '</div>';
+}
+
+function refreshDashboardTimer() {
+  const root = $('#focusReadout');
+  if (!root) return;
+  const value = fmt(focusSession ? remaining() : timerPresetMins * 60);
+  if (root.dataset.value !== value) {
+    root.dataset.value = value;
+    root.innerHTML = '<span class="visual-label">' + value + '</span>' + dotDigits(value);
+  }
+  const stEl = $('#focusState');
+  if (stEl) stEl.textContent = focusSession?.end ? 'جلسة جارية' : focusSession ? 'متوقف مؤقتًا' : 'جاهز للبدء';
+  const mEl = $('#focusMeter');
+  if (mEl) mEl.value = focusSession ? Math.max(0, focusSession.total - remaining()) / focusSession.total * 100 : 0;
+}
+
+function refreshDashboardClock() {
+  const clockEl = $('#dashboardClock');
+  if (!clockEl) return;
+  const now = new Date();
+  const value = pad(now.getHours()) + ':' + pad(now.getMinutes());
+  if (clockEl.textContent !== value) {
+    clockEl.textContent = value;
+    clockEl.dateTime = value;
+    const dEl = $('#dashboardDate');
+    if (dEl) dEl.textContent = fullDate(dateKey(now));
+  }
+}
 
 function dashboard() {
   const tasks = semesterDeliverables();
-  const doneCnt = tasks.filter(isDone).length;
-  const activeCnt = tasks.length - doneCnt;
-  const lateCnt = tasks.filter(late).length;
-  const inProgCnt = tasks.filter(isInProgress).length;
-  const pct = tasks.length ? Math.round((100 * doneCnt) / tasks.length) : 0;
+  const active = tasks.filter((t) => !isDone(t));
+  const done = tasks.filter(isDone);
+  const overdue = active.filter(late).length;
+  const inProgCnt = active.filter(isInProgress).length;
+  const pct = tasks.length ? Math.round((100 * done.length) / tasks.length) : 0;
   const priorityTask = upcomingTasks().find((t) => t.type === 'exam') || upcomingTasks()[0] || null;
   const pParts = priorityTask ? taskLocalParts(priorityTask) : null;
+  const week = Array.from({ length: 7 }, (_, i) => dayAt(i));
+  const history = Array.from({ length: 7 }, (_, i) => dayAt(i - 6));
+  const due = week.map((day) => active.filter((t) => taskLocalParts(t).day === day).length);
+  const completed = history.map((day) => done.filter((t) => t.completedAt && parseTs(t.completedAt) && dateKey(new Date(t.completedAt)) === day).length);
+  const activeHint = overdue ? overdue + ' متأخرة' : inProgCnt ? inProgCnt + ' قيد التنفيذ' : 'لا توجد مهام متأخرة';
   const metrics = [
-    ['agenda', 'المهام النشطة', activeCnt, 'violet', inProgCnt ? inProgCnt + ' قيد التنفيذ' : ''],
-    ['clock', 'المواعيد المتأخرة', lateCnt, 'amber', lateCnt ? 'تحتاج متابعة' : 'لا يوجد تأخير'],
-    ['check', 'المهام المكتملة', doneCnt, 'mint', pct + '% من الفصل'],
-    ['courses', 'المواد الدراسية', semesterCourses().length, 'blue', '']
+    { key:'active', icon:'agenda', name:'المهام النشطة', count:active.length, tone:'violet', hint:activeHint, note:'الـ 7 أيام الجاية', data:due, labels:week },
+    { key:'done', icon:'check', name:'المهام المكتملة', count:done.length, tone:'mint', hint:tasks.length ? pct + '٪ من مهام الفصل' : 'لا توجد مهام بعد', note:'آخر 7 أيام', data:completed, labels:history }
   ];
-  const heroHeading = priorityTask ? esc(priorityTask.title) : 'كل دراستك، في مسار واحد';
+  const heroHeading = priorityTask ? esc(priorityTask.title) : 'ركّز على اللي جاي.';
   const heroSub = priorityTask
     ? typeLabel(priorityTask.type) + ' • ' + esc(getCourseIdentity(courseById(priorityTask.courseId)).name) + (pParts?.hasDate ? ' • ' + diffWords(priorityTask) : '')
-    : 'رتّب مهامك، تابع مواعيدك، وخليك شايف تقدّمك خطوة بخطوة.';
-  return '<div class="planner-hero">' + plannerArt +
-    '<div class="hero-copy">' +
+    : 'مواعيدك، مهامك، ووقت تركيزك في مساحة واحدة.';
+  return '<div class="planner-hero"><div class="hero-copy">' +
     '<div class="hero-top-row"><div class="hero-tag"><i></i><bdi>' + esc(activeSemester()?.name || 'الفصل الدراسي الحالي') + '</bdi></div>' +
     '<span class="hero-greet">' + greetingText() + '</span></div>' +
     (priorityTask ? '<div class="hero-eyebrow">' + icon('bolt') + 'الأولوية القادمة</div>' : '') +
     '<h2>' + heroHeading + '</h2><p>' + heroSub + '</p>' +
     '<div class="hero-progress" role="progressbar" aria-label="تقدّم الفصل الدراسي" aria-valuenow="' + pct + '" aria-valuemin="0" aria-valuemax="100">' +
     '<div class="hero-progress-bar"><span class="hero-progress-fill" style="width:' + pct + '%"></span></div>' +
-    '<span class="hero-progress-txt"><bdi dir="ltr">' + pct + '%</bdi> مكتمل (' + doneCnt + ' من ' + tasks.length + ')</span>' +
+    '<span class="hero-progress-txt"><bdi dir="ltr">' + pct + '%</bdi> مكتمل (' + done.length + ' من ' + tasks.length + ')</span>' +
     (priorityTask && pParts?.hasDate ? '<span class="hero-milestone">' + icon('calendar') + esc(fullDate(pParts.day)) + '</span>' : '') +
     '</div>' +
     '<div class="hero-actions">' +
-    btn('new', 'إضافة مهمة', 'plus', 'hero-primary') +
+    btn('new', 'مهمة جديدة', 'plus', 'hero-primary') +
     (priorityTask ? btn('detail', 'تفاصيل الأولوية', 'eye', 'hero-secondary', priorityTask.id) : '') +
-    btn('calendar', 'عرض التقويم', 'calendar', 'hero-secondary') +
-    btn('cloudSync', 'المزامنة السحابية', 'bolt', 'hero-secondary') +
-    '</div></div></div>' +
-    '<div class="metrics">' + metrics.map(([symbol, label, value, tone, hint]) =>
-      '<article class="metric"><div><p>' + label + '</p><strong dir="ltr">' + value + '</strong>' + (hint ? '<small class="metric-hint">' + esc(hint) + '</small>' : '') + '</div><span class="metric-icon ' + tone + '">' + icon(symbol) + '</span></article>'
-    ).join('') + '</div>';
+    btn('calendar', 'التقويم', 'calendar', 'hero-secondary') +
+    '</div></div>' +
+    '<div class="hero-clock"><time id="dashboardClock" dir="ltr"></time><span id="dashboardDate"></span></div></div>' +
+    '<div class="metrics">' + metrics.map((m) =>
+      '<article class="metric ' + m.tone + '"><div class="metric-head"><h3>' + btn('dashboardTab', '<span>' + m.name + '</span><span class="metric-icon">' + icon(m.icon) + '</span>', '', 'metric-open', m.key) + '</h3></div>' +
+      '<div class="metric-center"><strong><span class="visual-label">' + m.count + '</span>' + dotDigits(m.count) + '</strong>' + dotChart(m.data, m.labels.map((d) => fullDate(d)), m.note) + '</div>' +
+      '<div class="metric-foot"><span>' + m.hint + '</span><span>' + m.note + '</span></div></article>'
+    ).join('') +
+    '<article class="metric focus-metric"><div class="metric-head"><h3>مؤقّت التركيز</h3><span class="metric-icon">' + icon('timer') + '</span></div>' +
+    '<div class="metric-center"><strong id="focusReadout"></strong>' + btn('timer', '<span class="visual-label">فتح مؤقت التركيز</span>', 'play', 'focus-launch') + '</div>' +
+    '<div class="metric-foot"><span id="focusState"></span><progress id="focusMeter" max="100" value="0" aria-label="تقدّم جلسة التركيز"></progress></div></article></div>';
+}
+
+function quickAccess() {
+  return '<section class="quick-access surface"><h2>وصول سريع</h2><div class="quick-grid">' +
+    [['materials', 'المحاضرات', 'violet'], ['grades', 'الدرجات', 'mint'], ['courses', 'المواد', 'blue'], ['whatsapp', 'واتساب', 'blue']].map(([act, label, tone]) =>
+      btn(act, '<span class="shortcut-icon ' + tone + '">' + icon(act) + '</span><span>' + label + '</span>', '', 'shortcut')
+    ).join('') + '</div></section>';
 }
 
 function mobileCourseBar() {
@@ -1498,13 +1553,22 @@ function render(top = false) {
   const overview = $('#overview');
   overview.hidden = screen !== 'agenda';
   overview.innerHTML = overview.hidden ? '' : dashboard();
+  const qa = $('#quickAccess');
+  if (qa) {
+    qa.hidden = overview.hidden;
+    qa.innerHTML = overview.hidden ? '' : quickAccess();
+  }
+  refreshDashboardClock();
+  refreshDashboardTimer();
   $('#main').classList.toggle('agenda-board', screen === 'agenda');
   $('#main').innerHTML = screen === 'calendar'
     ? topBanners() + '<div class="surface fullcal">' + cal(true) + '</div>'
     : screen === 'materials' ? specialListView('materials')
     : screen === 'grades' ? specialListView('grades')
     : screen === 'whatsapp' ? whatsappView()
-    : agenda() + '<div class="workspace-extras">' + topBanners(false) + '</div>';
+    : agenda();
+  const we = $('#workspaceExtras');
+  if (we) we.innerHTML = screen === 'agenda' ? topBanners(false) : '';
   if (before && actionName && !before.isConnected && ['tab', 'prev', 'next', 'now', 'fold', 'course', 'done'].includes(actionName)) {
     $$('[data-act]').find((node) => node.dataset.act === actionName && node.dataset.v === actionValue && node.getClientRects().length)?.focus({ preventScroll: true });
   }
@@ -1937,18 +2001,19 @@ function coursesDialog() {
   );
 }
 
-function timerPane(t, mins = timerPresetMins) {
-  const act = activeTasks(), task = t || act[0];
-  if (!task) { show('التركيز', '<p class="quiet">لا توجد مهام نشطة للتركيز عليها.</p>'); return; }
-  const left = focusSession && focusSession.id === task.id ? remaining() : mins * 60;
-  const total = focusSession && focusSession.id === task.id ? focusSession.total : mins * 60;
+function timerPane(t, mins = timerPresetMins, standalone = false) {
+  const act = activeTasks(), task = standalone ? null : t || (focusSession?.id === '' ? null : act[0]);
+  const id = task?.id || '';
+  const session = focusSession?.id === id ? focusSession : null;
+  const left = session ? remaining() : mins * 60;
+  const total = session ? session.total : mins * 60;
   const pct = total ? Math.round(((total - left) / total) * 100) : 0;
   show(
     'جلسة التركيز',
     '<div class="timer-ring">' + circle(pct, 'var(--brand)') + '<bdi id="tick" dir="ltr">' + fmt(left) + '</bdi></div>' +
-    '<label>المهمة<select id="focusitem">' + act.map((x) => '<option value="' + esc(x.id) + '" ' + (x.id === task.id ? 'selected' : '') + '>' + esc(x.title) + '</option>').join('') + '</select></label>' +
+    '<label>المهمة (اختياري)<select id="focusitem"><option value=""' + (id ? '' : ' selected') + '>تركيز بدون مهمة</option>' + act.map((x) => '<option value="' + esc(x.id) + '" ' + (x.id === id ? 'selected' : '') + '>' + esc(x.title) + '</option>').join('') + '</select></label>' +
     '<div class="presets">' + [15, 25, 45].map((m) => btn('preset', m + ' د', '', 'control', String(m))).join('') + '</div>' +
-    '<div class="actions">' + (focusSession?.end ? btn('pause', 'إيقاف مؤقت', 'pause', 'control', task.id) : btn('run', 'بدء', 'play', 'primary', task.id)) + btn('resettimer', 'إعادة', 'reset', 'control', task.id) + '</div>'
+    '<div class="actions">' + (session?.end ? btn('pause', 'إيقاف مؤقت', 'pause', 'control', id) : btn('run', 'بدء', 'play', 'primary', id)) + btn('resettimer', 'إعادة', 'reset', 'control', id) + '</div>'
   );
 }
 
@@ -1994,6 +2059,14 @@ async function action(a, v) {
     case 'toggleFinalMin': { readDraftRulesFromDOM(); const m = Number(v); const arr = draftReminderRules.finalMinutes || []; draftReminderRules.finalMinutes = arr.includes(m) ? arr.filter((x) => x !== m) : [...arr, m].sort((a, b) => b - a); reminderRulesDialog(true); break; }
     case 'resetRuleStages': draftReminderRules = defaultReminderRules(); reminderRulesDialog(true); break;
     case 'tab': tabState = v; render(true); break;
+    case 'dashboardTab':
+      clearAll();
+      if (viewMode === 'board') viewMode = 'list';
+      tabState = v;
+      render();
+      $('#main').focus({ preventScroll: true });
+      $('#main').scrollIntoView({ block: 'start' });
+      break;
     case 'course': courseFilter = courseFilter === v ? '' : v; close(); render(true); break;
     case 'courses': coursesDialog(); break;
     case 'fold': folded.has(v) ? folded.delete(v) : folded.add(v); render(); break;
@@ -2202,20 +2275,28 @@ async function action(a, v) {
       }
       break;
     }
-    case 'timer': timerPane(byId(focusSession?.id) || upcomingTasks()[0] || activeTasks()[0]); break;
+    case 'timer': timerPane(byId(focusSession?.id) || upcomingTasks()[0] || activeTasks()[0], timerPresetMins, focusSession?.id === ''); break;
     case 'focus': timerPane(t); break;
-    case 'preset': timerPresetMins = Math.max(1, Number(v) || 25); focusSession = null; timerPane(byId($('#focusitem')?.value), timerPresetMins); break;
+    case 'preset': {
+      const selected = $('#focusitem')?.value;
+      timerPresetMins = Math.max(1, Number(v) || 25);
+      focusSession = null;
+      timerPane(byId(selected), timerPresetMins, !selected);
+      nav();
+      break;
+    }
     case 'run': {
-      const target = byId($('#focusitem')?.value || v) || activeTasks()[0];
-      if (!target) return;
-      const dur = focusSession && focusSession.id === target.id ? remaining() : timerPresetMins * 60;
-      focusSession = { id: target.id, total: focusSession?.total || dur, left: dur, end: Date.now() + dur * 1000 };
-      timerPane(target); nav(); break;
+      const target = byId($('#focusitem')?.value ?? v);
+      const id = target?.id || '';
+      const saved = focusSession?.id === id && remaining() > 0;
+      const dur = saved ? remaining() : timerPresetMins * 60;
+      focusSession = { id, total: saved ? focusSession.total : dur, left: dur, end: Date.now() + dur * 1000 };
+      timerPane(target, timerPresetMins, !id); nav(); break;
     }
     case 'pause':
       if (focusSession) focusSession = { ...focusSession, left: remaining(), end: null };
-      timerPane(t); nav(); break;
-    case 'resettimer': focusSession = null; timerPane(t); nav(); break;
+      timerPane(t, timerPresetMins, !v); nav(); break;
+    case 'resettimer': focusSession = null; timerPane(t, timerPresetMins, !v); nav(); break;
     case 'setting': settingsDialog(); break;
     case 'cloudSync': cloudDialog(); break;
     case 'googleLogin': await signInWithGoogle(); break;
@@ -2666,16 +2747,19 @@ document.addEventListener('visibilitychange', () => {
 });
 
 setInterval(() => {
+  refreshDashboardClock();
   if (focusSession?.end) {
     const left = remaining();
     const tEl = $('#tick'), nEl = $('#ticknav');
     if (tEl) tEl.textContent = fmt(left);
     if (nEl) nEl.textContent = fmt(left);
+    refreshDashboardTimer();
     if (left <= 0) {
       focusSession = null;
       playChime();
       void showMobileNotification('مسار — انتهت جلسة التركيز! 🎉', 'ممتاز! خذ راحة قصيرة أو كمّل مهمتك.');
       nav();
+      if (tEl) timerPane(byId($('#focusitem')?.value), timerPresetMins, !$('#focusitem')?.value);
     }
   }
 }, 1000);
