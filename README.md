@@ -11,7 +11,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20(stdlib%20core)-3776AB?style=flat-square&logo=python&logoColor=white)](app/masar_server.py)
 [![Frontend](https://img.shields.io/badge/Frontend-Vanilla%20JS%20%7C%20PWA-F7DF1E?style=flat-square&logo=javascript&logoColor=111)](mobile/index.html)
 [![Extension](https://img.shields.io/badge/Extension-Manifest%20V3-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](extension/manifest.json)
-[![Tests](https://img.shields.io/badge/tests-122%20passing-16a34a?style=flat-square)](tests/)
+[![Tests](https://img.shields.io/badge/tests-126%20passing-16a34a?style=flat-square)](tests/)
 [![License](https://img.shields.io/badge/license-MIT%20(add%20LICENSE)-lightgrey?style=flat-square)](#license)
 
 Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored WhatsApp study groups into one fast, privacy-first RTL Arabic workspace across **Desktop**, **Chrome/Edge Extension**, and **Installable Mobile PWA**. Its core Python backend uses **zero required third-party dependencies**, keeps all data locally in JSON, and optionally syncs end-to-end with your own Firebase project.
@@ -96,7 +96,7 @@ Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored
 | **Cloud Sync & Hosting** | Firebase Auth + Cloud Firestore REST API (`app/firebase_sync.py`) + Firebase Hosting REST API v1beta1 (`app/firebase_hosting_deploy.py`) |
 | **OCR & PDF Parsing** | Browser-side Tesseract.js v5 (`ara+eng`) + optional Python `PyMuPDF` (`pymupdf`) / `pypdf` |
 | **Windows Launcher** | Native C# WinForms System Tray launcher (`app/MasarLauncher.cs`) |
-| **Testing** | Python `unittest` (122 tests) + Node.js syntax/VM checks (`node --check`) |
+| **Testing** | Python `unittest` (126 tests) + Node.js syntax/VM checks (`node --check`) |
 
 ```mermaid
 flowchart LR
@@ -126,7 +126,7 @@ Masar/
 │   └── ui/                        # Desktop web UI (app.js, whatsapp-chat.js/css, image-ocr.js, fonts)
 ├── extension/                     # Generated Chrome/Edge MV3 unpacked extension
 ├── mobile/                        # Installable Mobile PWA + firebase.json + firestore.rules + sw.js
-└── tests/                         # 122 unittest suites (security, sync, OCR, Kanban, WhatsApp chat, etc.)
+└── tests/                         # 126 unittest suites (security, sync, OCR, Kanban, WhatsApp chat, etc.)
 ```
 
 > **Note:** Local user data and credentials (`data/`, `mobile/firebase-config.js`, `extension/masar-config.json`, `app/cloud_defaults.json`, `.ecc/`) and built binaries (`*.exe`, `*.zip`, `*.tar.gz`) are intentionally excluded via `.gitignore`.
@@ -236,16 +236,11 @@ AI was used as a productivity accelerator and collaborative pair-programmer — 
 
 ## About the Author
 
-<!-- Update the placeholders below with your personal details -->
+**Yahia Ayman** — *Data Science and Artificial Intelligence Program*
 
-**[Your Name]** — *[Your Role / Title, e.g., Computer & Data Science Student · Full-Stack Developer]*
-
-> [Write a short 2–3 sentence bio about yourself, what inspired you to build Masar, and the kinds of projects you enjoy building.]
+> Data Science & AI student passionate about building practical, privacy-first tools that solve everyday academic problems. Masar started as a personal hub to bring scattered university deadlines, Teams posts, WhatsApp group notices, and PDF exam schedules into one fast, unified workspace.
 
 - **GitHub:** [@Yahia-Aiman](https://github.com/Yahia-Aiman)
-- **LinkedIn:** [Add your LinkedIn URL](https://linkedin.com/in/your-handle)
-- **Portfolio / Website:** [Add your portfolio URL](https://your-portfolio.example)
-- **Email:** [your.email@example.com](mailto:your.email@example.com)
 
 ---
 
