@@ -12,7 +12,7 @@
 [![Frontend](https://img.shields.io/badge/Frontend-Vanilla%20JS%20%7C%20PWA-F7DF1E?style=flat-square&logo=javascript&logoColor=111)](mobile/index.html)
 [![Extension](https://img.shields.io/badge/Extension-Manifest%20V3-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](extension/manifest.json)
 [![Tests](https://img.shields.io/badge/tests-126%20passing-16a34a?style=flat-square)](tests/)
-[![License](https://img.shields.io/badge/license-MIT%20(add%20LICENSE)-lightgrey?style=flat-square)](#license)
+[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored WhatsApp study groups into one fast, privacy-first RTL Arabic workspace across **Desktop**, **Chrome/Edge Extension**, and **Installable Mobile PWA**. Its core Python backend uses **zero required third-party dependencies**, keeps all data locally in JSON, and optionally syncs end-to-end with your own Firebase project.
 
@@ -22,17 +22,15 @@ Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored
 
 ## Screenshots & Demo
 
-> *Replace the placeholders below with real screenshots or demo GIFs before publishing your release.*
-
-| Desktop Dashboard & Kanban | WhatsApp Group Chat Mirror (Dark / Light) |
+| Desktop Night Dashboard & Timeline | WhatsApp Group Chat Mirror (Dark Theme) |
 | :---: | :---: |
-| ![Desktop Dashboard & Kanban Placeholder](docs/screenshots/desktop-dashboard.png) | ![WhatsApp Chat Mirror Placeholder](docs/screenshots/whatsapp-chat-mirror.png) |
-| *Add a screenshot of the Desktop overview, timeline strip & 3-column Kanban board* | *Add a screenshot showing incoming/outgoing bubbles, colored senders, ticks & date dividers* |
+| ![Desktop Night Dashboard & Timeline](docs/screenshots/desktop-dashboard.png) | ![WhatsApp Group Chat Mirror](docs/screenshots/whatsapp-chat-mirror.png) |
+| *Desktop night dashboard with live clock, dot-matrix metrics, timeline strip & quick tools* | *Incoming/outgoing bubbles, colored senders, quoted replies, read-receipt ticks & date dividers* |
 
 | Image OCR & Exam Table Batch Merge | Mobile PWA Night Dashboard |
 | :---: | :---: |
-| ![Image OCR Batch Merge Placeholder](docs/screenshots/image-ocr-batch.png) | ![Mobile PWA Placeholder](docs/screenshots/mobile-pwa.png) |
-| *Add a screenshot of multi-row Ibn Al-Haytham hall & seat extraction* | *Add a screenshot of the installable mobile night dashboard & dot-matrix metrics* |
+| ![Image OCR & Exam Table Batch Merge](docs/screenshots/image-ocr-batch.png) | ![Mobile PWA Night Dashboard](docs/screenshots/mobile-pwa.png) |
+| *Multi-row exam timetable batch extraction (hall codes & seat numbers)* | *Installable mobile PWA night dashboard with dot-matrix metrics & focus timer* |
 
 ---
 
@@ -246,4 +244,4 @@ AI was used as a productivity accelerator and collaborative pair-programmer — 
 
 ## License
 
-No `LICENSE` file is currently committed in this repository. Before distributing broadly, add a license file (for example, the [MIT License](https://choosealicense.com/licenses/mit/)) and update the badge at the top of this README accordingly.
+This project is licensed under the [MIT License](LICENSE) © 2026 Yahia Ayman.
