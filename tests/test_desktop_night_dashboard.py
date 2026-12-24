@@ -48,18 +48,20 @@ class TestDesktopNightDashboard(unittest.TestCase):
     def test_desktop_ui_contains_night_dashboard_hooks(self):
         html = (ROOT / "app" / "ui" / "index.html").read_text(encoding="utf-8")
         js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
-        css = (ROOT / "app" / "ui" / "desktop-extras.css").read_text(encoding="utf-8")
+        css = (ROOT / "app" / "ui" / "masar-redesign.css").read_text(encoding="utf-8")
 
-        self.assertIn('content="#0b0b12"', html)
-        self.assertIn('class="main-stack"', html)
-        self.assertIn('id="quickAccess"', html)
+        # Approved redesign uses #101016 theme, floating #bar, Dynamic Island, 61-tick dial, evening.svg
+        self.assertIn('content="#101016"', html)
+        self.assertIn('id="bar"', html)
+        self.assertIn('id="wall"', html)
+        self.assertIn('id="overlay"', html)
 
-        for token in ("dotDigits", "dotChart", "dashboardClock", "focusReadout", "focusMeter", "quickAccess", "dashboardTab", "refreshDashboardClock", "refreshDashboardTimer"):
+        for token in ("renderPlannerHome", "renderStudyMode", "focusTimerCardHTML", "upcomingPanelHTML", "coursesProgressPanelHTML", "appearanceDrawer", "evening.svg"):
             self.assertIn(token, js, f"Missing {token} in app/ui/app.js")
         self.assertNotIn("const plannerArt =", js)
 
-        for token in ("./masar-night.jpg", ".hero-clock", ".dot-digits", ".dot-chart", ".focus-metric", "#focusMeter", ".quick-access", ".quick-grid"):
-            self.assertIn(token, css, f"Missing {token} in app/ui/desktop-extras.css")
+        for token in (".island", ".planner", ".deadlineBox", ".coursesBox", ".dial", ".exam", "dialog.side"):
+            self.assertIn(token, css, f"Missing {token} in app/ui/masar-redesign.css")
 
 
 if __name__ == "__main__":

@@ -144,6 +144,7 @@ SESSION_TOKEN = secrets.token_hex(24)
 
 ALLOWED_UPLOAD_EXTS = {
     ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".mp4", ".webm",
     ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls",
     ".csv", ".txt", ".zip",
 }
@@ -154,6 +155,8 @@ SAFE_INLINE_MIMES = {
     "image/jpeg",
     "image/webp",
     "image/gif",
+    "video/mp4",
+    "video/webm",
     "text/plain",
 }
 
@@ -352,6 +355,96 @@ def get_ubuntu_release_tar_path() -> Path:
 # =========================================================
 # 1. PERSISTENT ATOMIC DATABASE
 # =========================================================
+def default_ui_prefs() -> dict:
+    return {
+        "upcoming": True,
+        "progress": True,
+        "bigTimer": False,
+        "bg": "glow",
+        "density": "normal",
+        "exam": True,
+        "focus": True,
+        "flip": False,
+        "reverse": False,
+        "listMode": "day",
+    }
+
+
+def normalize_ui_prefs(raw) -> dict:
+    base = default_ui_prefs()
+    if not isinstance(raw, dict):
+        return base
+    bg = str(raw.get("bg") or "glow").strip().lower()
+    base["bg"] = bg if bg in ("plain", "glow", "aurora", "photo") else "glow"
+    den = str(raw.get("density") or "normal").strip().lower()
+    base["density"] = den if den in ("minimal", "normal", "compact") else "normal"
+    lm = str(raw.get("listMode") or "day").strip().lower()
+    base["listMode"] = lm if lm in ("day", "timeline") else "day"
+    for bk in ("upcoming", "progress", "bigTimer", "exam", "focus", "flip", "reverse"):
+        if bk in raw:
+            base[bk] = bool(raw[bk])
+    return base
+
+
+def normalize_focus_duration(val) -> int:
+    try:
+        n = int(val)
+    except Exception:
+        return 25
+    return n if n in (15, 25, 45, 60) else 25
+
+
+def normalize_study_notes(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    forbidden = {"__proto__", "constructor", "prototype"}
+    out = {}
+    for k, v in list(raw.items())[:250]:
+        ck = str(k or "").strip()[:180]
+        if not ck or ck.lower() in forbidden:
+            continue
+        if isinstance(v, str):
+            out[ck] = {"key": ck, "text": v[:20000], "courseId": "", "docKey": "", "updatedAt": iso_now()}
+        elif isinstance(v, dict):
+            out[ck] = {
+                "key": ck,
+                "text": str(v.get("text") or "")[:20000],
+                "courseId": str(v.get("courseId") or "")[:80],
+                "docKey": str(v.get("docKey") or "")[:120],
+                "updatedAt": str(v.get("updatedAt") or "")[:60],
+            }
+    return out
+
+
+_ACTIVITY_LOCK = threading.Lock()
+_ACTIVITY_STATE = {"busy": False, "kind": "", "label": "", "updatedAt": "", "error": ""}
+
+
+def set_activity_state(busy: bool, kind: str = "", label: str = "", error: str = "") -> None:
+    with _ACTIVITY_LOCK:
+        _ACTIVITY_STATE["busy"] = bool(busy)
+        _ACTIVITY_STATE["kind"] = str(kind or "")[:40]
+        _ACTIVITY_STATE["label"] = str(label or "")[:80]
+        _ACTIVITY_STATE["error"] = str(error or "")[:160]
+        _ACTIVITY_STATE["updatedAt"] = iso_now()
+
+
+def get_activity_state() -> dict:
+    with _ACTIVITY_LOCK:
+        if not _ACTIVITY_STATE["busy"] and _ACTIVITY_STATE["kind"] == "sync_done":
+            raw_ts = _ACTIVITY_STATE.get("updatedAt") or ""
+            try:
+                ts_dt = datetime.datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                age = (datetime.datetime.now(datetime.timezone.utc) - ts_dt).total_seconds()
+                if age > 8:
+                    _ACTIVITY_STATE["kind"] = ""
+                    _ACTIVITY_STATE["label"] = ""
+            except ValueError:
+                _ACTIVITY_STATE["kind"] = ""
+                _ACTIVITY_STATE["label"] = ""
+        return dict(_ACTIVITY_STATE)
+
+
 def default_db() -> dict:
     now = iso_now()
     sem_id = "sem_current"
@@ -394,6 +487,8 @@ def default_db() -> dict:
             "autoDownloadPdfs": True,
             "maxAutoPdfMb": 25,
             "reviewInboxThreshold": "medium",
+            "focusDuration": 25,
+            "uiPrefs": default_ui_prefs(),
             "reminderRules": default_reminder_rules(),
             "freeSlots": [
                 {"id": f"slot_def_{d}", "dayOfWeek": d, "startTime": "18:00", "endTime": "21:00"}
@@ -554,6 +649,7 @@ def normalize_db(data: dict) -> dict:
         "courseGrades": data.get("courseGrades") if isinstance(data.get("courseGrades"), list) else [],
         "reviewInbox": data.get("reviewInbox") if isinstance(data.get("reviewInbox"), list) else [],
         "whatsappChats": normalize_whatsapp_chats(data.get("whatsappChats")),
+        "studyNotes": normalize_study_notes(data.get("studyNotes")),
         "filesMeta": files_meta,
         "deletedIds": data.get("deletedIds") if isinstance(data.get("deletedIds"), dict) else {},
         "cloudSyncedFileIds": data.get("cloudSyncedFileIds") if isinstance(data.get("cloudSyncedFileIds"), list) else [],
@@ -701,10 +797,12 @@ def run_cloud_sync_once() -> dict:
             rtok_before = rtok
             db_copy = json.loads(json.dumps(DB, ensure_ascii=False))
 
+        set_activity_state(True, "sync", "جاري المزامنة السحابية…")
         try:
             res = firebase_sync.perform_bidirectional_sync(db_copy, FILES_DIR)
         except Exception as e:
             err_msg = str(e)[:260]
+            set_activity_state(False, "error", "تعذّرت المزامنة", err_msg)
             LOGGER.warning("Cloud sync failed: %s", err_msg)
             with DB_LOCK:
                 if DB["settings"].get("lastCloudSyncError") != err_msg:
@@ -715,6 +813,7 @@ def run_cloud_sync_once() -> dict:
         if not res.get("ok"):
             err_msg = str(res.get("error") or "")[:260]
             if err_msg:
+                set_activity_state(False, "error", "تعذّرت المزامنة", err_msg)
                 LOGGER.warning("Cloud sync aborted: %s", err_msg)
                 with DB_LOCK:
                     if DB["settings"].get("lastCloudSyncError") != err_msg:
@@ -742,6 +841,7 @@ def run_cloud_sync_once() -> dict:
             DB["tasks"] = merged["tasks"]
             DB["courseGrades"] = merged.get("courseGrades") if isinstance(merged.get("courseGrades"), list) else []
             DB["whatsappChats"] = normalize_whatsapp_chats(merged.get("whatsappChats"))
+            DB["studyNotes"] = normalize_study_notes(merged.get("studyNotes"))
             DB["deletedIds"] = merged.get("deletedIds") or {}
             DB["cloudSyncedFileIds"] = list(dict.fromkeys([*(DB.get("cloudSyncedFileIds") or []), *(merged.get("cloudSyncedFileIds") or [])]))
             for k in firebase_sync.SYNCABLE_SETTINGS_KEYS:
@@ -764,6 +864,7 @@ def run_cloud_sync_once() -> dict:
 
         if need_resync:
             CLOUD_SYNC_EVENT.set()
+        set_activity_state(False, "sync_done", "تمت المزامنة" if (res.get("pulled") or res.get("pushed") or res.get("filesUploaded")) else "")
 
         return {
             "ok": True,
@@ -3613,6 +3714,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "courseGrades": DB.get("courseGrades") or [],
                     "reviewInbox": [r for r in (DB.get("reviewInbox") or []) if r.get("status", "pending") == "pending"],
                     "whatsappChats": DB.get("whatsappChats") or {},
+                    "studyNotes": DB.get("studyNotes") or {},
+                    "activity": get_activity_state(),
                     "pdfStats": build_pdf_stats(DB.get("filesMeta") or {}),
                     "system": {
                         "startupEnabled": is_startup_enabled(),
@@ -3632,6 +3735,15 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         "detectedBrowsers": list(detect_installed_browsers().keys()),
                     },
                 })
+            return
+
+        if p == "/api/study-notes":
+            with DB_LOCK:
+                self._send_json({"ok": True, "studyNotes": DB.get("studyNotes") or {}})
+            return
+
+        if p == "/api/activity/status":
+            self._send_json({"ok": True, "activity": get_activity_state()})
             return
 
         if p == "/api/system/diagnostics":
@@ -3824,18 +3936,31 @@ if (!cfg.apiKey || !cfg.projectId) {{
             ".js": "application/javascript; charset=utf-8",
             ".svg": "image/svg+xml",
             ".woff2": "font/woff2",
+            ".ttf": "font/ttf",
             ".txt": "text/plain; charset=utf-8",
             ".png": "image/png",
             ".jpg": "image/jpeg",
             ".jpeg": "image/jpeg",
             ".ico": "image/x-icon",
         }
+        if p.startswith("/legacy/"):
+            leg_name = p[len("/legacy/"):]
+            if leg_name and "/" not in leg_name and "\\" not in leg_name and Path(leg_name).name == leg_name:
+                leg_root = (UI_DIR / "legacy").resolve()
+                cand = (leg_root / leg_name).resolve()
+                if cand.is_relative_to(leg_root) and cand.is_file() and cand.suffix.lower() in ui_static_mimes:
+                    self._send_bytes(cand.read_bytes(), ui_static_mimes[cand.suffix.lower()], extra_headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+                    return
+            self._send_json({"error": "Not found"}, 404)
+            return
+
         rel_name = p.lstrip("/")
         if rel_name and "/" not in rel_name and "\\" not in rel_name and Path(rel_name).name == rel_name:
             ui_root = UI_DIR.resolve()
             cand = (ui_root / rel_name).resolve()
             if cand.is_relative_to(ui_root) and cand.is_file() and cand.suffix.lower() in ui_static_mimes:
-                cache_hdr = {"Cache-Control": "public, max-age=86400"} if cand.suffix.lower() in {".woff2", ".jpg", ".jpeg"} else {"Cache-Control": "no-store"}
+                cache_hdr = {"Cache-Control": "public, max-age=86400"} if cand.suffix.lower() in {".woff2", ".ttf", ".jpg", ".jpeg"} else {"Cache-Control": "no-store"}
+                cache_hdr["X-Content-Type-Options"] = "nosniff"
                 self._send_bytes(cand.read_bytes(), ui_static_mimes[cand.suffix.lower()], extra_headers=cache_hdr)
                 return
 
@@ -3851,8 +3976,10 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 self._send_bytes(ico.read_bytes(), "image/x-icon")
                 return
 
-        # Serve SPA UI with per-process session token injected
-        index_file = UI_DIR / "index.html"
+        # Serve SPA UI (or temporary ?legacy=1 fallback) with per-process session token injected
+        qs_root = parse_qs(parsed.query)
+        use_legacy = (qs_root.get("legacy") or ["0"])[0] == "1" and (UI_DIR / "legacy" / "index.html").is_file()
+        index_file = (UI_DIR / "legacy" / "index.html") if use_legacy else (UI_DIR / "index.html")
         if index_file.exists():
             html_txt = index_file.read_text(encoding="utf-8")
             meta_tag = f'<meta name="masar-token" content="{SESSION_TOKEN}">'
@@ -3873,6 +4000,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         "connect-src 'self' https://cdn.jsdelivr.net data: blob:; "
                         "style-src 'self' 'unsafe-inline'; "
                         "img-src 'self' data: blob: https:; "
+                        "media-src 'self' blob:; "
                         "font-src 'self' data:; "
                         "frame-src 'self' https://drive.google.com https://docs.google.com https://*.sharepoint.com https://*.sharepoint-df.com; "
                         "object-src 'none'; "
@@ -3923,6 +4051,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "monitoredWhatsAppGroups", "freeSlots", "reminderRules", "autoDeployWeb",
                     "dailyDigestEnabled", "dailyDigestHour", "onboardingCompleted",
                     "pdfLibraryDir", "autoDownloadPdfs", "maxAutoPdfMb", "reviewInboxThreshold",
+                    "uiPrefs", "focusDuration",
                 }
                 free_slots_changed = "freeSlots" in body
                 wa_changed = "monitoredWhatsAppGroups" in body
@@ -3952,6 +4081,10 @@ if (!cfg.apiKey || !cfg.projectId) {{
                                 DB["settings"][k] = pdf_library.DEFAULT_MAX_PDF_MB
                         elif k == "reviewInboxThreshold":
                             DB["settings"][k] = "off" if str(v or "").lower() == "off" else "medium"
+                        elif k == "uiPrefs":
+                            DB["settings"][k] = normalize_ui_prefs(v)
+                        elif k == "focusDuration":
+                            DB["settings"][k] = normalize_focus_duration(v)
                         elif k == "autoDeployWeb" and is_friend_distribution():
                             DB["settings"][k] = False
                         elif k == "dailyDigestHour":
@@ -3981,6 +4114,49 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 if wa_changed:
                     ensure_sync_token_and_extension()
                 self._send_json({"ok": True, "settings": redact_settings_for_client(DB["settings"]), "tasks": DB["tasks"]})
+            return
+
+        # --- Study Mode Autosaved Notes (conflict-safe, atomic persistence) ---
+        if p == "/api/study-notes":
+            key = str(body.get("key") or "").strip()[:180]
+            if not key or key.lower() in ("__proto__", "constructor", "prototype"):
+                self._send_json({"error": "Invalid note key"}, 400)
+                return
+            text = str(body.get("text") if body.get("text") is not None else "")[:20000]
+            course_id = str(body.get("courseId") or "").strip()[:80]
+            doc_key = str(body.get("docKey") or "").strip()[:120]
+            expected_upd = str(body.get("expectedUpdatedAt") or "").strip()
+            force = bool(body.get("force", False))
+            with DB_LOCK:
+                notes_map = DB.setdefault("studyNotes", {})
+                existing = notes_map.get(key)
+                if (
+                    existing
+                    and not force
+                    and expected_upd
+                    and str(existing.get("updatedAt") or "")
+                    and str(existing.get("updatedAt") or "") != expected_upd
+                    and str(existing.get("text") or "") != text
+                ):
+                    self._send_json({"error": "تم تحديث الملاحظة من جلسة أخرى", "conflict": True, "note": existing}, 409)
+                    return
+                note = {
+                    "key": key,
+                    "text": text,
+                    "courseId": course_id,
+                    "docKey": doc_key,
+                    "updatedAt": iso_now(),
+                }
+                notes_map[key] = note
+                if len(notes_map) > 250:
+                    oldest_keys = sorted(
+                        notes_map.keys(),
+                        key=lambda k: str((notes_map.get(k) or {}).get("updatedAt") or ""),
+                    )
+                    for old_k in oldest_keys[: len(notes_map) - 250]:
+                        notes_map.pop(old_k, None)
+                save_db(DB)
+            self._send_json({"ok": True, "note": note})
             return
 
         # --- Auto-Sync Extension Ingest, Token Rotation & Folder Open ---

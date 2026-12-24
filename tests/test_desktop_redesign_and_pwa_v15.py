@@ -17,25 +17,25 @@ class TestDesktopRedesignAndPwaV15(unittest.TestCase):
         html = (ROOT / "app" / "ui" / "index.html").read_text(encoding="utf-8")
         for token in (
             'class="skip-link"',
-            'id="overview"',
-            'id="workspace-footer"',
-            'class="mobile-mark"',
-            'class="page-kicker"',
-            'id="today"',
-            'id="desktopVerPill"',
+            'id="wall"',
+            'id="bar"',
+            'id="main"',
+            'id="overlay"',
+            'id="toast"',
+            'href="masar-redesign.css"',
         ):
             self.assertIn(token, html, f"Missing {token} in app/ui/index.html")
 
     def test_desktop_app_js_has_redesign_and_rtl_settings_keyboard_nav(self):
         js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
         for token in (
-            "dotDigits",
-            "dotChart",
-            "function dashboard()",
-            "rail-account",
-            "rail-label",
-            "agenda-board",
-            "empty-emblem",
+            "renderPlannerHome",
+            "renderStudyMode",
+            "appearanceDrawer",
+            "profileMenuDialog",
+            "plannerToolsDialog",
+            "overviewStatsDialog",
+            "islandDialog",
             "case 'more':",
             'meta[name="theme-color"]',
             "webUpdateBannerHTML()",
@@ -103,9 +103,11 @@ class TestDesktopRedesignAndPwaV15(unittest.TestCase):
         self.assertEqual(ver_json.get("version"), "4.0.0")
         self.assertEqual(ver_json, fhd.LOCAL_VERSION_INFO)
 
-        index_html = (ROOT / "app" / "ui" / "index.html").read_text(encoding="utf-8")
-        self.assertIn('id="desktopVerPill"', index_html)
-        self.assertIn(">v4.0.0</button>", index_html)
+        legacy_html = (ROOT / "app" / "ui" / "legacy" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="desktopVerPill"', legacy_html)
+        self.assertIn(">v4.0.0</button>", legacy_html)
+        desktop_js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("MasarUiCore", desktop_js)
 
         mobile_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
         m_ver = re.search(r"const APP_VERSION = '([^']+)';", mobile_js)

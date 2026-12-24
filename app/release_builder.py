@@ -49,6 +49,7 @@ ALLOWED_UI_EXTS = {
     ".js",
     ".svg",
     ".woff2",
+    ".ttf",
     ".png",
     ".jpg",
     ".jpeg",

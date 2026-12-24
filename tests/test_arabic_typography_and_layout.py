@@ -35,8 +35,9 @@ class TestArabicTypographyAndLayout(unittest.TestCase):
         self.assertNotIn("arabic.woff2", fhd.ALLOWED_DEPLOY_FILES)
 
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("const CACHE_NAME = 'masar-pwa-v18';", sw)
-        for fname in IBM_FONTS:
+        self.assertIn("const CACHE_NAME = 'masar-pwa-v19';", sw)
+        for fname in ("ar.ttf", "arb.ttf", "en.ttf", "enb.ttf", "evening.svg", "masar-redesign.css", "masar-ui-core.js"):
+            self.assertIn(fname, fhd.ALLOWED_DEPLOY_FILES)
             self.assertIn(f"'./{fname}'", sw)
         self.assertNotIn("'./arabic.woff2'", sw)
 
@@ -72,8 +73,10 @@ class TestArabicTypographyAndLayout(unittest.TestCase):
     def test_index_html_preloads_ibm_plex_arabic(self):
         for html_path in (ROOT / "app" / "ui" / "index.html", ROOT / "mobile" / "index.html"):
             html = html_path.read_text(encoding="utf-8")
-            self.assertIn('href="ibm-plex-arabic-400.woff2"', html, f"Missing 400 preload in {html_path}")
-            self.assertIn('href="ibm-plex-arabic-600.woff2"', html, f"Missing 600 preload in {html_path}")
+            # Approved redesign bundles Noto Sans Arabic + Inter (.ttf) directly in app/ui and mobile
+            self.assertIn('href="ar.ttf"', html, f"Missing ar.ttf preload in {html_path}")
+            self.assertIn('href="arb.ttf"', html, f"Missing arb.ttf preload in {html_path}")
+            self.assertIn('href="en.ttf"', html, f"Missing en.ttf preload in {html_path}")
             self.assertNotIn("arabic.woff2", html, f"Obsolete arabic.woff2 preload still in {html_path}")
 
     def test_mobile_desktop_extras_removes_broken_rail_important_override(self):

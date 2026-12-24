@@ -43,8 +43,139 @@ SYNCABLE_SETTINGS_KEYS = (
     "freeSlots",
     "reminderRules",
     "monitoredWhatsAppGroups",
+    "focusDuration",
+    "uiPrefs",
     "updatedAt",
 )
+
+_STUDY_NOTES_CLOUD_BUDGET = 120_000
+_NOTE_FORBIDDEN_KEYS = {"__proto__", "constructor", "prototype"}
+
+
+_DEFAULT_UI_PREFS = {
+    "bg": "glow",
+    "density": "normal",
+    "exam": True,
+    "upcoming": True,
+    "progress": True,
+    "focus": True,
+    "bigTimer": False,
+    "flip": False,
+    "reverse": False,
+    "listMode": "day",
+}
+_VALID_FOCUS_DURATIONS = {15, 25, 45, 60}
+
+
+def _normalize_ui_prefs_for_cloud(prefs, preserve_local_photo: bool = False):
+    if not isinstance(prefs, dict):
+        return dict(_DEFAULT_UI_PREFS)
+    bg_raw = str(prefs.get("bg") or "").strip().lower()
+    bg = bg_raw if bg_raw in {"plain", "glow", "aurora"} else "glow"
+    if preserve_local_photo and bg == "glow":
+        bg = "photo"
+    dens_raw = str(prefs.get("density") or "").strip().lower()
+    density = dens_raw if dens_raw in {"minimal", "normal", "compact"} else "normal"
+    list_mode = "timeline" if str(prefs.get("listMode") or "").strip().lower() == "timeline" else "day"
+    out = {
+        "bg": bg,
+        "density": density,
+        "exam": bool(prefs.get("exam", True)),
+        "upcoming": bool(prefs.get("upcoming", True)),
+        "progress": bool(prefs.get("progress", True)),
+        "focus": bool(prefs.get("focus", True)),
+        "bigTimer": bool(prefs.get("bigTimer", False)),
+        "flip": bool(prefs.get("flip", False)),
+        "reverse": bool(prefs.get("reverse", False)),
+        "listMode": list_mode,
+    }
+    return out
+
+
+def _sanitize_ui_prefs_for_cloud(prefs):
+    if not isinstance(prefs, dict):
+        return None
+    return _normalize_ui_prefs_for_cloud(prefs, preserve_local_photo=False)
+
+
+def _normalize_focus_duration(val) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 25
+    return n if n in _VALID_FOCUS_DURATIONS else 25
+
+
+def _normalize_study_notes_local(raw_notes: dict) -> dict:
+    if not isinstance(raw_notes, dict):
+        return {}
+    items = []
+    for k, v in raw_notes.items():
+        ck = str(k or "").strip()[:180]
+        if not ck or ck.lower() in _NOTE_FORBIDDEN_KEYS or not isinstance(v, dict):
+            continue
+        items.append((ck, {
+            "key": ck,
+            "text": str(v.get("text") or "")[:20000],
+            "courseId": str(v.get("courseId") or "")[:80],
+            "docKey": str(v.get("docKey") or "")[:120],
+            "updatedAt": str(v.get("updatedAt") or "")[:60],
+        }))
+    items.sort(key=lambda pair: parse_iso_ts(pair[1].get("updatedAt") or ""), reverse=True)
+    return {ck: entry for ck, entry in items[:250]}
+
+
+def _compact_study_notes_for_cloud(raw_notes: dict) -> dict:
+    if not isinstance(raw_notes, dict):
+        return {}
+    items = []
+    for k, v in raw_notes.items():
+        ck = str(k or "").strip()[:180]
+        if not ck or ck.lower() in _NOTE_FORBIDDEN_KEYS or not isinstance(v, dict):
+            continue
+        items.append((ck, {
+            "key": ck,
+            "text": str(v.get("text") or "")[:12000],
+            "courseId": str(v.get("courseId") or "")[:80],
+            "docKey": str(v.get("docKey") or "")[:120],
+            "updatedAt": str(v.get("updatedAt") or "")[:60],
+        }))
+    items.sort(key=lambda pair: parse_iso_ts(pair[1].get("updatedAt") or ""), reverse=True)
+    out = {}
+    for ck, entry in items[:150]:
+        out[ck] = entry
+        if len(json.dumps(out, ensure_ascii=False).encode("utf-8")) > _STUDY_NOTES_CLOUD_BUDGET:
+            out.pop(ck, None)
+            break
+    return out
+
+
+def _merge_study_notes(local_notes: dict, cloud_notes: dict) -> tuple:
+    loc = _normalize_study_notes_local(local_notes)
+    cld = _normalize_study_notes_local(cloud_notes)
+    merged = {}
+    pulled = 0
+    local_newer = False
+    for k in set(loc.keys()) | set(cld.keys()):
+        le = loc.get(k)
+        ce = cld.get(k)
+        if le and not ce:
+            merged[k] = le
+            local_newer = True
+        elif ce and not le:
+            merged[k] = ce
+            pulled += 1
+        else:
+            lt = parse_iso_ts(le.get("updatedAt") or "")
+            ct = parse_iso_ts(ce.get("updatedAt") or "")
+            if ct > lt + 0.5:
+                merged[k] = ce
+                pulled += 1
+            else:
+                merged[k] = le
+                if lt > ct + 0.5 or le.get("text") != ce.get("text"):
+                    local_newer = True
+    return merged, pulled, local_newer
 
 
 def utc_now_iso() -> str:
@@ -354,7 +485,16 @@ def _merge_whatsapp_chats(local_chats: dict, cloud_chats: dict) -> tuple:
 
 def build_cloud_snapshot(db: dict) -> dict:
     """Produces a clean, compact, secret-free JSON snapshot suitable for Cloud Firestore & Mobile PWA."""
-    safe_settings = {k: db.get("settings", {}).get(k) for k in SYNCABLE_SETTINGS_KEYS if k in db.get("settings", {})}
+    safe_settings = {}
+    for k in SYNCABLE_SETTINGS_KEYS:
+        if k in db.get("settings", {}):
+            val = db["settings"][k]
+            if k == "uiPrefs":
+                cleaned = _sanitize_ui_prefs_for_cloud(val)
+                if cleaned is not None:
+                    safe_settings[k] = cleaned
+            else:
+                safe_settings[k] = val
     compact_tasks = []
     for t in (db.get("tasks") or []):
         ct = dict(t)
@@ -374,6 +514,7 @@ def build_cloud_snapshot(db: dict) -> dict:
         "tasks": compact_tasks,
         "courseGrades": list(db.get("courseGrades") or []),
         "whatsappChats": _compact_whatsapp_chats_for_cloud(db.get("whatsappChats") or {}),
+        "studyNotes": _compact_study_notes_for_cloud(db.get("studyNotes") or {}),
         "deletedIds": dict(db.get("deletedIds") or {}),
     }
 
@@ -455,6 +596,7 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     tasks, p3, n3 = _merge_collection_by_id(local_db.get("tasks") or [], cloud_snap.get("tasks") or [], merged_del)
     course_grades, p4, n4 = _merge_collection_by_id(local_db.get("courseGrades") or [], cloud_snap.get("courseGrades") or [], merged_del)
     wa_chats, p5, n5 = _merge_whatsapp_chats(local_db.get("whatsappChats") or {}, cloud_snap.get("whatsappChats") or {})
+    study_notes, p6, n6 = _merge_study_notes(local_db.get("studyNotes") or {}, cloud_snap.get("studyNotes") or {})
 
     # Ensure at least 1 semester exists
     if not sems:
@@ -469,7 +611,13 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     if cld_set_ts > loc_set_ts + 0.5:
         for k in SYNCABLE_SETTINGS_KEYS:
             if k in cld_set and cld_set[k] is not None:
-                loc_set[k] = cld_set[k]
+                if k == "uiPrefs":
+                    keep_photo = isinstance(loc_set.get("uiPrefs"), dict) and loc_set["uiPrefs"].get("bg") == "photo"
+                    loc_set[k] = _normalize_ui_prefs_for_cloud(cld_set[k], preserve_local_photo=keep_photo)
+                elif k == "focusDuration":
+                    loc_set[k] = _normalize_focus_duration(cld_set[k])
+                else:
+                    loc_set[k] = cld_set[k]
         pulled_settings = 1
 
     if not any(s.get("id") == loc_set.get("activeSemesterId") for s in sems) and sems:
@@ -482,10 +630,11 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     merged_db["tasks"] = tasks
     merged_db["courseGrades"] = course_grades
     merged_db["whatsappChats"] = wa_chats
+    merged_db["studyNotes"] = study_notes
     merged_db["deletedIds"] = merged_del
 
-    pulled_total = p1 + p2 + p3 + p4 + p5 + pulled_settings
-    need_push = bool(n1 or n2 or n3 or n4 or n5 or (merged_del != (cloud_snap.get("deletedIds") or {})) or (loc_set_ts > cld_set_ts + 0.5))
+    pulled_total = p1 + p2 + p3 + p4 + p5 + p6 + pulled_settings
+    need_push = bool(n1 or n2 or n3 or n4 or n5 or n6 or (merged_del != (cloud_snap.get("deletedIds") or {})) or (loc_set_ts > cld_set_ts + 0.5))
     return merged_db, pulled_total, need_push
 
 

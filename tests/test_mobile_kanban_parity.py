@@ -18,10 +18,8 @@ import firebase_hosting_deploy as fhd  # noqa: E402
 class TestMobileKanbanParity(unittest.TestCase):
     def test_mobile_index_html_has_parity_containers(self):
         html = (ROOT / "mobile" / "index.html").read_text(encoding="utf-8")
-        self.assertIn('id="quickTools"', html)
-        self.assertIn('id="upcoming"', html)
-        self.assertIn('id="celebrate"', html)
-        self.assertIn('class="celebrate-badge"', html)
+        for token in ('id="wall"', 'id="bar"', 'id="main"', 'id="overlay"', 'id="toast"', 'src="masar-ui-core.js"', 'href="masar-redesign.css"'):
+            self.assertIn(token, html, f"Missing {token} in mobile/index.html")
 
     def test_mobile_js_has_dashboard_timeline_kanban_and_handlers(self):
         js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
@@ -105,7 +103,7 @@ class TestMobileKanbanParity(unittest.TestCase):
 
     def test_sw_cache_v17_and_version_json_synced(self):
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("const CACHE_NAME = 'masar-pwa-v18';", sw)
+        self.assertIn("const CACHE_NAME = 'masar-pwa-v19';", sw)
 
         ver_json = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_json.get("version"), "4.0.0")

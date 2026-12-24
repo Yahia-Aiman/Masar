@@ -3,59 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b0b12">
-<title>مسار — نظرة عامة</title>
+<meta name="theme-color" content="#101016">
+<title>مسار — المخطط الدراسي</title>
 <link rel="icon" type="image/svg+xml" href="masar.svg">
-<link rel="preload" href="ibm-plex-arabic-400.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="ibm-plex-arabic-600.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="inter-bold.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css">
-<link rel="stylesheet" href="desktop-extras.css">
+<link rel="preload" href="ar.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="preload" href="arb.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="preload" href="en.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="stylesheet" href="masar-redesign.css">
 <link rel="stylesheet" href="whatsapp-chat.css">
+<script defer src="masar-ui-core.js"></script>
 <script defer src="image-ocr.js"></script>
 <script defer src="whatsapp-chat.js"></script>
 <script defer src="app.js"></script>
 </head>
 <body>
 <a class="skip-link" href="#main">انتقل إلى المحتوى</a>
-<nav id="rail" aria-label="التنقل الرئيسي"></nav>
-<div id="page">
-<header>
-  <div class="topinner">
-    <div class="headtitle">
-      <div class="mobile-mark" aria-hidden="true"><img src="masar.svg" alt=""></div>
-      <div><p class="page-kicker">مساحة الدراسة</p><h1 id="heading">نظرة عامة</h1></div>
-    </div>
-    <div class="tools">
-      <button id="search" class="control" data-act="search" aria-label="البحث في المهام" data-icon="search"><span>ابحث عن مهمة...</span><kbd dir="ltr">Ctrl K</kbd></button>
-      <button id="notifs" data-act="alerts" aria-label="التنبيهات" title="التنبيهات" class="square control" data-icon="bell"></button>
-      <button id="add" data-act="new" class="primary" data-icon="plus"><span>إضافة مهمة</span></button>
-    </div>
-  </div>
-</header>
-<div class="layout">
- <section id="overview" aria-label="ملخص الفصل الدراسي" hidden></section>
- <div class="main-stack">
-  <main id="main" tabindex="-1"></main>
-  <div id="quickAccess" hidden></div>
- </div>
- <aside class="side" aria-label="التقويم والمواد">
-  <section id="quickTools" class="surface"></section>
-  <section id="upcoming" class="surface"></section>
-  <section id="courses" class="surface"></section>
-  <section id="mini" class="surface"></section>
-  <section id="progress" class="surface"></section>
- </aside>
- <footer id="workspace-footer">
-  <button data-act="pick" class="quiet datepick" id="today"></button>
-  <div class="head-pills">
-   <button data-act="cloudSync" id="desktopVerPill" class="ver-pill" dir="ltr" title="إصدار مسار — اضغط لمقارنة إصدار الويب">v4.0.0</button>
-  </div>
- </footer>
-</div>
-</div>
-<dialog id="modal" aria-labelledby="dialogTitle"></dialog>
-<div class="toast" id="toast" role="status" aria-live="polite"></div>
-<div id="celebrate" class="celebrate-badge" role="status" aria-live="polite" hidden></div>
+<div id="wall"></div>
+<header id="bar"></header>
+<main id="main" tabindex="-1"></main>
+<dialog id="overlay" aria-labelledby="dialogTitle"></dialog>
+<div role="status" aria-live="polite" id="toast"></div>
 </body>
 </html>

@@ -16,18 +16,21 @@ from test_qa_cloud_login_and_settings import _IsolatedServerMixin
 class TestDesktopDashboardKanbanStatic(unittest.TestCase):
     def test_index_html_has_new_sidebar_sections_and_celebrate_badge(self):
         html = (ROOT / "app" / "ui" / "index.html").read_text(encoding="utf-8")
+        # Approved redesign uses clean #wall, #bar, #main, #overlay, #toast shell;
+        # legacy sidebar shell is preserved at app/ui/legacy/index.html for /?legacy=1 fallback
         for token in (
-            'id="quickTools"',
-            'id="upcoming"',
-            'id="celebrate"',
-            'id="overview"',
-            'id="mini"',
-            'id="progress"',
-            'id="courses"',
-            'id="workspace-footer"',
-            'id="desktopVerPill"',
+            'id="wall"',
+            'id="bar"',
+            'id="main"',
+            'id="overlay"',
+            'id="toast"',
+            'src="masar-ui-core.js"',
+            'href="masar-redesign.css"',
         ):
             self.assertIn(token, html, f"Missing {token} in app/ui/index.html")
+        legacy_html = (ROOT / "app" / "ui" / "legacy" / "index.html").read_text(encoding="utf-8")
+        for token in ('id="quickTools"', 'id="upcoming"', 'id="celebrate"', 'id="overview"'):
+            self.assertIn(token, legacy_html, f"Missing {token} in app/ui/legacy/index.html")
 
     def test_app_js_has_timeline_kanban_quicktools_and_drag_drop(self):
         js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")

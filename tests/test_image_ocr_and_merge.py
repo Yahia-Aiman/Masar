@@ -268,7 +268,7 @@ class TestImageOcrIntegration(unittest.TestCase):
     def test_deploy_allowlist_sw_v18_and_version_json_synced(self):
         self.assertIn("image-ocr.js", fhd.ALLOWED_DEPLOY_FILES)
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("const CACHE_NAME = 'masar-pwa-v18';", sw)
+        self.assertIn("const CACHE_NAME = 'masar-pwa-v19';", sw)
         self.assertIn("'./image-ocr.js'", sw)
         self.assertIn("cdn.jsdelivr.net", sw)
 
