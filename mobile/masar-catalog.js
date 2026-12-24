@@ -20,6 +20,11 @@
     lastSyncAt: '',
     lastSyncMsg: '',
     adminSelectedCourseId: '',
+    localSources: [],
+    selectedLocalCourseIds: new Set(),
+    adminFilter: 'all', // 'all' | 'published' | 'draft'
+    pubIncludeMaterials: true,
+    pubIncludeSchedule: true,
     busyAction: false,
     previewObjectUrl: '',
     // Admin auth state held strictly in memory (never persisted to localStorage/sessionStorage)
@@ -1277,6 +1282,8 @@
         unlocked: true,
       };
       showToast(mode === 'setup' ? 'تم تعيين كلمة مرور الأدمن وتفعيل لوحة الإدارة ✓' : 'تم تسجيل دخول الأدمن بنجاح ✓');
+      await loadCatalog(true);
+      await fetchLocalSources();
     } catch {
       state.adminError = 'تعذر الاتصال بالخادم';
     } finally {
@@ -1405,9 +1412,113 @@
     }
   }
 
+  async function fetchLocalSources() {
+    if (!state.adminStatus.unlocked || isMobileApp()) return;
+    try {
+      const resp = await fetch('/api/catalog/local-sources', {
+        cache: 'no-cache',
+        headers: apiHeaders(),
+      });
+      if (!resp.ok) return;
+      const data = await resp.json().catch(() => ({}));
+      if (data && Array.isArray(data.courses)) {
+        state.localSources = data.courses;
+      }
+    } catch {}
+  }
+
+  async function handlePublishFromLocal(publishedFlag) {
+    const ids = Array.from(state.selectedLocalCourseIds);
+    if (!ids.length) {
+      showToast('اختر مادة واحدة على الأقل من موادك أولاً');
+      return;
+    }
+    state.busyAction = true;
+    renderDialog();
+    try {
+      const resp = await fetch('/api/catalog/publish-from-local', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          courseIds: ids,
+          includeMaterials: Boolean(state.pubIncludeMaterials),
+          includeSchedule: Boolean(state.pubIncludeSchedule),
+          published: Boolean(publishedFlag),
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 401 || resp.status === 403) {
+        state.adminToken = '';
+        state.adminStatus.unlocked = false;
+        state.adminError = data.error || 'انتهت جلسة الأدمن — سجّل الدخول مجدداً.';
+        return;
+      }
+      if (!resp.ok) {
+        showToast(data.error || 'تعذر نشر المواد المحددة');
+        return;
+      }
+      const st = data.stats || {};
+      state.selectedLocalCourseIds.clear();
+      await loadCatalog(true);
+      await fetchLocalSources();
+      window.dispatchEvent(new CustomEvent('masar:catalog-synced', { detail: { publishedFromLocal: true } }));
+      showToast(
+        publishedFlag
+          ? `تم النشر لأصحابك ✓ (+${st.coursesCreated || 0} مواد، +${st.lecturesAdded || 0} محاضرات، +${st.scheduleAdded || 0} مواعيد)`
+          : `تم الحفظ في الداتابيز فقط ✓ (+${st.coursesCreated || 0} مواد، +${st.lecturesAdded || 0} محاضرات، +${st.scheduleAdded || 0} مواعيد)`
+      );
+    } catch {
+      showToast('تعذر الاتصال بالخادم');
+    } finally {
+      state.busyAction = false;
+      renderDialog();
+    }
+  }
+
+  async function handleToggleCourseVisibility(courseId, nextPublished) {
+    if (!courseId) return;
+    state.busyAction = true;
+    renderDialog();
+    try {
+      const resp = await fetch(`/api/catalog/courses/${encodeURIComponent(courseId)}/visibility`, {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({ published: Boolean(nextPublished) }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 401 || resp.status === 403) {
+        state.adminToken = '';
+        state.adminStatus.unlocked = false;
+        state.adminError = data.error || 'انتهت جلسة الأدمن — سجّل الدخول مجدداً.';
+        return;
+      }
+      if (!resp.ok) {
+        showToast(data.error || 'تعذر تعديل حالة المادة');
+        return;
+      }
+      await loadCatalog(true);
+      await fetchLocalSources();
+      showToast(nextPublished ? 'تم نشر المادة لأصحابك ✓' : 'تم إخفاء المادة — محفوظة في الداتابيز فقط');
+    } catch {
+      showToast('تعذر الاتصال بالخادم');
+    } finally {
+      state.busyAction = false;
+      renderDialog();
+    }
+  }
+
+  async function handleQuickToggleMine(courseId) {
+    if (!courseId) return;
+    if (state.enrolledIds.has(courseId)) state.enrolledIds.delete(courseId);
+    else state.enrolledIds.add(courseId);
+    await saveEnrollmentAndSync();
+  }
+
   function renderPickerTab() {
     const q = state.search.trim().toLowerCase();
+    const isAdmin = Boolean(state.adminStatus.unlocked);
     const courses = (state.catalog.courses || []).filter((c) => {
+      if (!isAdmin && c.published === false) return false;
       if (!q) return true;
       return (
         String(c.name || '').toLowerCase().includes(q) ||
@@ -1432,6 +1543,7 @@
             <div class="mc-card-top">
               <div>
                 <span class="mc-code">${esc(c.code || 'COURSE')}</span>
+                ${c.published === false ? '<span class="mc-stat" style="margin-inline-start:6px;background:rgba(245,158,11,.18);color:#fbbf24;">مخفي عن أصحابك</span>' : ''}
                 <h4 class="mc-cname">${esc(c.name)}</h4>
               </div>
               <label class="mc-check-lbl">
@@ -1558,8 +1670,8 @@
           </p>
           ${state.adminError ? `<div class="mc-err-msg">${esc(state.adminError)}</div>` : ''}
           <div class="mc-field">
-            <label for="mcAdminPassInput">${isSetup ? 'اختر كلمة مرور الأدمن (4 أحرف على الأقل)' : 'كلمة مرور الأدمن'}</label>
-            <input id="mcAdminPassInput" class="mc-input" type="password" name="passcode" required minlength="4" autocomplete="current-password" placeholder="••••••••">
+            <label for="mcAdminPassInput">${isSetup ? 'اختر كلمة مرور الأدمن (8 أحرف على الأقل)' : 'كلمة مرور الأدمن'}</label>
+            <input id="mcAdminPassInput" class="mc-input" type="password" name="passcode" required minlength="${isSetup ? 8 : 4}" autocomplete="current-password" placeholder="••••••••">
           </div>
           <button type="submit" class="mc-btn primary" ${state.busyAction ? 'disabled' : ''}>
             ${state.busyAction ? 'جارٍ التحقق...' : (isSetup ? 'حفظ كلمة المرور وتفعيل الإدارة' : 'فتح وضع الأدمن')}
@@ -1569,41 +1681,143 @@
     }
 
     const courses = state.catalog.courses || [];
+    const pubCount = courses.filter((c) => c.published !== false).length;
+    const draftCount = courses.length - pubCount;
+    const filteredCourses = courses.filter((c) => {
+      if (state.adminFilter === 'published') return c.published !== false;
+      if (state.adminFilter === 'draft') return c.published === false;
+      return true;
+    });
     const selectedId = state.adminSelectedCourseId || courses[0]?.id || '';
     const courseOptions = courses
       .map((c) => `<option value="${esc(c.id)}" ${c.id === selectedId ? 'selected' : ''}>${esc(c.code)} — ${esc(c.name)} (v${c.version || 1})</option>`)
       .join('');
 
-    const existingList = courses
-      .map(
-        (c) => `
-      <div class="mc-file-row">
-        <div class="mc-file-info">
-          <div class="mc-file-name">${esc(c.code)} — ${esc(c.name)}</div>
-          <div class="mc-file-sub">
-            الإصدار v${c.version || 1} • ${(c.lectures || []).length} محاضرات • ${(c.lectures || []).reduce((a, l) => a + (l.files || []).length, 0)} ملفات PDF • ${(c.schedule || []).length} مواعيد
-          </div>
-        </div>
-        <div class="mc-row-actions">
-          <button type="button" class="mc-btn danger" data-admin-del="${esc(c.id)}" ${state.busyAction ? 'disabled' : ''}>حذف</button>
-        </div>
-      </div>
-    `
-      )
-      .join('');
+    const localSourcesHtml = !isMobileApp()
+      ? (() => {
+          const ls = state.localSources || [];
+          const selCount = state.selectedLocalCourseIds.size;
+          const rows = ls.length
+            ? ls.map((sc) => {
+                const checked = state.selectedLocalCourseIds.has(sc.id);
+                const statusTag = sc.alreadyInCatalog
+                  ? (sc.catalogPublished
+                      ? '<span class="mc-stat" style="background:rgba(16,185,129,.18);color:#34d399;">منشورة لأصحابك</span>'
+                      : '<span class="mc-stat" style="background:rgba(245,158,11,.18);color:#fbbf24;">في الداتابيز فقط</span>')
+                  : '<span class="mc-stat">غير منشورة بعد</span>';
+                return `
+                  <label class="mc-file-row" style="cursor:pointer;">
+                    <div class="mc-row-actions" style="flex:1;min-width:0;">
+                      <input type="checkbox" data-local-src-toggle="${esc(sc.id)}" ${checked ? 'checked' : ''}>
+                      <div class="mc-file-info">
+                        <div class="mc-file-name">${esc(sc.code ? sc.code + ' — ' : '')}${esc(sc.name)}</div>
+                        <div class="mc-file-sub">${sc.materialsCount || 0} محتوى • ${sc.pdfsCount || 0} PDF • ${sc.scheduleCount || 0} مواعيد</div>
+                      </div>
+                    </div>
+                    ${statusTag}
+                  </label>
+                `;
+              }).join('')
+            : '<div class="mc-meta">لا توجد مواد محلية في مخططك بعد — اسحبها من إضافة Teams أو أضفها داخل مسار لتظهر هنا بنقرة واحدة.</div>';
+
+          return `
+            <div class="mc-section">
+              <div class="mc-toolbar">
+                <h4>نشر من موادي الحالية (بدون كتابة يدوية)</h4>
+                <div class="mc-row-actions">
+                  <button type="button" class="mc-btn" data-action="local-select-all">تحديد الكل</button>
+                  <button type="button" class="mc-btn" data-action="local-select-none">إلغاء الكل</button>
+                </div>
+              </div>
+              <div class="mc-row-actions" style="margin-bottom:10px;flex-wrap:wrap;">
+                <label class="mc-check-lbl">
+                  <input type="checkbox" id="mcPubIncMaterials" ${state.pubIncludeMaterials ? 'checked' : ''}>
+                  <span>المحاضرات وملفات PDF</span>
+                </label>
+                <label class="mc-check-lbl">
+                  <input type="checkbox" id="mcPubIncSchedule" ${state.pubIncludeSchedule ? 'checked' : ''}>
+                  <span>الامتحانات والمواعيد</span>
+                </label>
+              </div>
+              ${rows}
+              <div class="mc-toolbar" style="margin-top:10px;">
+                <span class="mc-meta">اختار المواد التي تريد تجميعها في الداتابيز أو نشرها لأصحابك مباشرةً.</span>
+                <div class="mc-row-actions">
+                  <button type="button" class="mc-btn" data-action="publish-local-draft" ${state.busyAction || !selCount ? 'disabled' : ''}>
+                    حفظ في الداتابيز فقط (${selCount})
+                  </button>
+                  <button type="button" class="mc-btn success" data-action="publish-local-live" ${state.busyAction || !selCount ? 'disabled' : ''}>
+                    نشر لأصحابي (${selCount})
+                  </button>
+                </div>
+              </div>
+            </div>
+          `;
+        })()
+      : '';
+
+    const existingList = filteredCourses.length
+      ? filteredCourses
+          .map((c) => {
+            const isPub = c.published !== false;
+            const isMine = state.enrolledIds.has(c.id);
+            return `
+              <div class="mc-file-row" style="flex-wrap:wrap;gap:8px;">
+                <div class="mc-file-info">
+                  <div class="mc-file-name">
+                    ${esc(c.code)} — ${esc(c.name)}
+                    <span class="mc-stat" style="margin-inline-start:6px;background:${isPub ? 'rgba(16,185,129,.18)' : 'rgba(245,158,11,.18)'};color:${isPub ? '#34d399' : '#fbbf24'};">
+                      ${isPub ? 'منشورة لأصحابك' : 'في الداتابيز فقط'}
+                    </span>
+                    ${isMine ? '<span class="mc-stat" style="margin-inline-start:4px;background:rgba(119,81,206,.24);color:#c4b5fd;">عندي ✓</span>' : ''}
+                  </div>
+                  <div class="mc-file-sub">
+                    الإصدار v${c.version || 1} • ${(c.lectures || []).length} محاضرات • ${(c.lectures || []).reduce((a, l) => a + (l.files || []).length, 0)} ملفات PDF • ${(c.schedule || []).length} مواعيد
+                  </div>
+                </div>
+                <div class="mc-row-actions">
+                  <button type="button" class="mc-btn ${isMine ? 'primary' : ''}" data-admin-toggle-mine="${esc(c.id)}" ${state.busyAction ? 'disabled' : ''}>
+                    ${isMine ? 'عندي ✓' : '+ أضف عندي'}
+                  </button>
+                  <button type="button" class="mc-btn ${isPub ? '' : 'success'}" data-admin-toggle-vis="${esc(c.id)}" data-next-pub="${isPub ? '0' : '1'}" ${state.busyAction ? 'disabled' : ''}>
+                    ${isPub ? 'إخفاء عن أصحابي' : 'نشر لأصحابي'}
+                  </button>
+                  <button type="button" class="mc-btn danger" data-admin-del="${esc(c.id)}" ${state.busyAction ? 'disabled' : ''}>حذف</button>
+                </div>
+              </div>
+            `;
+          })
+          .join('')
+      : '<div class="mc-meta">لا توجد مواد في هذا القسم حالياً.</div>';
 
     return `
       <div class="mc-status-bar">
-        <span>وضع الأدمن مفعّل (v${state.catalog.version || 1}) — أي تحديث ينعكس تلقائياً عند الطلاب المشتركين في المادة.</span>
+        <span>وضع الأدمن مفعّل (v${state.catalog.version || 1}) — تحكّم كامل فيما يظهر «عندي» وما يظهر «لأصحابي».</span>
         <button type="button" class="mc-btn" data-action="admin-lock">قفل الأدمن</button>
       </div>
 
-      <form class="mc-section" id="mcAdminMaterialForm">
-        <h4>إضافة محاضرة (مع PDF أو رابط Cloudflare R2 / Storage) أو موعد امتحان</h4>
-        <div class="mc-form-grid">
-          <div class="mc-field">
-            <label>المادة</label>
-            <select class="mc-select" name="courseId">${courseOptions}</select>
+      ${localSourcesHtml}
+
+      <div class="mc-section">
+        <div class="mc-toolbar">
+          <h4>كل المواد في الداتابيز (${courses.length}) — عندي / لأصحابي</h4>
+          <div class="mc-row-actions">
+            <button type="button" class="mc-btn ${state.adminFilter === 'all' ? 'primary' : ''}" data-admin-filter="all">الكل (${courses.length})</button>
+            <button type="button" class="mc-btn ${state.adminFilter === 'published' ? 'primary' : ''}" data-admin-filter="published">منشور لأصحابي (${pubCount})</button>
+            <button type="button" class="mc-btn ${state.adminFilter === 'draft' ? 'primary' : ''}" data-admin-filter="draft">في الداتابيز فقط (${draftCount})</button>
+          </div>
+        </div>
+        ${existingList}
+      </div>
+
+      <details class="mc-section">
+        <summary style="cursor:pointer;font-weight:700;padding:4px 0;">إضافة يدوية (مادة / محاضرة / موعد)</summary>
+        <form id="mcAdminMaterialForm" style="margin-top:12px;">
+          <h4>إضافة محاضرة (مع PDF أو رابط خارجي) أو موعد امتحان</h4>
+          <div class="mc-form-grid">
+            <div class="mc-field">
+              <label>المادة</label>
+              <select class="mc-select" name="courseId">${courseOptions}</select>
           </div>
           <div class="mc-field">
             <label>النوع</label>
@@ -1677,11 +1891,7 @@
           <button type="submit" class="mc-btn success" ${state.busyAction ? 'disabled' : ''}>إضافة المادة للكتالوج</button>
         </div>
       </form>
-
-      <div class="mc-section">
-        <h4>المواد المنشورة حالياً (${courses.length})</h4>
-        ${existingList}
-      </div>
+      </details>
     `;
   }
 
@@ -1836,6 +2046,45 @@
     dlg.querySelectorAll('[data-admin-del]').forEach((b) =>
       b.addEventListener('click', () => handleAdminDeleteCourse(b.getAttribute('data-admin-del')))
     );
+    dlg.querySelectorAll('[data-local-src-toggle]').forEach((cb) =>
+      cb.addEventListener('change', () => {
+        const cid = cb.getAttribute('data-local-src-toggle');
+        if (!cid) return;
+        if (cb.checked) state.selectedLocalCourseIds.add(cid);
+        else state.selectedLocalCourseIds.delete(cid);
+        renderDialog();
+      })
+    );
+    dlg.querySelector('[data-action="local-select-all"]')?.addEventListener('click', () => {
+      state.selectedLocalCourseIds = new Set((state.localSources || []).map((c) => c.id));
+      renderDialog();
+    });
+    dlg.querySelector('[data-action="local-select-none"]')?.addEventListener('click', () => {
+      state.selectedLocalCourseIds.clear();
+      renderDialog();
+    });
+    dlg.querySelector('#mcPubIncMaterials')?.addEventListener('change', (e) => {
+      state.pubIncludeMaterials = Boolean(e.target.checked);
+    });
+    dlg.querySelector('#mcPubIncSchedule')?.addEventListener('change', (e) => {
+      state.pubIncludeSchedule = Boolean(e.target.checked);
+    });
+    dlg.querySelector('[data-action="publish-local-live"]')?.addEventListener('click', () => handlePublishFromLocal(true));
+    dlg.querySelector('[data-action="publish-local-draft"]')?.addEventListener('click', () => handlePublishFromLocal(false));
+    dlg.querySelectorAll('[data-admin-filter]').forEach((b) =>
+      b.addEventListener('click', () => {
+        state.adminFilter = b.getAttribute('data-admin-filter') || 'all';
+        renderDialog();
+      })
+    );
+    dlg.querySelectorAll('[data-admin-toggle-vis]').forEach((b) =>
+      b.addEventListener('click', () =>
+        handleToggleCourseVisibility(b.getAttribute('data-admin-toggle-vis'), b.getAttribute('data-next-pub') === '1')
+      )
+    );
+    dlg.querySelectorAll('[data-admin-toggle-mine]').forEach((b) =>
+      b.addEventListener('click', () => handleQuickToggleMine(b.getAttribute('data-admin-toggle-mine')))
+    );
     dlg.querySelector('[data-action="reload-app"]')?.addEventListener('click', () => location.reload());
   }
 
@@ -1845,6 +2094,9 @@
     renderDialog();
     if (!dlg.open) dlg.showModal();
     await loadCatalog(false);
+    if (state.adminStatus.unlocked) {
+      await fetchLocalSources();
+    }
     renderDialog();
   }
 

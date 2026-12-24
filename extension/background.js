@@ -16,6 +16,8 @@ async function getConfig() {
     'autoSync',
     'confirmedCourses',
     'excludedCourses',
+    'catalogCourses',
+    'catalogPublishMode',
     'sentHashes',
     'sentExtIds',
     'pdfQueueStats',
@@ -36,6 +38,8 @@ async function getConfig() {
     autoSync: stored.autoSync !== undefined ? stored.autoSync : true,
     confirmedCourses: Array.isArray(stored.confirmedCourses) ? stored.confirmedCourses : [],
     excludedCourses: Array.isArray(stored.excludedCourses) ? stored.excludedCourses : [],
+    catalogCourses: Array.isArray(stored.catalogCourses) ? stored.catalogCourses : undefined,
+    catalogPublishMode: stored.catalogPublishMode === 'draft' ? 'draft' : 'published',
     sentHashes: Array.isArray(stored.sentHashes) ? stored.sentHashes : [],
     sentExtIds: stored.sentExtIds && typeof stored.sentExtIds === 'object' ? stored.sentExtIds : {},
     pdfQueueStats: stored.pdfQueueStats || { downloaded: 0, skipped: 0, failed: 0, pending: 0, failedNames: [] },
@@ -870,6 +874,7 @@ async function publishCoursesChunkedToCatalog(rawCourses, sourceTabId, { diffOnl
         method: 'POST',
         headers,
         body: JSON.stringify({
+          defaultPublished: cfg.catalogPublishMode !== 'draft',
           courses: [{
             name: String(c.name || '').trim(),
             teamsChannel: String(c.teamsChannel || c.name || '').trim(),
@@ -1239,11 +1244,16 @@ const SweepRunner = {
 
   async start(kind, tabId) {
     if (this.state.running) return { ok: false, error: 'توجد عملية مسح جارية بالفعل.' };
-    const st = await chrome.storage.local.get(['confirmedCourses', 'excludedCourses']);
+    const st = await chrome.storage.local.get(['confirmedCourses', 'excludedCourses', 'catalogCourses']);
     const excl = new Set((st.excludedCourses || []).map(normCourse).filter(Boolean));
     const confirmed = (Array.isArray(st.confirmedCourses) ? st.confirmedCourses : []).filter((c) => !excl.has(normCourse(c)));
-    if (kind !== 'publish_catalog_open' && !confirmed.length) {
-      return { ok: false, error: 'فعّل مادة واحدة على الأقل من الخطوة 1 أولاً.' };
+    const catalogTargets = Array.isArray(st.catalogCourses) ? st.catalogCourses : confirmed;
+    const isCatalogBatch = kind === 'preview_catalog_diff' || kind === 'publish_catalog_all';
+    if (isCatalogBatch && !catalogTargets.length) {
+      return { ok: false, error: 'فعّل مادة واحدة على الأقل في خانة «للكتالوج» من الخطوة 1 أولاً.' };
+    }
+    if (!isCatalogBatch && kind !== 'publish_catalog_open' && !confirmed.length) {
+      return { ok: false, error: 'فعّل مادة واحدة على الأقل في خانة «عندي» من الخطوة 1 أولاً.' };
     }
 
     this.stopRequested = false;
@@ -1271,7 +1281,7 @@ const SweepRunner = {
         } else if (kind === 'preview_catalog_diff') {
           const cfg = await getConfig();
           const targetBase = (cfg.catalogUrl || cfg.appUrl || 'http://127.0.0.1:47821').replace(/\/+$/, '');
-          const r = await this.runSweepShared(tabId, confirmed, { collectOnly: true });
+          const r = await this.runSweepShared(tabId, catalogTargets, { collectOnly: true });
           await this.updateState({ pct: 88, label: 'مقارنة الملفات المسحوبة مع الكتالوج الحالي...' });
           const remoteCourses = isAllowedCatalogUrl(targetBase) ? await fetchRemoteCatalogCourses(targetBase, cfg) : [];
           const diff = computeCatalogDiffLocal(r.collectedCourses, remoteCourses);
@@ -1325,7 +1335,7 @@ const SweepRunner = {
             }
           }
         } else if (kind === 'publish_catalog_all') {
-          const r = await this.runSweepShared(tabId, confirmed, { collectOnly: true });
+          const r = await this.runSweepShared(tabId, catalogTargets, { collectOnly: true });
           if (!r.collectedCourses.length) {
             await this.updateState({ running: false, pct: 0, statusText: 'لم تُرصد ملفات للنشر في الكتالوج.', statusKind: 'err' });
           } else {

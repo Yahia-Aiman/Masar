@@ -235,6 +235,7 @@ def normalize_catalog(raw) -> dict:
             "teamsChannel": str(rc.get("teamsChannel") or "").strip()[:120],
             "whatsappGroup": str(rc.get("whatsappGroup") or "").strip()[:120],
             "scheduleSummary": str(rc.get("scheduleSummary") or "").strip()[:240],
+            "published": bool(rc.get("published", True)),
             "version": c_ver,
             "updatedAt": str(rc.get("updatedAt") or now_iso).strip()[:60],
             "lectures": lectures,
@@ -596,7 +597,11 @@ def _match_catalog_course(courses: list, raw_name: str, code: str):
     return None
 
 
-def import_extension_courses_to_catalog(catalog: dict, incoming_courses: list) -> dict:
+def import_extension_courses_to_catalog(
+    catalog: dict,
+    incoming_courses: list,
+    default_published: bool = True,
+) -> dict:
     """
     Idempotently imports courses/lectures/files pulled by the browser extension into catalog.
     Mutates catalog in place and bumps version only on change.
@@ -641,6 +646,7 @@ def import_extension_courses_to_catalog(catalog: dict, incoming_courses: list) -
                 "teamsChannel": str(raw_course.get("teamsChannel") or raw_name).strip()[:120],
                 "whatsappGroup": "",
                 "scheduleSummary": "",
+                "published": bool(default_published),
                 "version": 1,
                 "updatedAt": now_iso,
                 "lectures": [],
@@ -727,6 +733,261 @@ def import_extension_courses_to_catalog(catalog: dict, incoming_courses: list) -
         "coursesUpdated": courses_updated,
         "lecturesAdded": lectures_added,
         "pdfsAdded": pdfs_added,
+        "catalogVersion": int(catalog.get("version") or 1),
+    }
+
+
+def _match_catalog_for_user_course(courses: list, user_course: dict):
+    cat_id = str(user_course.get("catalogCourseId") or "").strip()
+    if cat_id:
+        found = next((c for c in courses if c.get("id") == cat_id), None)
+        if found is not None:
+            return found
+    return _match_catalog_course(courses, user_course.get("name") or "", user_course.get("code") or "")
+
+
+def _attachment_to_catalog_file(att: dict, now_iso: str):
+    if not isinstance(att, dict):
+        return None
+    name = str(att.get("name") or "").strip()[:160]
+    if not name:
+        return None
+    local_fid = str(att.get("localFileId") or "").strip()
+    candidate_url = f"/api/files/{local_fid}" if local_fid else str(att.get("originalUrl") or "")
+    safe_u = _sanitize_url(candidate_url) or _sanitize_url(att.get("originalUrl"))
+    if not safe_u:
+        return None
+    default_mime = "application/pdf" if name.lower().endswith(".pdf") else "application/octet-stream"
+    return {
+        "id": _safe_id("cat_pdf"),
+        "name": name,
+        "url": safe_u,
+        "mimeType": str(att.get("mimeType") or default_mime).strip()[:100],
+        "sizeBytes": max(0, int(att.get("sizeBytes") or 0)) if _is_finite_num(att.get("sizeBytes")) else 0,
+        "addedAt": now_iso,
+    }
+
+
+def summarize_local_courses_for_catalog(db: dict) -> list:
+    """Summarizes user's local courses so Admin can publish them in one click."""
+    catalog_courses = ((db or {}).get("catalog") or {}).get("courses") or []
+    tasks = (db or {}).get("tasks") or []
+    out = []
+    for uc in (db or {}).get("courses") or []:
+        if not isinstance(uc, dict) or not uc.get("id"):
+            continue
+        uid = str(uc["id"])
+        c_tasks = [t for t in tasks if isinstance(t, dict) and str(t.get("courseId") or "") == uid]
+        mat_count = 0
+        pdf_count = 0
+        sched_count = 0
+        for t in c_tasks:
+            t_type = str(t.get("type") or "").lower()
+            atts = t.get("attachments") if isinstance(t.get("attachments"), list) else []
+            if t_type == "material" or atts:
+                mat_count += 1
+                pdf_count += sum(
+                    1 for a in atts
+                    if isinstance(a, dict) and str(a.get("name") or "").lower().endswith(".pdf")
+                )
+            if t_type in ALLOWED_SCHEDULE_TYPES:
+                sched_count += 1
+        matched = _match_catalog_for_user_course(catalog_courses, uc)
+        out.append({
+            "id": uid,
+            "semesterId": str(uc.get("semesterId") or ""),
+            "code": str(uc.get("code") or ""),
+            "name": str(uc.get("name") or ""),
+            "color": _sanitize_hex_color(uc.get("color"), "#7751ce"),
+            "materialsCount": mat_count,
+            "pdfsCount": pdf_count,
+            "scheduleCount": sched_count,
+            "alreadyInCatalog": matched is not None,
+            "catalogCourseId": str(matched.get("id") or "") if matched else "",
+            "catalogPublished": bool(matched.get("published", True)) if matched else False,
+        })
+    return out
+
+
+def publish_local_courses_to_catalog(
+    db: dict,
+    course_ids: list,
+    include_materials: bool = True,
+    include_schedule: bool = True,
+    published: bool = True,
+    task_ids: list = None,
+) -> dict:
+    """
+    Publishes selected local user courses (with optional materials/PDFs & schedule items)
+    into the central catalog idempotently. Never mutates user's personal progress.
+    """
+    now_iso = _iso_now()
+    catalog = db.setdefault("catalog", default_catalog())
+    cat_courses = catalog.setdefault("courses", [])
+    user_courses = db.get("courses") or []
+    all_tasks = db.get("tasks") or []
+    wanted_course_ids = {str(x or "").strip() for x in (course_ids or []) if str(x or "").strip()}
+    wanted_task_ids = (
+        {str(x or "").strip() for x in task_ids if str(x or "").strip()}
+        if isinstance(task_ids, list) and len(task_ids) > 0
+        else None
+    )
+
+    courses_created = 0
+    courses_updated = 0
+    lectures_added = 0
+    pdfs_added = 0
+    schedule_added = 0
+    catalog_mutated = False
+
+    for uc in user_courses:
+        if not isinstance(uc, dict):
+            continue
+        uid = str(uc.get("id") or "")
+        if uid not in wanted_course_ids:
+            continue
+        target = _match_catalog_for_user_course(cat_courses, uc)
+        created_now = False
+        changed = False
+        if target is None:
+            idx = len(cat_courses)
+            code = str(uc.get("code") or "").strip().upper()[:24]
+            clean_slug = re.sub(r"[^a-z0-9]+", "", code.lower())
+            cid = f"cat_{clean_slug}_{secrets.token_hex(2)}" if clean_slug else _safe_id("cat")
+            target = {
+                "id": cid,
+                "code": code or f"CRS{100 + idx}",
+                "name": str(uc.get("name") or "").strip()[:120],
+                "instructor": "",
+                "department": "نُشر من موادي",
+                "color": _sanitize_hex_color(uc.get("color"), COURSE_COLORS[idx % len(COURSE_COLORS)]),
+                "icon": str(uc.get("icon") or COURSE_ICONS[idx % len(COURSE_ICONS)]).strip()[:40],
+                "teamsChannel": str(uc.get("teamsChannel") or "").strip()[:120],
+                "whatsappGroup": str(uc.get("whatsappGroup") or "").strip()[:120],
+                "scheduleSummary": "",
+                "published": bool(published),
+                "version": 1,
+                "updatedAt": now_iso,
+                "lectures": [],
+                "schedule": [],
+            }
+            cat_courses.append(target)
+            courses_created += 1
+            created_now = True
+            changed = True
+        elif bool(target.get("published", True)) != bool(published):
+            target["published"] = bool(published)
+            changed = True
+
+        uc["catalogCourseId"] = target["id"]
+        target_lecs = target.setdefault("lectures", [])
+        target_sched = target.setdefault("schedule", [])
+
+        for t in all_tasks:
+            if not isinstance(t, dict) or str(t.get("courseId") or "") != uid:
+                continue
+            tid = str(t.get("id") or "")
+            if wanted_task_ids is not None and tid not in wanted_task_ids:
+                continue
+            t_type = str(t.get("type") or "").lower()
+            title = str(t.get("title") or "").strip()[:200]
+            if not title:
+                continue
+            atts = t.get("attachments") if isinstance(t.get("attachments"), list) else []
+
+            if include_materials and (t_type == "material" or atts):
+                cat_files = [
+                    cf for cf in (_attachment_to_catalog_file(a, now_iso) for a in atts[:12])
+                    if cf is not None
+                ]
+                existing_lec = next(
+                    (l for l in target_lecs if _norm_text(l.get("title")) == _norm_text(title)),
+                    None,
+                )
+                if existing_lec is not None:
+                    lec_files = existing_lec.setdefault("files", [])
+                    seen_f = {f.get("url") or _norm_text(f.get("name")) for f in lec_files}
+                    lec_changed = False
+                    for cf in cat_files:
+                        fkey = cf.get("url") or _norm_text(cf.get("name"))
+                        if fkey not in seen_f:
+                            lec_files.append(cf)
+                            seen_f.add(fkey)
+                            pdfs_added += 1
+                            lec_changed = True
+                            changed = True
+                    if lec_changed:
+                        existing_lec["updatedAt"] = now_iso
+                else:
+                    target_lecs.append({
+                        "id": _safe_id("cat_lec"),
+                        "number": len(target_lecs) + 1,
+                        "title": title,
+                        "notes": str(t.get("notes") or "").strip()[:2000],
+                        "files": cat_files,
+                        "updatedAt": now_iso,
+                    })
+                    lectures_added += 1
+                    pdfs_added += len(cat_files)
+                    changed = True
+
+            if include_schedule and t_type in ALLOWED_SCHEDULE_TYPES:
+                cat_item_id = str(t.get("catalogItemId") or "").strip()
+                existing_s = next(
+                    (
+                        s for s in target_sched
+                        if (cat_item_id and s.get("id") == cat_item_id)
+                        or (s.get("type") == t_type and _norm_text(s.get("title")) == _norm_text(title))
+                    ),
+                    None,
+                )
+                new_due = str(t.get("dueAt") or "").strip()[:60]
+                new_loc = str(t.get("location") or "").strip()[:200]
+                new_notes = str(t.get("notes") or "").strip()[:2000]
+                if existing_s is not None:
+                    if new_due and new_due != str(existing_s.get("dueAt") or ""):
+                        existing_s["dueAt"] = new_due
+                        existing_s["updatedAt"] = now_iso
+                        changed = True
+                    if new_loc and new_loc != str(existing_s.get("location") or ""):
+                        existing_s["location"] = new_loc
+                        existing_s["updatedAt"] = now_iso
+                        changed = True
+                else:
+                    prio = str(t.get("priority") or "").lower()
+                    if prio not in ALLOWED_PRIORITIES:
+                        prio = "high" if t_type == "exam" else "medium"
+                    target_sched.append({
+                        "id": _safe_id("cat_sch"),
+                        "title": title,
+                        "type": t_type,
+                        "dueAt": new_due,
+                        "location": new_loc,
+                        "notes": new_notes,
+                        "priority": prio,
+                        "updatedAt": now_iso,
+                    })
+                    schedule_added += 1
+                    changed = True
+
+        if changed:
+            if not created_now:
+                target["version"] = int(target.get("version") or 1) + 1
+                courses_updated += 1
+            target["updatedAt"] = now_iso
+            catalog_mutated = True
+        uc["catalogVersion"] = int(target.get("version") or 1)
+
+    if catalog_mutated:
+        catalog["version"] = int(catalog.get("version") or 1) + 1
+        catalog["updatedAt"] = now_iso
+
+    return {
+        "coursesCreated": courses_created,
+        "coursesUpdated": courses_updated,
+        "lecturesAdded": lectures_added,
+        "pdfsAdded": pdfs_added,
+        "scheduleAdded": schedule_added,
         "catalogVersion": int(catalog.get("version") or 1),
     }
 

@@ -110,6 +110,11 @@
       font-size:11.6px; border-bottom:1px solid #181c28;
     }
     .item:last-child { border-bottom:0; }
+    .item-toggles { display:flex; align-items:center; gap:5px; flex-shrink:0; }
+    .mini-tgl { display:inline-flex; align-items:center; gap:3px; padding:2px 6px; border-radius:999px; border:1px solid #2f3548; background:#141925; font-size:9.8px; color:var(--sub); cursor:pointer; white-space:nowrap; flex:0 0 auto !important; }
+    .mini-tgl.on-mine { border-color:#4b57b5; background:rgba(104,116,238,.18); color:#c7ceff; }
+    .mini-tgl.on-cat { border-color:#1e7a5a; background:rgba(89,218,186,.16); color:#7ef0d2; }
+    .mini-tgl input { margin:0; width:11px; height:11px; }
     .item label {
       display:flex; align-items:center; gap:7px; flex:1; min-width:0; cursor:pointer;
     }
@@ -213,17 +218,19 @@
       <div class="step-title"><span class="num">1</span>إدارة مواد السحب</div>
       <span id="courseBadge" class="pill">0 مفعّلة</span>
     </div>
-    <p class="desc">تحكّم في المواد في أي وقت: ألغِ التحديد لاستبعاد مادة من السحب، أو أضف/احذف براحتك.</p>
+    <p class="desc">تقدر تحدد كل مادة بشكل مستقل: <strong>عندي</strong> (لمخططك الشخصي) و/أو <strong>للكتالوج</strong> (تتجمع في الداتابيز لأصحابك حتى لو مش عاوزها عندك).</p>
     <div class="btn-row">
       <button id="manageCoursesBtn" class="btn-outline">تعديل / استبعاد المواد</button>
       <button id="scanCoursesBtn" class="btn-soft">اكتشاف من Teams</button>
     </div>
     <div id="confirmPanel" class="checklist-box">
       <div class="step-head" style="margin-bottom:4px;">
-        <span id="courseCountHint" style="font-size:11px; color:var(--accent);">مفعّلة: 0 · مستبعدة: 0</span>
-        <div>
-          <button id="selectAllBtn" type="button" class="btn-link">الكل</button>
-          <button id="selectNoneBtn" type="button" class="btn-link">لا شيء</button>
+        <span id="courseCountHint" style="font-size:10.8px; color:var(--accent);">عندي: 0 · للكتالوج: 0</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button id="selectAllBtn" type="button" class="btn-link">الكل عندي</button>
+          <button id="selectNoneBtn" type="button" class="btn-link">لا شيء عندي</button>
+          <button id="selectAllCatalogBtn" type="button" class="btn-link" style="color:var(--good);">الكل للكتالوج</button>
+          <button id="selectNoneCatalogBtn" type="button" class="btn-link" style="color:var(--sub);">إخلاء الكتالوج</button>
         </div>
       </div>
       <div id="courseList" class="list"></div>
@@ -271,6 +278,10 @@
       <span class="pill good">Diff + مجزّأ</span>
     </div>
     <p class="desc">يقارن مع الكتالوج الحالي ويرفع المحاضرات والـ PDF الجديدة فقط على دفعات آمنة (مادة بمادة).</p>
+    <label class="switch" style="margin:2px 0 8px;font-size:10.8px;">
+      <input id="catalogDraftOnly" type="checkbox" />
+      <span>حفظ في الداتابيز فقط (مسودة — تختار لاحقاً من التطبيق إيه يتنشر لأصحابك)</span>
+    </label>
     <div class="btn-row tri">
       <button id="previewDiffCatalogBtn" class="btn-soft" title="فحص المواد وعرض الجديد فقط قبل الرفع">معاينة الجديد</button>
       <button id="publishAllCatalogBtn" class="btn-good">نشر كل الجديد</button>

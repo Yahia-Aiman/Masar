@@ -3912,8 +3912,11 @@ if (!cfg.apiKey || !cfg.projectId) {{
             auth = str(self.headers.get("Authorization") or "")
             bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
             hdr_tok = str(self.headers.get("X-Masar-Session") or "").strip()
+            adm_tok = str(self.headers.get("X-Masar-Admin-Token") or "").strip()
             qs_tok = (qs.get("token") or [""])[0].strip()
             sess_tok = hdr_tok or qs_tok
+            published_only_param = (qs.get("publishedOnly") or [""])[0].strip() == "1"
+            adm_tok_ok = bool(adm_tok and catalog_engine.verify_admin_token(adm_tok, ADMIN_SIGNING_SECRET))
             with DB_LOCK:
                 expected_sync = str(DB["settings"].get("syncToken") or "")
                 sync_ok = bool(expected_sync and bearer and secrets.compare_digest(bearer, expected_sync))
@@ -3923,9 +3926,12 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     return
                 ids_raw = (qs.get("ids") or [""])[0].strip()
             requested = {s.strip() for s in ids_raw.split(",") if s.strip()} if ids_raw else None
+            can_see_hidden = (not published_only_param) and (adm_tok_ok or sync_ok)
             with DB_LOCK:
                 cat = DB.get("catalog") or catalog_engine.default_catalog()
                 courses = list(cat.get("courses") or [])
+                if not can_see_hidden:
+                    courses = [c for c in courses if c.get("published", True)]
                 if requested is not None:
                     courses = [c for c in courses if c.get("id") in requested]
                 self._send_json({
@@ -3935,6 +3941,18 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "courses": courses,
                     "enrolledCourseIds": list(DB.get("enrolledCourseIds") or []),
                 })
+            return
+
+        if p == "/api/catalog/local-sources":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = dict(DB)
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            with DB_LOCK:
+                self._send_json({"ok": True, "courses": catalog_engine.summarize_local_courses_for_catalog(DB)})
             return
 
         if p == "/api/catalog/admin/status":
@@ -4502,9 +4520,12 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "teamsChannel": str(rc.get("teamsChannel") or rc.get("name") or "").strip()[:120],
                     "lectures": lecs_out,
                 })
+            default_pub = bool(body.get("defaultPublished", True))
             with DB_LOCK:
                 cat = DB.setdefault("catalog", catalog_engine.default_catalog())
-                stats = catalog_engine.import_extension_courses_to_catalog(cat, normalized_courses)
+                stats = catalog_engine.import_extension_courses_to_catalog(
+                    cat, normalized_courses, default_published=default_pub
+                )
                 save_db(DB)
                 self._send_json({
                     "ok": True,
@@ -4512,6 +4533,62 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "rejectedUploads": rejected_uploads,
                     "catalogVersion": int(cat.get("version") or 1),
                 })
+            return
+
+        if p == "/api/catalog/publish-from-local":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = dict(DB)
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            raw_ids = body.get("courseIds") if isinstance(body.get("courseIds"), list) else []
+            course_ids = [str(x or "").strip() for x in raw_ids if str(x or "").strip()]
+            if not course_ids:
+                self._send_json({"error": "اختر مادة واحدة على الأقل للنشر."}, 400)
+                return
+            inc_mat = bool(body.get("includeMaterials", True))
+            inc_sched = bool(body.get("includeSchedule", True))
+            pub_flag = bool(body.get("published", True))
+            task_ids = body.get("taskIds") if isinstance(body.get("taskIds"), list) else None
+            with DB_LOCK:
+                stats = catalog_engine.publish_local_courses_to_catalog(
+                    DB,
+                    course_ids,
+                    include_materials=inc_mat,
+                    include_schedule=inc_sched,
+                    published=pub_flag,
+                    task_ids=task_ids,
+                )
+                save_db(DB)
+                self._send_json({"ok": True, "stats": stats, "catalogVersion": stats["catalogVersion"]})
+            return
+
+        if p.startswith("/api/catalog/courses/") and p.endswith("/visibility"):
+            cid = p[len("/api/catalog/courses/"):-len("/visibility")].strip("/")
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = dict(DB)
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            pub_flag = bool(body.get("published", True))
+            now = iso_now()
+            with DB_LOCK:
+                cat = DB.setdefault("catalog", catalog_engine.default_catalog())
+                course = next((c for c in (cat.get("courses") or []) if c.get("id") == cid), None)
+                if course is None:
+                    self._send_json({"error": "المادة غير موجودة في الكتالوج"}, 404)
+                    return
+                course["published"] = pub_flag
+                course["version"] = int(course.get("version") or 1) + 1
+                course["updatedAt"] = now
+                cat["version"] = int(cat.get("version") or 1) + 1
+                cat["updatedAt"] = now
+                save_db(DB)
+                self._send_json({"ok": True, "course": course, "catalogVersion": cat["version"]})
             return
 
         if p == "/api/catalog/courses":
@@ -4548,6 +4625,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         existing["teamsChannel"] = str(body.get("teamsChannel") or "").strip()[:120]
                     if "whatsappGroup" in body:
                         existing["whatsappGroup"] = str(body.get("whatsappGroup") or "").strip()[:120]
+                    if "published" in body:
+                        existing["published"] = bool(body.get("published", True))
                     existing["version"] = int(existing.get("version") or 1) + 1
                     existing["updatedAt"] = now
                     cat["version"] = int(cat.get("version") or 1) + 1
@@ -4570,6 +4649,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "teamsChannel": str(body.get("teamsChannel") or "").strip()[:120],
                     "whatsappGroup": str(body.get("whatsappGroup") or "").strip()[:120],
                     "scheduleSummary": str(body.get("scheduleSummary") or "").strip()[:240],
+                    "published": bool(body.get("published", True)),
                     "version": 1,
                     "updatedAt": now,
                     "lectures": [],

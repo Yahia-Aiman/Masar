@@ -10,6 +10,9 @@ const courseCountHint = $('courseCountHint');
 const courseList = $('courseList');
 const selectAllBtn = $('selectAllBtn');
 const selectNoneBtn = $('selectNoneBtn');
+const selectAllCatalogBtn = $('selectAllCatalogBtn');
+const selectNoneCatalogBtn = $('selectNoneCatalogBtn');
+const catalogDraftOnlyEl = $('catalogDraftOnly');
 const manualCourseInput = $('manualCourseInput');
 const addCourseBtn = $('addCourseBtn');
 const saveCoursesBtn = $('saveCoursesBtn');
@@ -45,6 +48,8 @@ const saveCfgBtn = $('saveCfgBtn');
 
 let knownCourses = [];
 let excludedSet = new Set();
+let catalogSet = new Set();
+let hasSavedCatalogList = false;
 let statusPollTimer = null;
 const normCourse = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
 
@@ -205,32 +210,39 @@ function mergeKnownCourses(list) {
 function getSplitCourses() {
   const confirmed = [];
   const excluded = [];
+  const catalogCourses = [];
   for (const c of knownCourses) {
-    if (excludedSet.has(normCourse(c))) excluded.push(c);
+    const key = normCourse(c);
+    if (excludedSet.has(key)) excluded.push(c);
     else confirmed.push(c);
+    if (catalogSet.has(key)) catalogCourses.push(c);
   }
-  return { confirmed, excluded };
+  return { confirmed, excluded, catalogCourses };
 }
 
 function updateCourseBadge() {
-  const { confirmed, excluded } = getSplitCourses();
+  const { confirmed, catalogCourses } = getSplitCourses();
   const cLen = confirmed.length;
-  const eLen = excluded.length;
-  if (!cLen && !eLen) {
+  const catLen = catalogCourses.length;
+  if (!knownCourses.length) {
     courseBadge.textContent = 'لم تُحدد بعد';
     courseBadge.className = 'pill';
   } else {
-    courseBadge.textContent = eLen ? (cLen + ' مفعّلة · ' + eLen + ' مستبعدة') : (cLen + ' مفعّلة');
-    courseBadge.className = 'pill' + (cLen ? ' good' : '');
+    courseBadge.textContent = 'عندي ' + cLen + ' · كتالوج ' + catLen;
+    courseBadge.className = 'pill' + (cLen || catLen ? ' good' : '');
   }
-  courseCountHint.textContent = 'مفعّلة: ' + cLen + ' · مستبعدة: ' + eLen;
+  courseCountHint.textContent = 'عندي: ' + cLen + ' · للكتالوج: ' + catLen;
 }
 
 function persistCourseSelection() {
-  const { confirmed, excluded } = getSplitCourses();
+  const { confirmed, excluded, catalogCourses } = getSplitCourses();
+  hasSavedCatalogList = true;
   updateCourseBadge();
   return new Promise((resolve) => {
-    chrome.storage.local.set({ confirmedCourses: confirmed, excludedCourses: excluded }, () => resolve({ confirmed, excluded }));
+    chrome.storage.local.set(
+      { confirmedCourses: confirmed, excludedCourses: excluded, catalogCourses },
+      () => resolve({ confirmed, excluded, catalogCourses })
+    );
   });
 }
 
@@ -246,38 +258,65 @@ function renderDiscoveredCourses() {
   }
   for (const c of knownCourses) {
     const key = normCourse(c);
-    const isOff = excludedSet.has(key);
+    const isMine = !excludedSet.has(key);
+    const isCat = catalogSet.has(key);
     const row = document.createElement('div');
-    row.className = 'item' + (isOff ? ' excluded' : '');
-
-    const lbl = document.createElement('label');
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.value = c;
-    cb.checked = !isOff;
+    row.className = 'item' + (!isMine && !isCat ? ' excluded' : '');
 
     const span = document.createElement('span');
     span.className = 'cname';
+    span.style.flex = '1';
+    span.style.minWidth = '0';
     span.textContent = c;
     span.title = c;
 
-    const tag = document.createElement('span');
-    tag.className = 'item-tag ' + (isOff ? 'off' : 'on');
-    tag.textContent = isOff ? 'مستبعدة' : 'مفعّلة';
+    const toggles = document.createElement('div');
+    toggles.className = 'item-toggles';
 
-    cb.addEventListener('change', async () => {
-      if (cb.checked) excludedSet.delete(key);
+    const mineLbl = document.createElement('label');
+    mineLbl.className = 'mini-tgl' + (isMine ? ' on-mine' : '');
+    mineLbl.title = 'تظهر في مخططك الشخصي';
+    const mineCb = document.createElement('input');
+    mineCb.type = 'checkbox';
+    mineCb.checked = isMine;
+    const mineTxt = document.createElement('span');
+    mineTxt.textContent = 'عندي';
+    mineLbl.appendChild(mineCb);
+    mineLbl.appendChild(mineTxt);
+
+    const catLbl = document.createElement('label');
+    catLbl.className = 'mini-tgl' + (isCat ? ' on-cat' : '');
+    catLbl.title = 'تُرفع إلى كتالوج الداتابيز لأصحابك (حتى لو مش عندك)';
+    const catCb = document.createElement('input');
+    catCb.type = 'checkbox';
+    catCb.checked = isCat;
+    const catTxt = document.createElement('span');
+    catTxt.textContent = 'للكتالوج';
+    catLbl.appendChild(catCb);
+    catLbl.appendChild(catTxt);
+
+    const refreshRow = () => {
+      const mOn = !excludedSet.has(key);
+      const cOn = catalogSet.has(key);
+      row.className = 'item' + (!mOn && !cOn ? ' excluded' : '');
+      mineLbl.className = 'mini-tgl' + (mOn ? ' on-mine' : '');
+      catLbl.className = 'mini-tgl' + (cOn ? ' on-cat' : '');
+    };
+
+    mineCb.addEventListener('change', async () => {
+      if (mineCb.checked) excludedSet.delete(key);
       else excludedSet.add(key);
-      row.className = 'item' + (cb.checked ? '' : ' excluded');
-      tag.className = 'item-tag ' + (cb.checked ? 'on' : 'off');
-      tag.textContent = cb.checked ? 'مفعّلة' : 'مستبعدة';
-      const { confirmed, excluded } = await persistCourseSelection();
-      setStatus(
-        cb.checked
-          ? ('تم تفعيل «' + c + '» للسحب ✓ (' + confirmed.length + ' مفعّلة)')
-          : ('تم استبعاد «' + c + '» من السحب ✓ (' + excluded.length + ' مستبعدة)'),
-        'ok'
-      );
+      refreshRow();
+      const { confirmed, catalogCourses } = await persistCourseSelection();
+      setStatus('تم حفظ اختيارك ✓ (عندي: ' + confirmed.length + ' · للكتالوج: ' + catalogCourses.length + ')', 'ok');
+    });
+
+    catCb.addEventListener('change', async () => {
+      if (catCb.checked) catalogSet.add(key);
+      else catalogSet.delete(key);
+      refreshRow();
+      const { confirmed, catalogCourses } = await persistCourseSelection();
+      setStatus('تم حفظ اختيار الكتالوج ✓ (عندي: ' + confirmed.length + ' · للكتالوج: ' + catalogCourses.length + ')', 'ok');
     });
 
     const rm = document.createElement('button');
@@ -288,16 +327,17 @@ function renderDiscoveredCourses() {
     rm.addEventListener('click', async () => {
       knownCourses = knownCourses.filter((x) => normCourse(x) !== key);
       excludedSet.delete(key);
+      catalogSet.delete(key);
       renderDiscoveredCourses();
       await persistCourseSelection();
       setStatus('تم حذف «' + c + '» من قائمة الإضافة ✓', 'ok');
     });
 
-    lbl.appendChild(cb);
-    lbl.appendChild(span);
-    lbl.appendChild(tag);
-    row.appendChild(lbl);
-    row.appendChild(rm);
+    toggles.appendChild(mineLbl);
+    toggles.appendChild(catLbl);
+    toggles.appendChild(rm);
+    row.appendChild(span);
+    row.appendChild(toggles);
     courseList.appendChild(row);
   }
   updateCourseBadge();
@@ -309,6 +349,7 @@ function addManualCourse() {
   const key = normCourse(val);
   mergeKnownCourses([val]);
   excludedSet.delete(key);
+  catalogSet.add(key);
   manualCourseInput.value = '';
   renderDiscoveredCourses();
   void persistCourseSelection();
@@ -334,8 +375,29 @@ selectNoneBtn.addEventListener('click', async () => {
   excludedSet = new Set(knownCourses.map(normCourse));
   renderDiscoveredCourses();
   await persistCourseSelection();
-  setStatus('تم استبعاد كل المواد مؤقتاً.', '');
+  setStatus('تم استبعاد كل المواد من «عندي» (تبقى قائمة الكتالوج كما هي).', '');
 });
+if (selectAllCatalogBtn) {
+  selectAllCatalogBtn.addEventListener('click', async () => {
+    catalogSet = new Set(knownCourses.map(normCourse));
+    renderDiscoveredCourses();
+    await persistCourseSelection();
+    setStatus('تم تفعيل كل المواد (' + knownCourses.length + ') للكتالوج ✓', 'ok');
+  });
+}
+if (selectNoneCatalogBtn) {
+  selectNoneCatalogBtn.addEventListener('click', async () => {
+    catalogSet.clear();
+    renderDiscoveredCourses();
+    await persistCourseSelection();
+    setStatus('تم إخلاء قائمة الكتالوج (تبقى قائمة «عندي» كما هي).', '');
+  });
+}
+if (catalogDraftOnlyEl) {
+  catalogDraftOnlyEl.addEventListener('change', () => {
+    chrome.storage.local.set({ catalogPublishMode: catalogDraftOnlyEl.checked ? 'draft' : 'published' });
+  });
+}
 stopBtn.addEventListener('click', () => {
   progText.textContent = 'جاري الإيقاف...';
   chrome.runtime.sendMessage({ type: 'MASAR_STOP_JOB' });
@@ -362,11 +424,18 @@ chrome.runtime.sendMessage({ type: 'MASAR_GET_CONFIG' }, (cfg) => {
   autoSyncEl.checked = cfg.autoSync !== false;
 
   knownCourses = [];
+  if (catalogDraftOnlyEl) {
+    catalogDraftOnlyEl.checked = cfg.catalogPublishMode === 'draft';
+  }
   const storedConfirmed = Array.isArray(cfg.confirmedCourses) ? cfg.confirmedCourses : [];
   const storedExcluded = Array.isArray(cfg.excludedCourses) ? cfg.excludedCourses : [];
+  const hasStoredCatalog = Array.isArray(cfg.catalogCourses);
+  hasSavedCatalogList = hasStoredCatalog;
   excludedSet = new Set(storedExcluded.map(normCourse).filter(Boolean));
+  catalogSet = new Set((hasStoredCatalog ? cfg.catalogCourses : storedConfirmed).map(normCourse).filter(Boolean));
   mergeKnownCourses(storedConfirmed);
   mergeKnownCourses(storedExcluded);
+  if (hasStoredCatalog) mergeKnownCourses(cfg.catalogCourses);
   if (!knownCourses.length && Array.isArray(cfg.desktopCourses) && cfg.desktopCourses.length) {
     mergeKnownCourses(cfg.desktopCourses);
   }
@@ -524,11 +593,19 @@ scanCoursesBtn.addEventListener('click', async () => {
       if (r.note && !firstNote) firstNote = r.note;
       (r.courses || []).forEach((c) => foundCourses.add(c));
     }
-    const st = await chrome.storage.local.get(['confirmedCourses', 'excludedCourses']);
+    const st = await chrome.storage.local.get(['confirmedCourses', 'excludedCourses', 'catalogCourses']);
     excludedSet = new Set([...Array.from(excludedSet), ...((st.excludedCourses || []).map(normCourse))].filter(Boolean));
+    if (Array.isArray(st.catalogCourses)) {
+      hasSavedCatalogList = true;
+      catalogSet = new Set([...Array.from(catalogSet), ...st.catalogCourses.map(normCourse)].filter(Boolean));
+    }
     mergeKnownCourses(st.confirmedCourses || []);
     mergeKnownCourses(st.excludedCourses || []);
+    if (Array.isArray(st.catalogCourses)) mergeKnownCourses(st.catalogCourses);
     mergeKnownCourses(Array.from(foundCourses));
+    if (!hasSavedCatalogList) {
+      for (const fc of foundCourses) catalogSet.add(normCourse(fc));
+    }
     if (!knownCourses.length) {
       setStatus(firstNote || 'لم يتم العثور على مواد. افتح قائمة All teams في Teams ثم أعد المحاولة.', 'err');
       return;

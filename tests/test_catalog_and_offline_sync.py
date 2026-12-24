@@ -175,6 +175,58 @@ class TestCatalogEngineUnit(unittest.TestCase):
         self.assertEqual(srv.sanitize_url("/api/files/f_abcdef012345"), "/api/files/f_abcdef012345")
         self.assertEqual(srv.sanitize_url("/api/files/../backup/export"), "")
 
+    def test_publish_local_courses_respects_flags_and_is_idempotent(self):
+        db = srv.default_db()
+        db["courses"] = [
+            {
+                "id": "crs_local_1",
+                "semesterId": "sem_current",
+                "name": "Databases",
+                "code": "CS220",
+                "color": "#7751ce",
+                "icon": "database",
+            }
+        ]
+        db["tasks"] = [
+            {
+                "id": "tsk_mat_1",
+                "courseId": "crs_local_1",
+                "type": "material",
+                "title": "Lecture 1 - ER Model",
+                "notes": "Slides",
+                "attachments": [{"id": "a1", "name": "er.pdf", "localFileId": "f_abcdef012345", "sizeBytes": 5000}],
+            },
+            {
+                "id": "tsk_ex_1",
+                "courseId": "crs_local_1",
+                "type": "exam",
+                "title": "DB Midterm",
+                "dueAt": "2026-12-30T10:00",
+                "location": "Hall 1",
+                "priority": "high",
+            },
+        ]
+        s1 = ce.publish_local_courses_to_catalog(
+            db, ["crs_local_1"], include_materials=True, include_schedule=False, published=False
+        )
+        self.assertEqual(s1["coursesCreated"], 1)
+        self.assertEqual(s1["lecturesAdded"], 1)
+        self.assertEqual(s1["scheduleAdded"], 0)
+        self.assertFalse(db["catalog"]["courses"][0]["published"])
+
+        # Publish again with schedule enabled & live
+        s2 = ce.publish_local_courses_to_catalog(
+            db, ["crs_local_1"], include_materials=True, include_schedule=True, published=True
+        )
+        self.assertEqual(s2["coursesCreated"], 0)
+        self.assertEqual(s2["lecturesAdded"], 0)
+        self.assertEqual(s2["scheduleAdded"], 1)
+        self.assertTrue(db["catalog"]["courses"][0]["published"])
+        summary = ce.summarize_local_courses_for_catalog(db)
+        self.assertEqual(len(summary), 1)
+        self.assertTrue(summary[0]["alreadyInCatalog"])
+        self.assertTrue(summary[0]["catalogPublished"])
+
     def test_firebase_sync_round_trips_catalog_without_admin_hash(self):
         loc = srv.default_db()
         loc["settings"]["adminPasscodeHash"] = ce.hash_admin_passcode("secret123")
@@ -405,6 +457,63 @@ class TestCatalogHttpApi(unittest.TestCase, _IsolatedServerMixin):
         self.assertEqual(r2["catalogVersion"], v1)
         self.assertEqual(len(srv.DB["filesMeta"]), files_count_1)
 
+    def test_local_sources_publish_from_local_and_visibility_api(self):
+        st, setup = self._req("POST", "/api/catalog/admin/setup", {"passcode": "VisPass2026"})
+        self.assertEqual(st, 200)
+        adm_tok = setup["token"]
+        adm_hdr = {"X-Masar-Session": srv.SESSION_TOKEN, "X-Masar-Admin-Token": adm_tok}
+        sync_tok = srv.DB["settings"]["syncToken"]
+
+        # Seed a local course & material in isolated DB
+        with srv.DB_LOCK:
+            srv.DB["courses"].append({"id": "crs_u1", "semesterId": "sem_current", "name": "Networks", "code": "CS330", "color": "#2563eb"})
+            srv.DB["tasks"].append({"id": "tsk_u1", "courseId": "crs_u1", "type": "material", "title": "OSI Model", "attachments": []})
+
+        st, srcs = self._req("GET", "/api/catalog/local-sources", headers=adm_hdr)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(srcs["courses"]), 1)
+
+        # Publish as DB-only draft
+        st, pub = self._req(
+            "POST",
+            "/api/catalog/publish-from-local",
+            {"courseIds": ["crs_u1"], "includeMaterials": True, "includeSchedule": True, "published": False},
+            headers=adm_hdr,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(pub["stats"]["coursesCreated"], 1)
+        cid = srv.DB["catalog"]["courses"][0]["id"]
+
+        # Student session cannot see draft; admin token and syncToken (for extension diff) can
+        st, stu_cat = self._req("GET", "/api/catalog")
+        self.assertEqual(st, 200)
+        self.assertEqual(len(stu_cat["courses"]), 0)
+        st, adm_cat = self._req("GET", "/api/catalog", headers=adm_hdr)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(adm_cat["courses"]), 1)
+        st, ext_cat = self._req("GET", "/api/catalog", headers={"Authorization": f"Bearer {sync_tok}"})
+        self.assertEqual(st, 200)
+        self.assertEqual(len(ext_cat["courses"]), 1)
+
+        # Toggle visibility to published -> student now sees it
+        st, vis = self._req("POST", f"/api/catalog/courses/{cid}/visibility", {"published": True}, headers=adm_hdr)
+        self.assertEqual(st, 200)
+        self.assertTrue(vis["course"]["published"])
+        st, stu_cat2 = self._req("GET", "/api/catalog")
+        self.assertEqual(st, 200)
+        self.assertEqual(len(stu_cat2["courses"]), 1)
+
+        # Extension import with defaultPublished=False creates draft course
+        st, _ = self._req(
+            "POST",
+            "/api/catalog/import-from-extension",
+            {"defaultPublished": False, "courses": [{"name": "CS999 - Extra", "lectures": [{"title": "Intro", "files": []}]}]},
+            headers={"Authorization": f"Bearer {sync_tok}", "X-Masar-Admin-Passcode": "VisPass2026"},
+        )
+        self.assertEqual(st, 200)
+        extra = next(c for c in srv.DB["catalog"]["courses"] if c["code"] == "CS999")
+        self.assertFalse(extra["published"])
+
 
 class TestExtensionCatalogUpgrades(unittest.TestCase):
     def test_extension_builder_and_generated_js_valid(self):
@@ -416,6 +525,10 @@ class TestExtensionCatalogUpgrades(unittest.TestCase):
         self.assertIn("publishAllCatalogBtn", files["popup.html"])
         self.assertIn("catalogUrl", files["popup.html"])
         self.assertIn("adminPasscode", files["popup.html"])
+        self.assertIn("catalogDraftOnly", files["popup.html"])
+        self.assertIn("catalogCourses", files["background.js"])
+        self.assertIn("defaultPublished", files["background.js"])
+        self.assertIn("catalogSet", files["popup.js"])
         self.assertIn("teams-scanners.js", files)
         self.assertIn("restValueUrl", files["teams-scanners.js"])
         self.assertIn("history.pushState", files["teams-content.js"])
