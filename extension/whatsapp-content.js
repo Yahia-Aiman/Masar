@@ -153,9 +153,16 @@ async function scanWaAuto(allowedGroups) {
   const allowed = (allowedGroups || []).map((g) => String(g).toLowerCase()).filter(Boolean);
   if (!activeGroup || allowed.length === 0) return { activeGroup: '', items: [] };
   if (!allowed.some((g) => activeGroup.toLowerCase().includes(g))) return { activeGroup: '', items: [] };
+  const mainHdr = document.querySelector('#main header') || document.querySelector('header');
+  const headerSpans = mainHdr ? Array.from(mainHdr.querySelectorAll('span[title], [dir="auto"]')) : [];
+  const rawWaSub = headerSpans.length > 1 ? String(headerSpans[1].getAttribute('title') || headerSpans[1].textContent || '').trim() : '';
+  const membersMatch = rawWaSub.match(/(\d{1,5})\s*(?:members?|participants?|عضو|أعضاء|مشارك)/i);
+  const membersCount = membersMatch ? Math.min(100000, parseInt(membersMatch[1], 10)) : (rawWaSub.includes(',') ? rawWaSub.split(',').length : 0);
+  const groupSubtitle = membersCount > 0 ? (membersCount + ' عضو') : '';
+  const chatMessages = [];
   const fileNameRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.(?:pdf|docx?|pptx?|xlsx?|csv|zip|rar|png|jpe?g|mp4))/i;
   const messages = [];
-  const nodes = Array.from(document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out')).slice(-40);
+  const nodes = Array.from(document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out')).slice(-60);
   injectWaClipButtons(activeGroup);
   let mediaLeft = 6;
   for (const node of nodes) {
@@ -163,10 +170,32 @@ async function scanWaAuto(allowedGroups) {
     const rawBody = (textEl ? textEl.innerText : node.innerText || '').trim();
     const docEl = node.querySelector('[data-testid="document-thumb"], [title*=".pdf" i], [title*=".doc" i], [title*=".xls" i], [title*=".ppt" i]');
     const imgEl = node.querySelector('img[src^="blob:"]');
-    if ((!rawBody || rawBody.length < 10) && !docEl && !imgEl) continue;
-
     const preMetaEl = node.querySelector('[data-pre-plain-text]');
     const preMeta = preMetaEl ? String(preMetaEl.getAttribute('data-pre-plain-text') || '').trim() : '';
+    const isOut = node.classList.contains('message-out') || Boolean(node.closest('.message-out'));
+    const dblEl = node.querySelector('[data-testid="msg-dblcheck"], [data-icon="msg-dblcheck"]');
+    const sglEl = node.querySelector('[data-testid="msg-check"], [data-icon="msg-check"]');
+    const msgStatus = isOut ? (dblEl ? (/53bdeb|blue|read|قراءة/i.test(String(dblEl.getAttribute('aria-label') || '') + String(dblEl.style?.color || '')) ? 'read' : 'delivered') : (sglEl ? 'sent' : 'delivered')) : '';
+    const authorEl = node.querySelector('[data-testid="author"], span[dir="auto"][role="button"]');
+    const senderMatch = preMeta.match(/\]\s*([^:\]]{1,80}):\s*$/);
+    const msgSender = (senderMatch ? senderMatch[1] : (authorEl ? authorEl.textContent : '')).trim();
+    const quoteEl = node.querySelector('[data-testid="quoted-message"]');
+    const quotedSender = quoteEl ? String(quoteEl.querySelector('[data-testid="author"], span')?.textContent || '').trim() : '';
+    const quotedText = quoteEl ? String(quoteEl.innerText || '').trim().slice(0, 300) : '';
+    const msgId = String(node.getAttribute('data-id') || node.closest('[data-id]')?.getAttribute('data-id') || '').slice(0, 120);
+    if (rawBody || docEl || imgEl) {
+      chatMessages.push({
+        externalMessageId: msgId ? ('wa:' + msgId) : '',
+        direction: isOut ? 'out' : 'in',
+        status: msgStatus,
+        sender: isOut ? 'أنت' : msgSender,
+        preMeta,
+        text: (rawBody || (docEl ? 'ملف مرفق' : 'صورة')).slice(0, 2500),
+        quotedSender,
+        quotedText,
+      });
+    }
+    if ((!rawBody || rawBody.length < 10) && !docEl && !imgEl) continue;
     const links = Array.from(node.querySelectorAll('a[href]')).map((a) => a.href).filter((h) => h.startsWith('https://'));
     const mediaFiles = [];
     let docName = '';
@@ -203,7 +232,7 @@ async function scanWaAuto(allowedGroups) {
       mediaFiles,
     });
   }
-  return { activeGroup, items: messages };
+  return { activeGroup, items: messages, chatMessages, groupSubtitle, membersCount };
 }
 
 let waTimer = null;
@@ -227,10 +256,12 @@ function scheduleWaAutoSync() {
       const localGroups = (cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
       const mergedGroups = Array.from(new Set([...localGroups, ...(cfg.remoteWaGroups || [])]));
       const result = await scanWaAuto(mergedGroups);
-      if (result.items.length > 0) {
+      if (result.items.length > 0 || (result.chatMessages && result.chatMessages.length > 0)) {
         safeWaSend({
           type: 'MASAR_PUSH_SYNC', sourceType: 'whatsapp', sourceName: result.activeGroup,
-          activeCourse: result.activeGroup, confirmedCoursesOnly: true, courses: [], items: result.items, force: false,
+          activeCourse: result.activeGroup, confirmedCoursesOnly: true, courses: [],
+          items: result.items, chatMessages: result.chatMessages || [],
+          groupSubtitle: result.groupSubtitle || '', membersCount: result.membersCount || 0, force: false,
         });
       }
     });

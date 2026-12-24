@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests verifying the Figma Make Night Dashboard port to Masar Desktop UI."""
+"""Tests verifying the approved Masar Desktop UI dashboard hooks and assets."""
 
 import sys
 import threading

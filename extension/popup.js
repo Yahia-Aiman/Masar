@@ -323,8 +323,15 @@ async function inlineFrameScanner(allowedGroups) {
         return { b64: btoa(bin), mime: isPdfMagic ? 'application/pdf' : (blob.type || 'image/jpeg') };
       } catch { return null; }
     };
+    const mainHdr = document.querySelector('#main header') || document.querySelector('header');
+    const headerSpans = mainHdr ? Array.from(mainHdr.querySelectorAll('span[title], [dir="auto"]')) : [];
+    const rawWaSub = headerSpans.length > 1 ? String(headerSpans[1].getAttribute('title') || headerSpans[1].textContent || '').trim() : '';
+    const membersMatch = rawWaSub.match(/(\d{1,5})\s*(?:members?|participants?|عضو|أعضاء|مشارك)/i);
+    const membersCount = membersMatch ? Math.min(100000, parseInt(membersMatch[1], 10)) : (rawWaSub.includes(',') ? rawWaSub.split(',').length : 0);
+    const groupSubtitle = membersCount > 0 ? (membersCount + ' عضو') : '';
+    const chatMessages = [];
     const fileNameRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.(?:pdf|docx?|pptx?|xlsx?|csv|zip|rar|png|jpe?g|mp4))/i;
-    const msgNodes = Array.from(document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out')).slice(-25);
+    const msgNodes = Array.from(document.querySelectorAll('[data-testid="msg-container"], .message-in, .message-out')).slice(-60);
     const chunks = [];
     let mediaCapLeft = 6;
     for (const node of msgNodes) {
@@ -332,10 +339,32 @@ async function inlineFrameScanner(allowedGroups) {
       const rawBody = (textEl ? textEl.innerText : node.innerText || '').trim();
       const docEl = node.querySelector('[data-testid="document-thumb"], [title*=".pdf" i], [title*=".doc" i], [title*=".xls" i], [title*=".ppt" i]');
       const imgEl = node.querySelector('img[src^="blob:"]');
-      if ((!rawBody || rawBody.length < 8) && !docEl && !imgEl) continue;
-
       const preMetaEl = node.querySelector('[data-pre-plain-text]');
       const preMeta = preMetaEl ? String(preMetaEl.getAttribute('data-pre-plain-text') || '').trim() : '';
+      const isOut = node.classList.contains('message-out') || Boolean(node.closest('.message-out'));
+      const dblEl = node.querySelector('[data-testid="msg-dblcheck"], [data-icon="msg-dblcheck"]');
+      const sglEl = node.querySelector('[data-testid="msg-check"], [data-icon="msg-check"]');
+      const msgStatus = isOut ? (dblEl ? (/53bdeb|blue|read|قراءة/i.test(String(dblEl.getAttribute('aria-label') || '') + String(dblEl.style?.color || '')) ? 'read' : 'delivered') : (sglEl ? 'sent' : 'delivered')) : '';
+      const authorEl = node.querySelector('[data-testid="author"], span[dir="auto"][role="button"]');
+      const senderMatch = preMeta.match(/\]\s*([^:\]]{1,80}):\s*$/);
+      const msgSender = (senderMatch ? senderMatch[1] : (authorEl ? authorEl.textContent : '')).trim();
+      const quoteEl = node.querySelector('[data-testid="quoted-message"]');
+      const quotedSender = quoteEl ? String(quoteEl.querySelector('[data-testid="author"], span')?.textContent || '').trim() : '';
+      const quotedText = quoteEl ? String(quoteEl.innerText || '').trim().slice(0, 300) : '';
+      const msgId = String(node.getAttribute('data-id') || node.closest('[data-id]')?.getAttribute('data-id') || '').slice(0, 120);
+      if (rawBody || docEl || imgEl) {
+        chatMessages.push({
+          externalMessageId: msgId ? ('wa:' + msgId) : '',
+          direction: isOut ? 'out' : 'in',
+          status: msgStatus,
+          sender: isOut ? 'أنت' : msgSender,
+          preMeta,
+          text: (rawBody || (docEl ? 'ملف مرفق' : 'صورة')).slice(0, 2500),
+          quotedSender,
+          quotedText,
+        });
+      }
+      if ((!rawBody || rawBody.length < 8) && !docEl && !imgEl) continue;
       const mediaFiles = [];
       let docName = '';
       if (docEl) {
@@ -376,7 +405,7 @@ async function inlineFrameScanner(allowedGroups) {
         attachmentUrls: msgLinks.slice(0, 6), attachmentMeta: msgLinkMeta.slice(0, 6), mediaFiles,
       });
     }
-    return { sourceType: 'whatsapp', sourceName: activeGroup, activeCourse: activeGroup, courses: [], items, pageText: chunks.join('\n---\n').slice(0, 12000), links: Array.from(links).slice(0, 30), note: '' };
+    return { sourceType: 'whatsapp', sourceName: activeGroup, activeCourse: activeGroup, courses: [], items, chatMessages, groupSubtitle, membersCount, pageText: chunks.join('\n---\n').slice(0, 12000), links: Array.from(links).slice(0, 30), note: '' };
   }
 
   const ignoreRe = /^(general|posts|files|shared|assignments|grades|class notebook|classwork|reflect|home page|activity|chat|teams|all teams|calendar|calls|apps|help|more|upcoming|past due|completed|assigned|returned|drafts|search|filter|all classes|load previous|your teams|classes|hidden teams|channels|main channels|pinned|recent|new post|start a post|reply|see more|microsoft teams|عامة|المنشورات|الملفات|المشتركة|الواجبات|الدرجات|النشاط|الدردشة|الفرق|جميع الفرق|التقويم|المكالمات|المعيّنة|المكتملة|المتأخرة|الفرق الخاصة بك|الفرق المخفية|منشور جديد)$/i;
@@ -918,8 +947,8 @@ function goBackToGeneralSharedInFrame() {
 
 async function scanActiveTabFrames(tabId, allowedGroups) {
   const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: inlineFrameScanner, args: [allowedGroups] });
-  const allCourses = new Set(), allItems = [], allLinks = new Set(), textChunks = [];
-  let sourceType = 'teams', sourceName = '', activeCourse = '', channelUrl = '', firstNote = '';
+  const allCourses = new Set(), allItems = [], allLinks = new Set(), textChunks = [], allChatMsgs = [];
+  let sourceType = 'teams', sourceName = '', activeCourse = '', channelUrl = '', firstNote = '', groupSubtitle = '', membersCount = 0;
   for (const frame of frameResults || []) {
     const r = frame && frame.result;
     if (!r) continue;
@@ -928,12 +957,15 @@ async function scanActiveTabFrames(tabId, allowedGroups) {
     if (r.activeCourse && !activeCourse) activeCourse = r.activeCourse;
     if (r.channelUrl && !channelUrl) channelUrl = r.channelUrl;
     if (r.sourceName && !sourceName) sourceName = r.sourceName;
+    if (r.groupSubtitle && !groupSubtitle) groupSubtitle = r.groupSubtitle;
+    if (r.membersCount && r.membersCount > membersCount) membersCount = r.membersCount;
     (r.courses || []).forEach((c) => allCourses.add(c));
     (r.items || []).forEach((it) => allItems.push(it));
+    (r.chatMessages || []).forEach((cm) => allChatMsgs.push(cm));
     (r.links || []).forEach((l) => allLinks.add(l));
     if (r.pageText && r.pageText.length > 30) textChunks.push(r.pageText);
   }
-  return { sourceType, sourceName: sourceName || activeCourse, activeCourse, channelUrl, courses: Array.from(allCourses), items: allItems, links: Array.from(allLinks), pageText: textChunks.join('\n===\n').slice(0, 12000), note: firstNote };
+  return { sourceType, sourceName: sourceName || activeCourse, activeCourse, channelUrl, courses: Array.from(allCourses), items: allItems, chatMessages: allChatMsgs.slice(-80), groupSubtitle, membersCount, links: Array.from(allLinks), pageText: textChunks.join('\n===\n').slice(0, 12000), note: firstNote };
 }
 
 async function waitForCourseHeader(tabId, targetCourseName, maxTries = 5) {
@@ -1126,6 +1158,9 @@ scanOpenPostsBtn.addEventListener('click', async () => {
       channelUrl: scan.channelUrl || tab.url || '', confirmedCoursesOnly: true,
       courses: cname && scan.sourceType === 'teams' ? [cname] : [],
       items: scan.items.map((it) => ({ ...it, courseGuess: cname || it.courseGuess })),
+      chatMessages: scan.chatMessages || [],
+      groupSubtitle: scan.groupSubtitle || '',
+      membersCount: scan.membersCount || 0,
       sharedFiles: [], pageText: scan.pageText, pageLinks: scan.links, force: true,
     });
     if (!res.ok) { setStatus('فشلت المزامنة:\n' + res.error, 'err'); return; }

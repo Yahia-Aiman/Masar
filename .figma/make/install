@@ -1,4 +1,0 @@
-#!/bin/sh
-set -eu
-# The mobile PWA has no application dependencies to install locally.
-pnpm dlx 'vite@^8.3.7' --version

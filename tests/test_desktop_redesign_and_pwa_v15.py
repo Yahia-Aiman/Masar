@@ -13,7 +13,7 @@ import firebase_hosting_deploy as fhd
 
 
 class TestDesktopRedesignAndPwaV15(unittest.TestCase):
-    def test_desktop_index_html_has_figma_make_structure(self):
+    def test_desktop_index_html_has_redesign_structure(self):
         html = (ROOT / "app" / "ui" / "index.html").read_text(encoding="utf-8")
         for token in (
             'class="skip-link"',
@@ -64,7 +64,7 @@ class TestDesktopRedesignAndPwaV15(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, f"node --check failed:\n{res.stderr}\n{res.stdout}")
 
-    def test_desktop_extras_css_has_figma_tokens_and_preserves_desktop_classes(self):
+    def test_desktop_extras_css_preserves_desktop_classes(self):
         css = (ROOT / "app" / "ui" / "desktop-extras.css").read_text(encoding="utf-8")
         for token in (
             "--railW:216px",

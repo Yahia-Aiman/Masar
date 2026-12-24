@@ -11,7 +11,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20(stdlib%20core)-3776AB?style=flat-square&logo=python&logoColor=white)](app/masar_server.py)
 [![Frontend](https://img.shields.io/badge/Frontend-Vanilla%20JS%20%7C%20PWA-F7DF1E?style=flat-square&logo=javascript&logoColor=111)](mobile/index.html)
 [![Extension](https://img.shields.io/badge/Extension-Manifest%20V3-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](extension/manifest.json)
-[![Tests](https://img.shields.io/badge/tests-126%20passing-16a34a?style=flat-square)](tests/)
+[![Tests](https://img.shields.io/badge/tests-139%20passing-16a34a?style=flat-square)](tests/)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored WhatsApp study groups into one fast, privacy-first RTL Arabic workspace across **Desktop**, **Chrome/Edge Extension**, and **Installable Mobile PWA**. Its core Python backend uses **zero required third-party dependencies**, keeps all data locally in JSON, and optionally syncs end-to-end with your own Firebase project.
@@ -22,15 +22,15 @@ Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored
 
 ## Screenshots & Demo
 
-| Desktop Night Dashboard & Timeline | WhatsApp Group Chat Mirror (Dark Theme) |
+| Desktop Glass-Dock Planner & Summary | WhatsApp Group Chat Mirror (Dark Theme) |
 | :---: | :---: |
-| ![Desktop Night Dashboard & Timeline](docs/screenshots/desktop-dashboard.png) | ![WhatsApp Group Chat Mirror](docs/screenshots/whatsapp-chat-mirror.png) |
-| *Desktop night dashboard with live clock, dot-matrix metrics, timeline strip & quick tools* | *Incoming/outgoing bubbles, colored senders, quoted replies, read-receipt ticks & date dividers* |
+| ![Desktop Glass-Dock Planner & Summary](docs/screenshots/desktop-dashboard.png) | ![WhatsApp Group Chat Mirror](docs/screenshots/whatsapp-chat-mirror.png) |
+| *Floating glass dock, Dynamic Island, unified planner (List / Timeline Cards / Week / Month / Board), featured exam & course progress* | *Incoming/outgoing bubbles, colored senders, quoted replies, read-receipt ticks & date dividers* |
 
-| Image OCR & Exam Table Batch Merge | Mobile PWA Night Dashboard |
+| Image OCR & Exam Table Batch Merge | Mobile PWA Glass-Dock Interface |
 | :---: | :---: |
-| ![Image OCR & Exam Table Batch Merge](docs/screenshots/image-ocr-batch.png) | ![Mobile PWA Night Dashboard](docs/screenshots/mobile-pwa.png) |
-| *Multi-row exam timetable batch extraction (hall codes & seat numbers)* | *Installable mobile PWA night dashboard with dot-matrix metrics & focus timer* |
+| ![Image OCR & Exam Table Batch Merge](docs/screenshots/image-ocr-batch.png) | ![Mobile PWA Glass-Dock Interface](docs/screenshots/mobile-pwa.png) |
+| *Multi-row exam timetable batch extraction (hall codes & seat numbers)* | *Installable mobile PWA sharing the same core, planner modes, Study Mode & focus timer* |
 
 ---
 
@@ -44,11 +44,12 @@ Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored
 - **Practical UX & safety:** Debounced in-place search (preserves IME composition & focus), long-message `قراءة المزيد` expansion, attachment cards with preview/download actions, quick-note composer, floating jump-to-bottom button, loading skeleton, empty states, strict HTML escaping, `new URL()` validation, and prototype-key guards.
 - **View switcher:** Toggle effortlessly between **محادثة واتساب** (authentic chat mirror) and **البطاقات والملفات** (categorized schedules, files, and notices).
 
-### Academic Dashboard, Timeline Strip & Kanban Board
-- **List & 3-Column Kanban Board** (`todo` / `in_progress` / `done`) with drag-and-drop and quick status buttons synced across Desktop and Mobile.
-- **Interactive month & day timeline strip**, semester progress bar, priority hero card, upcoming deadlines, quick tools, course workload progress bars, and completion celebration badge.
-- **Mobile Night Dashboard** featuring live hero clock, dot-matrix counters & 7-day activity dot charts, standalone focus timer ("تركيز بدون مهمة"), and quick-access shortcuts.
-- **Bundled IBM Plex Sans Arabic (`400` / `500` / `600` / `700`)** and **Inter** WOFF2 fonts with tuned RTL layout containment.
+### RTL Glass-Dock Interface, Unified Planner & Study Mode
+- **Shared UI core & stylesheet** (`masar-ui-core.js`, `masar-redesign.css`, mirrored byte-for-byte in `app/ui/` and `mobile/`) with a floating glass top dock (`#bar`) and live **Dynamic Island** (running focus timer + real backend/cloud sync status).
+- **Five Unified Planner views:** **قائمة (List)** (Day or All-Dates Timeline toggle), **بطاقات (Timeline Cards)** with vertical course-colored axis & nearest-deadline wave card, **أسبوع (Week)**, **شهر (Month)**, and **لوحة (3-Column Kanban Board)** with drag-and-drop and quick status buttons.
+- **Summary Column & Drawers:** Featured nearest exam (`evening.svg` with smart `examDisplayTitle` extraction), upcoming deadlines drawer (`Show All` / `Exams` / `Overdue`), per-course progress bars (including `0/0`) & course drawer, and **Appearance Drawer** (4 backgrounds incl. local photo, 3 densities, visibility & layout toggles, classic preset, reset).
+- **Study Mode (`وضع المذاكرة`):** Real document/media viewer (PDF, images, `.mp4`/`.webm`, external Drive/SharePoint embeds), dim toggle, 61-tick SVG focus timer, and per-document debounced autosaved **`studyNotes`** (conflict-safe local JSON + cloud sync).
+- **Bundled local fonts:** **Noto Sans Arabic** (`ar.ttf` / `arb.ttf`) and **Inter** (`en.ttf` / `enb.ttf`) with RTL containment, strict CSP (`media-src 'self' blob:`), zero inline `on*=` handlers, and temporary `/?legacy=1` fallback.
 
 ### Chrome / Edge Auto-Sync Extension (Manifest V3)
 - Generated cleanly by `app/extension_builder.py` into `extension/`.
@@ -88,13 +89,13 @@ Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored
 | :--- | :--- |
 | **Backend Server** | Python 3.10+ stdlib (`http.server.ThreadingHTTPServer`, `urllib`, `threading`, `json`) — zero required dependencies |
 | **Persistence** | Atomic local JSON (`data/masar_db.json`) + local attachments (`data/files/`), organized PDFs (`data/pdfs/`), text index (`data/pdf_text/`) |
-| **Desktop UI** | Vanilla HTML5, CSS3, ES6+ JavaScript (`app/ui/`), strict CSP, bundled `IBM Plex Sans Arabic` & `Inter` WOFF2 |
-| **Mobile PWA** | Vanilla JS/CSS PWA (`mobile/`), Service Worker (`sw.js`), `manifest.webmanifest`, offline-first `localStorage` |
+| **Desktop UI** | Vanilla HTML5, CSS3, ES6+ JavaScript (`app/ui/`), shared `masar-ui-core.js` & `masar-redesign.css`, strict CSP (`media-src 'self' blob:`), bundled `Noto Sans Arabic` & `Inter` TTF fonts |
+| **Mobile PWA** | Vanilla JS/CSS PWA (`mobile/`), shared `masar-ui-core.js` & `masar-redesign.css`, Service Worker (`sw.js`), `manifest.webmanifest`, offline-first `localStorage` |
 | **Browser Extension** | Chrome / Edge Manifest V3 (`extension/`) built by `app/extension_builder.py` |
 | **Cloud Sync & Hosting** | Firebase Auth + Cloud Firestore REST API (`app/firebase_sync.py`) + Firebase Hosting REST API v1beta1 (`app/firebase_hosting_deploy.py`) |
 | **OCR & PDF Parsing** | Browser-side Tesseract.js v5 (`ara+eng`) + optional Python `PyMuPDF` (`pymupdf`) / `pypdf` |
 | **Windows Launcher** | Native C# WinForms System Tray launcher (`app/MasarLauncher.cs`) |
-| **Testing** | Python `unittest` (126 tests) + Node.js syntax/VM checks (`node --check`) |
+| **Testing** | Python `unittest` (139 tests) + Node.js syntax/VM checks (`node --check`) |
 
 ```mermaid
 flowchart LR
@@ -121,10 +122,11 @@ Masar/
 │   ├── release_builder.py         # Sanitized Windows ZIP & Ubuntu tar.gz packager
 │   ├── MasarLauncher.cs           # Optional Windows system-tray launcher source
 │   ├── assets/                    # App icons (masar.png, masar.ico)
-│   └── ui/                        # Desktop web UI (app.js, whatsapp-chat.js/css, image-ocr.js, fonts)
+│   └── ui/                        # Desktop web UI (app.js, masar-ui-core.js, masar-redesign.css, whatsapp-chat, image-ocr, fonts, legacy fallback)
+├── docs/                          # Feature parity matrix & screenshots
 ├── extension/                     # Generated Chrome/Edge MV3 unpacked extension
 ├── mobile/                        # Installable Mobile PWA + firebase.json + firestore.rules + sw.js
-└── tests/                         # 126 unittest suites (security, sync, OCR, Kanban, WhatsApp chat, etc.)
+└── tests/                         # 139 unittest suites (security, sync, OCR, redesign parity, WhatsApp chat, etc.)
 ```
 
 > **Note:** Local user data and credentials (`data/`, `mobile/firebase-config.js`, `extension/masar-config.json`, `app/cloud_defaults.json`, `.ecc/`) and built binaries (`*.exe`, `*.zip`, `*.tar.gz`) are intentionally excluded via `.gitignore`.
@@ -217,7 +219,7 @@ python -m unittest discover -s tests -v
 
 **Transparency Statement:** This project was developed with **AI assistance** as part of an iterative human-led engineering workflow.
 
-- **How AI was used:** AI tools assisted with code generation, UI/UX prototyping (including Figma Make design iterations), refactoring, drafting automated unit/integration tests, performing automated code & security review passes, and authoring documentation.
+- **How AI was used:** AI tools assisted with code generation, UI/UX prototyping, refactoring, drafting automated unit/integration tests, performing automated code & security review passes, and authoring documentation.
 - **Human oversight & ownership:** All product requirements, architectural decisions, feature prioritization, real-world testing (including live browser QA and personal academic workflows), security boundaries, and final code reviews were directed, validated, and approved by a human developer.
 
 AI was used as a productivity accelerator and collaborative pair-programmer — not as an unreviewed autopilot.

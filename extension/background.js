@@ -520,10 +520,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === 'MASAR_PUSH_SYNC') {
     (async () => {
+      if (typeof sender !== 'undefined' && sender && sender.id && sender.id !== chrome.runtime.id) {
+        sendResponse({ ok: false, error: 'مرسل غير موثوق.' });
+        return;
+      }
       const cfg = await getConfig();
       if (!isAllowedLocalAppUrl(cfg.appUrl)) {
         sendResponse({ ok: false, error: 'رابط خادم مسار غير مسموح به — تحقق من إعدادات الإضافة.' });
         return;
+      }
+      const incomingSourceType = msg.sourceType || 'teams';
+      if (incomingSourceType === 'whatsapp') {
+        const senderUrl = String((sender && sender.url) || '');
+        const fromPopup = !sender || !sender.tab;
+        if (!fromPopup && !senderUrl.startsWith('https://web.whatsapp.com/')) {
+          sendResponse({ ok: false, error: 'مصدر غير مصرح به لرسائل واتساب.' });
+          return;
+        }
+        const localWa = String(cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
+        const allowedWa = Array.from(new Set([...localWa, ...(cfg.remoteWaGroups || [])])).map((g) => String(g).toLowerCase()).filter(Boolean);
+        const grpName = String(msg.activeCourse || msg.sourceName || '').trim().toLowerCase();
+        if (!fromPopup && (!grpName || allowedWa.length === 0 || !allowedWa.some((g) => grpName.includes(g)))) {
+          sendResponse({ ok: true, accepted: 0, skipped: true });
+          return;
+        }
       }
       const excluded = new Set((cfg.excludedCourses || []).map(normCourse).filter(Boolean));
       const isExcluded = (name) => {
@@ -587,7 +607,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const pageHash = pageText ? 'pg:' + simpleHash(activeCourse + '|' + pageText.slice(0, 4000)) : '';
       const shouldSendPageText = Boolean(pageText.length >= 20 && (msg.force || !sentSet.has(pageHash)));
 
-      if (newCourses.length === 0 && filteredItems.length === 0 && filteredStructured.length === 0 && filteredSharedFiles.length === 0 && !shouldSendPageText) {
+      const rawChatMsgs = Array.isArray(msg.chatMessages) ? msg.chatMessages.slice(-80) : [];
+      const sanitizedChatMsgs = (incomingSourceType === 'whatsapp' ? rawChatMsgs : [])
+        .filter((cm) => cm && typeof cm === 'object' && (cm.text || cm.externalMessageId))
+        .map((cm) => ({
+          externalMessageId: String(cm.externalMessageId || '').slice(0, 160),
+          direction: cm.direction === 'out' ? 'out' : 'in',
+          status: cm.direction === 'out' && ['sent', 'delivered', 'read'].includes(String(cm.status || '')) ? String(cm.status) : (cm.direction === 'out' ? 'delivered' : ''),
+          sender: String(cm.sender || '').slice(0, 80),
+          preMeta: String(cm.preMeta || '').slice(0, 160),
+          text: String(cm.text || '').slice(0, 2000),
+          quotedSender: String(cm.quotedSender || '').slice(0, 80),
+          quotedText: String(cm.quotedText || '').slice(0, 240),
+        }));
+
+      if (newCourses.length === 0 && filteredItems.length === 0 && filteredStructured.length === 0 && filteredSharedFiles.length === 0 && sanitizedChatMsgs.length === 0 && !shouldSendPageText) {
         sendResponse({ ok: true, accepted: 0, addedCount: 0, updatedCount: 0, duplicateCount: 0, coursesAccepted: 0, skipped: true });
         return;
       }
@@ -624,6 +658,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         items: filteredItems,
         structuredItems: filteredStructured,
         sharedFiles: filteredSharedFiles,
+        chatMessages: sanitizedChatMsgs,
+        groupSubtitle: incomingSourceType === 'whatsapp' && typeof msg.groupSubtitle === 'string' ? msg.groupSubtitle.slice(0, 120) : '',
+        membersCount: incomingSourceType === 'whatsapp' ? Math.max(0, Math.min(100000, parseInt(msg.membersCount || 0, 10) || 0)) : 0,
         pageText: shouldSendPageText ? pageText : '',
         pageLinks,
         timeZone: (typeof Intl !== 'undefined' && Intl.DateTimeFormat().resolvedOptions().timeZone) || 'Africa/Cairo',
