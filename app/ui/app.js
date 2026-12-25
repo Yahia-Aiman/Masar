@@ -5411,6 +5411,16 @@ document.addEventListener('dragend', () => {
   $$('.kanban-col.drag-over').forEach((el) => el.classList.remove('drag-over'));
 });
 
+document.addEventListener('change', (e) => {
+  if (e.target && e.target.dataset && e.target.dataset.teamsCourseSelect === '1') {
+    teamsCourseId = String(e.target.value || '');
+    teamsPath = ['General'];
+    teamsFileType = 'all';
+    teamsSearch = '';
+    render();
+  }
+});
+
 let waSearchDeb = null;
 let teamsSearchDeb = null;
 document.addEventListener('input', (e) => {

@@ -4790,6 +4790,115 @@ if (!cfg.apiKey || !cfg.projectId) {{
             self._send_json({"ok": True, "publishedCount": len(published_meta), "sheets": published_meta})
             return
 
+        if p.startswith("/api/grades/admin/sheets/") and p.endswith("/update"):
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            sid = p[len("/api/grades/admin/sheets/"):-len("/update")].strip("/")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid):
+                self._send_json({"error": "معرف الشيت غير صالح"}, 400)
+                return
+            if not isinstance(body, dict):
+                self._send_json({"error": "صيغة الطلب غير صالحة"}, 400)
+                return
+            for meta_key in ("courseId", "courseName", "courseCode", "assessmentName"):
+                if meta_key in body and body[meta_key] is not None and not isinstance(body[meta_key], str):
+                    self._send_json({"error": f"الحقل {meta_key} يجب أن يكون نصاً"}, 400)
+                    return
+            with DB_LOCK:
+                sheets = DB.get("gradeSheets") or []
+                target = next((s for s in sheets if s.get("id") == sid), None)
+                if target is None:
+                    self._send_json({"error": "الشيت غير موجود"}, 404)
+                    return
+                course_id = str((body["courseId"] if body.get("courseId") is not None else "") if "courseId" in body else (target.get("courseId") or "")).strip()[:80]
+                course_name = str((body["courseName"] if body.get("courseName") is not None else "") if "courseName" in body else (target.get("courseName") or "")).strip()[:160]
+                course_code = str((body["courseCode"] if body.get("courseCode") is not None else "") if "courseCode" in body else (target.get("courseCode") or "")).strip()[:32]
+                assessment_name = str((body["assessmentName"] if body.get("assessmentName") is not None else "") if "assessmentName" in body else (target.get("assessmentName") or "")).strip()[:100]
+                max_score_raw = body["maxScore"] if "maxScore" in body else target.get("maxScore")
+                if isinstance(max_score_raw, bool) or max_score_raw is None:
+                    self._send_json({"error": "الدرجة العظمى غير صالحة (يجب أن تكون رقماً أكبر من 0 وحتى 1000)."}, 400)
+                    return
+                try:
+                    max_score_val = float(str(max_score_raw).strip())
+                except (ValueError, TypeError):
+                    self._send_json({"error": "الدرجة العظمى غير صالحة (يجب أن تكون رقماً أكبر من 0 وحتى 1000)."}, 400)
+                    return
+                if not math.isfinite(max_score_val) or max_score_val <= 0 or max_score_val > 1000:
+                    self._send_json({"error": "تأكد من الدرجة العظمى (أكبر من 0 وحتى 1000)."}, 400)
+                    return
+                if course_id and not course_name:
+                    cobj = next((c for c in (DB.get("courses") or []) if c.get("id") == course_id), None)
+                    if not cobj:
+                        cobj = next((c for c in ((DB.get("catalog") or {}).get("courses") or []) if c.get("id") == course_id), None)
+                    if cobj:
+                        course_name = str(cobj.get("name") or "")
+                        course_code = course_code or str(cobj.get("code") or "")
+                has_rows_payload = "rows" in body or "records" in body
+                raw_rows = body.get("rows") if "rows" in body else body.get("records")
+                if has_rows_payload:
+                    if not isinstance(raw_rows, (list, dict)):
+                        self._send_json({"error": "صيغة صفوف الدرجات غير صالحة."}, 400)
+                        return
+                    iter_rows = raw_rows.values() if isinstance(raw_rows, dict) else raw_rows
+                    for row in iter_rows:
+                        if not isinstance(row, dict):
+                            self._send_json({"error": "يوجد صف درجات غير صالح."}, 400)
+                            return
+                        sc = row.get("score")
+                        if isinstance(sc, bool):
+                            self._send_json({"error": "درجة الطالب يجب أن تكون رقماً صالحاً أو فارغة."}, 400)
+                            return
+                        if sc is not None and str(sc).strip() != "":
+                            try:
+                                sc_val = float(str(sc).strip().replace(",", "."))
+                            except (ValueError, TypeError):
+                                self._send_json({"error": "درجة الطالب يجب أن تكون رقماً صالحاً أو فارغة."}, 400)
+                                return
+                            if not math.isfinite(sc_val) or sc_val < 0 or sc_val > 1000:
+                                self._send_json({"error": "درجة الطالب خارج النطاق المسموح (0 إلى 1000)."}, 400)
+                                return
+                else:
+                    raw_rows = target.get("records") or {}
+                now = iso_now()
+                norm_sh = grades_engine.normalize_grade_sheet({
+                    "id": target["id"],
+                    "courseId": course_id,
+                    "courseName": course_name,
+                    "courseCode": course_code,
+                    "assessmentName": assessment_name,
+                    "maxScore": max_score_val,
+                    "records": raw_rows,
+                    "updatedAt": now,
+                }, now)
+                if not norm_sh:
+                    self._send_json({"error": "تأكد من اسم المادة والتقييم والدرجة العظمى (أكبر من 0 وحتى 1000)."}, 400)
+                    return
+                if not norm_sh["records"]:
+                    self._send_json({"error": "لا توجد صفوف درجات صالحة للحفظ."}, 400)
+                    return
+                target["courseId"] = norm_sh["courseId"]
+                target["courseName"] = norm_sh["courseName"]
+                target["courseCode"] = norm_sh["courseCode"]
+                target["assessmentName"] = norm_sh["assessmentName"]
+                target["maxScore"] = norm_sh["maxScore"]
+                target["records"] = norm_sh["records"]
+                target["updatedAt"] = now
+                prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
+                if prof["universityId"]:
+                    sem_id = DB["settings"].get("activeSemesterId")
+                    sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                    DB["myGradesCache"] = grades_engine.build_student_personal_grades(sheets, prof, sem_courses)
+                SYNC_VERSION += 1
+                save_db(DB)
+                meta = grades_engine.summarize_grade_sheet_meta(target)
+            self._send_json({"ok": True, "sheet": meta})
+            return
+
         if p.startswith("/api/grades/admin/sheets/") and p.endswith("/delete"):
             client_ip = str(self.client_address[0] if self.client_address else "local")
             sid = p[len("/api/grades/admin/sheets/"):-len("/delete")].strip("/")

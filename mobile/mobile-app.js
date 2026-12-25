@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.24.20';
+const APP_BUILD = '2026.12.25.21';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   return /^https?:\/\//i.test(s) ? s : '';
@@ -478,8 +478,9 @@ function mergeListById(localList, cloudList, deletedIds) {
   return { list: out, needPush };
 }
 
-function mergeCloudSnapshot(cloudSnap) {
+function mergeCloudSnapshot(cloudSnap, opts = {}) {
   if (!cloudSnap || typeof cloudSnap !== 'object') return { needPush: true, newlyArrived: [] };
+  const forceGradesFromCloud = Boolean(opts && opts.forceGradesFromCloud);
   const cutoffMs = Date.now() - 60 * 86400000;
   const mergedDel = {};
   for (const src of [dbState.deletedIds || {}, cloudSnap.deletedIds || {}]) {
@@ -628,11 +629,15 @@ function mergeCloudSnapshot(cloudSnap) {
     }
   }
   if (cloudSnap.myGradesCache && typeof cloudSnap.myGradesCache === 'object') {
+    const hasPendingLocal = localStorage.getItem(LS_PENDING) === '1';
     const locMgTs = parseTs(dbState.myGradesCache?.syncedAt || dbState.myGradesCache?.profile?.updatedAt || '');
     const cldMgTs = parseTs(cloudSnap.myGradesCache?.syncedAt || cloudSnap.myGradesCache?.profile?.updatedAt || '');
-    if (!dbState.myGradesCache || cldMgTs > locMgTs + 500) {
+    const shouldForce = Boolean(forceGradesFromCloud && !hasPendingLocal);
+    if (shouldForce || !dbState.myGradesCache || cldMgTs > locMgTs + 500) {
       dbState.myGradesCache = cloudSnap.myGradesCache;
-      if (window.MasarPersonalGrades?.saveOfflineCache) {
+      if (window.MasarPersonalGrades?.setSyncedData) {
+        window.MasarPersonalGrades.setSyncedData(cloudSnap.myGradesCache, false);
+      } else if (window.MasarPersonalGrades?.saveOfflineCache) {
         window.MasarPersonalGrades.saveOfflineCache(cloudSnap.myGradesCache);
       }
     }
@@ -750,6 +755,51 @@ async function pushStateToCloud() {
     updateSyncPill('err', 'فشلت المزامنة');
     return { ok: false, reason: syncStatus.error };
   }
+}
+
+let activePullPromise = null;
+async function pullStateFromCloudServer({ forceServer = true, skipRender = false } = {}) {
+  if (!navigator.onLine) {
+    return { ok: false, error: 'أنت أوفلاين حالياً — تحقق من اتصال الإنترنت.' };
+  }
+  if (!currentUser || !fbDb || !fbModules) {
+    return { ok: false, error: 'سجّل الدخول بحساب جوجل أولاً لمزامنة أحدث بياناتك.' };
+  }
+  if (activePullPromise) return activePullPromise;
+  activePullPromise = (async () => {
+    try {
+      updateSyncPill('idle', 'جاري سحب التحديثات...');
+      const ref = fbModules.doc(fbDb, 'users', currentUser.uid, 'masar', 'state');
+      const snap = (forceServer && typeof fbModules.getDocFromServer === 'function')
+        ? await fbModules.getDocFromServer(ref)
+        : await fbModules.getDoc(ref);
+      let needPush = false;
+      if (snap && snap.exists && snap.exists()) {
+        const pj = snap.data()?.payloadJson;
+        if (pj) {
+          const cloudObj = JSON.parse(pj);
+          const merged = mergeCloudSnapshot(cloudObj, { forceGradesFromCloud: localStorage.getItem(LS_PENDING) !== '1' });
+          needPush = Boolean(merged.needPush);
+          if (merged.newlyArrived && merged.newlyArrived.length > 0) notifyNewSyncedItems(merged.newlyArrived);
+        }
+      }
+      if (window.MasarCatalog?.runAutoDeltaSync) {
+        void window.MasarCatalog.runAutoDeltaSync(false).catch(() => {});
+      }
+      syncStatus.lastAt = isoNow();
+      syncStatus.error = '';
+      updateSyncPill('live', 'متزامن ✓');
+      if (!skipRender) render();
+      return { ok: true, needPush, data: dbState.myGradesCache || null };
+    } catch (err) {
+      syncStatus.error = err?.message || String(err || 'network_error');
+      updateSyncPill('err', 'فشل التحديث');
+      return { ok: false, error: 'تعذر سحب أحدث البيانات — تحقق من الاتصال وحاول مجدداً.' };
+    } finally {
+      activePullPromise = null;
+    }
+  })();
+  return activePullPromise;
 }
 
 function updateSyncPill(kind, label) {
@@ -1477,13 +1527,17 @@ function finalsCountdownHTML() {
     .slice(0, 5);
   if (!finalsExams.length) return '';
   const todayMs = asDate(today()).getTime();
-  return '<div class="panel finals-countdown" style="margin-bottom:10px"><strong style="font-size:.86rem">العد التنازلي للفاينال (' + finalsExams.length + ')</strong>' +
+  return '<section class="panel finals-countdown" aria-label="العد التنازلي للفاينال">' +
+    '<div class="finals-head"><strong>العد التنازلي للفاينال</strong><span class="count">' + finalsExams.length + '</span></div>' +
     '<div class="finals-grid">' + finalsExams.map((t) => {
       const p = taskLocalParts(t), ci = getCourseIdentity(courseById(t.courseId));
       const dLeft = Math.max(0, Math.round((asDate(p.day).getTime() - todayMs) / 86400000));
       const lbl = dLeft === 0 ? 'اليوم!' : dLeft === 1 ? 'غداً' : 'بعد ' + dLeft + ' ي';
-      return '<button type="button" class="finals-chip" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '"><span class="finals-days">' + esc(lbl) + '</span><bdi>' + esc(ci.alias) + '</bdi><small>' + fullDate(p.day) + '</small></button>';
-    }).join('') + '</div></div>';
+      return '<button type="button" class="finals-chip" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '">' +
+        '<span class="finals-days">' + esc(lbl) + '</span>' +
+        '<span class="finals-title"><bdi>' + esc(ci.alias) + '</bdi></span>' +
+        '<small class="finals-date">' + fullDate(p.day) + '</small></button>';
+    }).join('') + '</div></section>';
 }
 
 function cal(big = false) {
@@ -3549,9 +3603,20 @@ async function action(a, v) {
       updateSyncPill('offline', 'سجّل بجوجل'); close(); render(); toast('تم تسجيل الخروج ومسح البيانات المحلية');
       break;
     case 'syncNow': {
-      const res = await pushStateToCloud();
-      if (res && res.ok) toast('تمت المزامنة بنجاح ✓');
-      else toast('لم تتم المزامنة: ' + (res?.reason || 'تحقق من الاتصال'));
+      toast('جاري سحب أحدث التحديثات...');
+      const pulled = await pullStateFromCloudServer({ forceServer: true });
+      if (!pulled.ok) {
+        toast(pulled.error || 'تعذر التحديث — تحقق من الاتصال');
+        break;
+      }
+      if (pulled.needPush) {
+        const pushed = await pushStateToCloud();
+        if (!pushed.ok) {
+          toast('تم سحب التحديثات لكن تعذر رفع التعديلات المحلية: ' + (pushed.reason || ''));
+          break;
+        }
+      }
+      toast('تم التحديث والمزامنة بنجاح ✓');
       break;
     }
     case 'checkMobileUpdate':
@@ -4120,9 +4185,21 @@ window.addEventListener('masar:catalog-synced', () => {
   if (currentUser) scheduleCloudPush();
 });
 
+document.addEventListener('change', (e) => {
+  if (e.target && e.target.dataset && e.target.dataset.teamsCourseSelect === '1') {
+    teamsCourseId = String(e.target.value || '');
+    teamsPath = ['General'];
+    teamsFileType = 'all';
+    teamsSearch = '';
+    render();
+  }
+});
+
 window.MasarPersonalGrades?.bindEvents(() => ({
   courses: semesterCourses(),
   render: () => render(),
+  onToast: (msg) => toast(msg),
+  onMobileRefresh: () => pullStateFromCloudServer({ forceServer: true, skipRender: true }),
   onProfileSaved: (prof, pg) => {
     dbState.settings = dbState.settings || {};
     dbState.settings.studentProfile = prof;

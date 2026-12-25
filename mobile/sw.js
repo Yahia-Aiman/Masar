@@ -1,5 +1,5 @@
 // Masar Mobile PWA Service Worker — Offline App Shell, Catalog & PDF Cache + Android Notifications
-const CACHE_NAME = 'masar-pwa-v20';
+const CACHE_NAME = 'masar-pwa-v21';
 const PDF_CACHE_NAME = 'masar-pdfs-v1';
 const ALERTS_CACHE_NAME = 'masar-alerts-v1';
 const ALERTS_STATE_KEY = '/__masar_alerts_state.json';
@@ -151,6 +151,11 @@ self.addEventListener('fetch', (event) => {
         });
       })
     );
+    return;
+  }
+
+  // Never cache any other authenticated /api/* endpoint (e.g., /api/grades/*, /api/catalog/meta)
+  if (url.origin === self.location.origin && url.pathname.startsWith('/api/')) {
     return;
   }
 

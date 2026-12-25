@@ -411,7 +411,7 @@
 
     filesToShow = filesToShow.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase(), 'ar'));
 
-    // Sidebar / Course Rail
+    // Sidebar / Course Rail (Desktop) + Compact Dropdown Picker (Mobile <= 768px)
     const courseRailHtml = '<aside class="te-rail" aria-label="مواد Microsoft Teams">' +
       '<div class="te-rail-title">مواد Teams</div>' +
       '<div class="te-rail-list">' +
@@ -421,10 +421,19 @@
           '" data-act="teamsCourse" data-v="' + esc(ce.id) + '" aria-pressed="' + isOn + '">' +
           '<span class="te-course-dot" style="background:' + esc(safeHexColor(ce.color)) + '"></span>' +
           '<span class="te-course-name"><bdi>' + esc(ce.name) + '</bdi></span>' +
-          '<span class="te-course-cnt">' + ce.count + '</span>' +
+          '<span class="te-course-cnt">' + (Number(ce.count) || 0) + '</span>' +
           '</button>';
       }).join('') +
       '</div></aside>';
+
+    const mobileCoursePickerHtml = '<div class="te-mobile-course-picker">' +
+      '<label for="teCourseSelect" class="te-mobile-lbl">المادة</label>' +
+      '<select id="teCourseSelect" class="te-course-select" data-teams-course-select="1" aria-label="اختر المادة">' +
+      courseEntries.map((ce) => (
+        '<option value="' + esc(ce.id) + '"' + (ce.id === activeCourseId ? ' selected' : '') + '>' +
+        esc(ce.name) + ' (' + (Number(ce.count) || 0) + ')</option>'
+      )).join('') +
+      '</select></div>';
 
     // Breadcrumb Navigation (Documents > General > Class Materials > ...)
     const crumbs = ['Documents', ...resolvedPath];
@@ -469,11 +478,13 @@
     // Folder Rows
     const folderRowsHtml = foldersToShow.map((fld) => {
       const encPath = fld.path.map((s) => encodeURIComponent(s)).join('/');
+      const fldMeta = [fld.latestModified, fld.modifiedBy].filter(Boolean).join(' · ');
       return '<div class="te-row te-row-folder" role="row">' +
         '<div class="te-cell te-col-name" role="gridcell">' +
         '<button type="button" class="te-name-btn" data-act="teamsOpenFolder" data-v="' + esc(encPath) + '">' +
         svgFolder(fld.name) +
-        '<span class="te-item-title"><bdi>' + esc(fld.name) + '</bdi></span>' +
+        '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(fld.name) + '</bdi></span>' +
+        '<span class="te-mobile-meta"><bdi>' + esc(fld.totalFiles + ' ملف' + (fldMeta ? ' · ' + fldMeta : '')) + '</bdi></span></span>' +
         '<span class="te-folder-cnt">' + fld.totalFiles + ' ملف</span>' +
         '</button>' +
         '</div>' +
@@ -506,19 +517,25 @@
         ? '<span class="te-local-badge" title="' + esc(localStat && localStat.pageCount ? (localStat.pageCount + ' صفحة') : 'متاح أوفلاين') + '">محمّل ✓</span>'
         : '';
 
+      const fileMobileMeta = [f.modifiedAt, f.modifiedBy].filter(Boolean).join(' · ');
+      const mobileMetaHtml = fileMobileMeta
+        ? '<span class="te-mobile-meta"><bdi>' + esc(fileMobileMeta) + '</bdi></span>'
+        : '';
       const nameControl = primaryAct
         ? '<button type="button" class="te-name-btn" ' + primaryAct + '>' +
           svgFileBadge(f.fileType) +
           '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span>' +
           (f.relSubPath ? '<span class="te-subpath"><bdi>' + esc(f.relSubPath) + '</bdi></span>' : '') +
+          mobileMetaHtml +
           '</span>' + localBadge + '</button>'
         : (f.originalUrl
           ? '<a class="te-name-btn" href="' + esc(f.originalUrl) + '" target="_blank" rel="noopener noreferrer">' +
             svgFileBadge(f.fileType) +
             '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span>' +
             (f.relSubPath ? '<span class="te-subpath"><bdi>' + esc(f.relSubPath) + '</bdi></span>' : '') +
+            mobileMetaHtml +
             '</span></a>'
-          : '<span class="te-name-btn">' + svgFileBadge(f.fileType) + '<span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span></span>');
+          : '<span class="te-name-btn">' + svgFileBadge(f.fileType) + '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span>' + mobileMetaHtml + '</span></span>');
 
       const previewBtn = canPreview
         ? '<button type="button" class="te-act-btn te-act-pv" data-act="previewModal" data-v="' + esc(t.id + '|' + attId) + '" title="معاينة PDF">معاينة</button>'
@@ -567,6 +584,7 @@
 
     return '<div class="te-shell">' +
       courseRailHtml +
+      mobileCoursePickerHtml +
       '<section class="te-main">' +
       breadcrumbHtml +
       filterBarHtml +

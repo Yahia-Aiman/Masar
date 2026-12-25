@@ -21,9 +21,11 @@ HOSTING_API = "https://firebasehosting.googleapis.com/v1beta1"
 
 LOCAL_VERSION_INFO = {
     "version": "4.0.0",
-    "build": "2026.12.24.20",
-    "releasedAt": "2026-12-24T23:30:00+02:00",
+    "build": "2026.12.25.21",
+    "releasedAt": "2026-12-25T02:25:00+02:00",
     "changes": [
+        "إصلاح زر التحديث ومزامنة الدرجات الفورية على الموبايل (getDocFromServer + spinner + توست واضح) وإضافة تعديل شيتات الدرجات المنشورة للأدمن",
+        "إصلاح تخطيط «العد التنازلي للفاينال» وقسم «المحاضرات» على الموبايل بتصميم متجاوب كامل (قائمة اختيار مادة، breadcrumbs أفقية، وبطاقات 44px بدون scroll أفقي)",
         "إضافة كتالوج المواد المركزي (Course Catalog) مع مزامنة Delta ذكية ووضع الإدارة (Admin) المحمي بكلمة مرور مشفّرة (scrypt)، وتخزين ملفات PDF أوفلاين في IndexedDB، والنشر المباشر من إضافة Teams",
         "إضافة ميزة «مسح صورة (OCR) والدمج الذكي» على الموبايل والكمبيوتر: استخراج النص العربي والإنجليزي + جداول القاعات وأرقام المقاعد (نظام ابن الهيثم وغيره) ودمج كل الامتحانات دفعة واحدة تلقائياً بدون تكرار",
         "مزامنة تصميم الموبايل (PWA) مع الكمبيوتر: لوحة كانبان ثلاثية الأعمدة (انتظار / قيد التنفيذ / مكتملة) مع التبديل بين القائمة والبورد وأزرار نقل سريعة، شريط أشهر وأيام تفاعلي، بطاقة أولوية ومؤشر تقدّم الفصل، أدوات سريعة، المواعيد القادمة، أشرطة تقدّم المواد، وشارة احتفال بالإنجاز",
@@ -217,6 +219,8 @@ def deploy_mobile_to_firebase_hosting(project_id: str, access_token: str, mobile
                     {"glob": "/masar-catalog.js", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                     {"glob": "/masar-personal-grades.js", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                     {"glob": "/masar-personal-grades.css", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                    {"glob": "/masar-teams-explorer.js", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
+                    {"glob": "/masar-teams-explorer.css", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                     {"glob": "/whatsapp-chat.css", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                     {"glob": "/whatsapp-chat.js", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},
                     {"glob": "/mobile-pwa.css", "headers": {"Cache-Control": "no-cache, no-store, must-revalidate"}},

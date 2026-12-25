@@ -1,6 +1,7 @@
 @font-face{font-family:Masar;src:url(ar.ttf)}@font-face{font-family:Masar;src:url(arb.ttf);font-weight:700}
 @font-face{font-family:Inter;src:url(en.ttf)}@font-face{font-family:Inter;src:url(enb.ttf);font-weight:700}
 *{box-sizing:border-box} :root{color-scheme:dark;--accent:#bba6ff;--sub:#a09fb2;--line:#ffffff12;--thin:#ffffff0e;--bg:#0d0d13;--surface:rgba(25,25,35,.86);--shade:#ffffff08;--pad:26px;--rh:81px;--gap:22px;--text:#f5f4fb;--muted:#a09fb2;--lift:#161621;--hover:#ffffff0f;--edge:#ffffff14;--brand:#bca7ff;--active:#ae8bff29;--good:#89ddcd;--bad:#ff858e;--focus:#231b3d;--tint:#bba6ff}
+html,body{overflow-x:clip;max-width:100%}
 body{margin:0;color:#f5f4fb;background:var(--bg);font:16px/1.6 Inter,Masar,sans-serif;min-height:100vh}
 #wall{position:fixed;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(ellipse 50% 65% at 85% -12%,#49377d44,transparent),radial-gradient(ellipse 50% 60% at 4% 25%,#30265338,transparent)}
 body[data-w="plain"] #wall{background:none}body[data-w="aurora"] #wall{background:radial-gradient(ellipse at 10% 10%,#4c3c7d,transparent 70%),radial-gradient(ellipse at 90% 80%,#174754,transparent 65%),#111224}
@@ -243,6 +244,27 @@ dialog.preview-modal .preview-frame,dialog.preview-modal .preview-img{height:68v
 .stat-box small{font-size:12.5px;color:var(--sub)}
 [hidden]{display:none!important}
 .cg-panel,.pdf-lib-bar,.rev-progress,dialog .panel{padding:16px 18px}
+/* Finals Countdown (responsive Glass-Dock card for Desktop & Mobile 360px-430px) */
+.finals-countdown{padding:14px 16px;margin-bottom:12px;display:flex;flex-direction:column;gap:10px}
+.finals-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.finals-head strong{font-size:15px;font-weight:700;color:var(--text)}
+.finals-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(155px,100%),1fr));gap:10px}
+.finals-chip{display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;gap:5px;padding:11px 12px;min-height:76px;border-radius:14px;border:1px solid color-mix(in srgb,var(--tint,var(--accent)) 32%,var(--line));border-inline-start:3px solid var(--tint,var(--accent));background:color-mix(in srgb,var(--tint,var(--accent)) 10%,var(--shade));text-align:right;white-space:normal;min-width:0;overflow:hidden}
+.finals-chip:hover{background:color-mix(in srgb,var(--tint,var(--accent)) 18%,var(--shade))}
+.finals-days{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;background:color-mix(in srgb,var(--tint,var(--accent)) 22%,transparent);color:var(--tint,var(--accent));line-height:1.3}
+.finals-title{font-size:13.5px;font-weight:700;color:var(--text);line-height:1.35;overflow-wrap:anywhere;width:100%}
+.finals-date{font-size:11.5px;color:var(--sub);line-height:1.3;overflow-wrap:anywhere}
+@media(max-width:480px){
+  .finals-countdown{padding:12px 13px}
+  .finals-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .finals-chip{padding:10px;min-height:72px}
+}
+@media(max-width:340px){
+  .finals-grid{grid-template-columns:minmax(0,1fr)}
+}
+html.light .finals-chip{background:color-mix(in srgb,var(--tint,var(--accent)) 8%,#fff);border-color:color-mix(in srgb,var(--tint,var(--accent)) 30%,#221c3a1a)}
+html.light .finals-title{color:#1d1730}
+html.light .finals-days{color:#2f2454}
 .view-switch,.tabs{display:inline-flex;flex-wrap:wrap;gap:4px;background:#ffffff09;border-radius:12px;padding:4px}
 .view-switch button,.tab{height:34px;padding:0 12px;border-radius:9px;font-size:13.5px;color:var(--sub)}
 .view-switch button.active,.tab.active{background:#ffffff14;color:#fff}

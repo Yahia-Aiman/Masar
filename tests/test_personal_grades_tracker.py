@@ -539,6 +539,50 @@ class TestPersonalGradesApiAndPrivacy(unittest.TestCase, _IsolatedServerMixin):
         self.assertEqual(code, 200, pub3)
         self.assertEqual(pub3["sheets"][0]["recordCount"], 1)
 
+        # 8c. Admin edit sheet in place (metadata + student edit/add/remove + NaN rejection)
+        code, _ = self._req("POST", f"/api/grades/admin/sheets/{sheet_id}/update", {"assessmentName": "Bad"}, auth=True)
+        self.assertIn(code, (401, 403))
+
+        code, upd = self._req(
+            "POST",
+            f"/api/grades/admin/sheets/{sheet_id}/update",
+            {
+                "courseName": "Linear Algebra II",
+                "courseCode": "MATH102",
+                "assessmentName": "Midterm Exam",
+                "maxScore": 20,
+                "rows": [
+                    {"studentId": "2505065", "studentName": "Omar Mahmoud", "score": 18.5, "absent": False},
+                    {"studentId": "2605099", "studentName": "Added Student", "score": 15.0, "absent": False},
+                ],
+            },
+            admin_token=admin_tok,
+        )
+        self.assertEqual(code, 200, upd)
+        self.assertEqual(upd["sheet"]["id"], sheet_id)
+        self.assertEqual(upd["sheet"]["courseName"], "Linear Algebra II")
+        self.assertEqual(upd["sheet"]["assessmentName"], "Midterm Exam")
+        self.assertEqual(upd["sheet"]["maxScore"], 20.0)
+        self.assertEqual(upd["sheet"]["recordCount"], 2)
+
+        # Restore student profile after backup import test and verify in-place edit reflects immediately
+        code, _ = self._req("POST", "/api/profile/student", {"fullName": "Omar Mahmoud", "universityId": "2505065"})
+        self.assertEqual(code, 200)
+        code, me_upd = self._req("GET", "/api/grades/me")
+        self.assertEqual(code, 200)
+        self.assertEqual(me_upd["summary"]["totalEarned"], 18.5)
+        self.assertEqual(me_upd["summary"]["totalGradedMax"], 20.0)
+        self.assertEqual(me_upd["courses"][0]["assessments"][0]["name"], "Midterm Exam")
+
+        # Invalid maxScore rejected cleanly
+        code, bad_upd = self._req(
+            "POST",
+            f"/api/grades/admin/sheets/{sheet_id}/update",
+            {"maxScore": 0},
+            admin_token=admin_tok,
+        )
+        self.assertEqual(code, 400, bad_upd)
+
         code, deleted = self._req("POST", f"/api/grades/admin/sheets/{sheet_id}/delete", {}, admin_token=admin_tok)
         self.assertEqual(code, 200, deleted)
         code, me_after = self._req("GET", "/api/grades/me")
@@ -632,6 +676,31 @@ PG.state.preview = {{
 const htmlAdmin = PG.renderSection({{ courses: [] }});
 assert(htmlAdmin.includes('أول 250 صف من أصل 260'), 'Missing >250 truncation notice');
 assert(htmlAdmin.includes('data-pg-replace-all="1"'), 'Missing replaceAll checkbox');
+
+// 4. Published sheet Edit button + in-place editor rendering + XSS safety
+PG.state.adminSheets = [{{ id: 'gs_1', courseName: 'Linear Algebra', assessmentName: 'Quiz 1', maxScore: 10, scoredCount: 1, recordCount: 1 }}];
+PG.state.editingSheet = {{
+  id: 'gs_1', courseId: '', courseName: 'Linear <b>Alg</b>', courseCode: 'MATH101',
+  assessmentName: 'Quiz 1', maxScore: 10,
+  rows: [{{ rowNum: 1, studentId: '2505065', studentName: '<script>x()</script>', score: 9, invalidText: null }}],
+}};
+const htmlEdit = PG.renderSection({{ courses: [{{ id: 'c1', name: 'Linear Algebra' }}] }});
+assert(htmlEdit.includes('data-pg-act="editSheet"'), 'Missing Edit button on published sheet');
+assert(htmlEdit.includes('data-pg-act="saveEditSheet"'), 'Missing Save Edit button');
+assert(htmlEdit.includes('data-pg-edit-search="1"'), 'Missing student search in editor');
+assert(htmlEdit.includes('data-pg-edit-replace-file="1"'), 'Missing optional replace file input');
+assert(!htmlEdit.includes('<script>x()</script>'), 'XSS leaked in edit sheet');
+assert(!/\\s(onclick|onchange|oninput|onsubmit|onerror|onload)=/i.test(htmlEdit), 'Inline handler in edit sheet');
+
+// 5. setSyncedData updates in-memory state immediately (mobile sync fix)
+PG.state.showAdmin = false;
+PG.setSyncedData({{
+  ok: true,
+  profile: {{ fullName: 'Omar', universityId: '2505065' }},
+  summary: {{ totalEarned: 19, totalGradedMax: 20, percentage: 95, assessmentCount: 1, courseCount: 1 }},
+  courses: [],
+}}, false);
+assert(PG.state.data && PG.state.data.summary.totalEarned === 19, 'setSyncedData did not update state.data');
 console.log('PG_VM_PASS');
 """
         res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False, encoding="utf-8")
