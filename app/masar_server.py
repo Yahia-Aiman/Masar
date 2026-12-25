@@ -4931,6 +4931,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "ok": True,
                     "authState": auth_st,
                     "driveCache": d_cache,
+                    "hasDriveToken": bool(d_cache.get("hasDriveFile")),
                     "accountEmail": str(s.get("firebaseEmail") or ""),
                     "hasCredentials": bool(uid_str and s.get("firebaseRefreshToken") and (s.get("firebaseConfig") or {}).get("projectId")),
                     "integrations": integrations,
@@ -8887,6 +8888,7 @@ def sync_queue_worker_loop():
             def _on_cat_changed():
                 with DB_LOCK:
                     admin_studio_engine.sync_catalog_urls_into_studio(DB)
+                    _merge_enrolled_catalog_if_needed(DB)
                     global SYNC_VERSION
                     SYNC_VERSION += 1
                     save_db(DB)

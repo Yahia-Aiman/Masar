@@ -831,7 +831,7 @@ async function pullPublicCatalogFromCloud({ forceServer = true } = {}) {
       saveLocalState();
       pulled = true;
     }
-    if (pulled && Array.isArray(dbState.enrolledCourseIds) && dbState.enrolledCourseIds.length > 0 && window.MasarCatalog?.syncEnrolledFromCatalog) {
+    if ((pulled || forceServer) && Array.isArray(dbState.enrolledCourseIds) && dbState.enrolledCourseIds.length > 0 && window.MasarCatalog?.syncEnrolledFromCatalog) {
       try {
         window.MasarCatalog.syncEnrolledFromCatalog();
         dbState = loadLocalState();

@@ -996,6 +996,13 @@
     drawerBackdrop.hidden = false;
   }
 
+  function isDriveAuthGranted(data) {
+    if (!data || typeof data !== 'object') return false;
+    if (data.hasDriveToken) return true;
+    if (data.driveCache && data.driveCache.hasDriveFile) return true;
+    return Boolean(data.authState && data.authState.drivePermissionState === 'connected_ready');
+  }
+
   function startDriveAuthPolling(statusEl) {
     clearInterval(authPollTimer);
     let tries = 0;
@@ -1013,7 +1020,7 @@
         return;
       }
       const r = await apiReq('GET', '/api/auth/status');
-      if (r.ok && r.data && r.data.hasDriveToken) {
+      if (r.ok && isDriveAuthGranted(r.data)) {
         clearInterval(authPollTimer);
         authPollTimer = null;
         closeDrawer();
@@ -1448,7 +1455,7 @@
     }
     else if (act === 'checkDriveAuthNow') {
       const r = await apiReq('GET', '/api/auth/status');
-      if (r.ok && r.data && r.data.hasDriveToken) {
+      if (r.ok && isDriveAuthGranted(r.data)) {
         closeDrawer();
         showToast('تم التحقق من صلاحية Google Drive ✓ جاري استكمال الرفع.');
         await refreshState({ silent: true });
