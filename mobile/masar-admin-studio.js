@@ -765,18 +765,18 @@
       '<small class="muted">ارفع ملف <strong>General.zip</strong> اللي نزلته من Teams، أو اختر المجلد المفكوك من جهازك، أو الصق مسار المجلد المحلي — سيتم حفظ كل الفولدرات الفرعية في الكتالوج المركزي مباشرة (بدون التأثير على وضع الطالب عندك).</small>' +
       '<label class="field">المادة الهدف<select id="masImpCourseSel">' + opts + '</select></label>' +
       '<label class="field">اسم مادة جديدة (إذا اخترت «مادة جديدة»)<input id="masImpCourseName" placeholder="مثال: Discrete fall 2026"></label>' +
-      '<label class="field" style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="masImpPublished" checked style="width:16px;height:16px">نشر الملفات مباشرة للطلاب في الكتالوج</label>' +
-      '<div class="panel pad" style="display:grid;gap:8px">' +
+      '<label class="mas-check-row"><input type="checkbox" id="masImpPublished" checked><span>نشر الملفات مباشرة للطلاب في الكتالوج</span></label>' +
+      '<div class="mas-import-card">' +
       '<strong>1) رفع ملف ZIP مباشر (الأسهل — حتى 150 MB)</strong>' +
-      '<input type="file" id="masImpZipFile" accept=".zip">' +
+      '<input type="file" id="masImpZipFile" class="mas-import-file" accept=".zip">' +
       '<button type="button" class="primary" data-mas-d="runImportZip">استيراد ملف General.zip</button>' +
       '</div>' +
-      '<div class="panel pad" style="display:grid;gap:8px">' +
+      '<div class="mas-import-card">' +
       '<strong>2) اختيار مجلد General مفكوك من المتصفح</strong>' +
-      '<input type="file" id="masImpDirFiles" webkitdirectory multiple>' +
+      '<input type="file" id="masImpDirFiles" class="mas-import-file" webkitdirectory multiple>' +
       '<button type="button" class="soft" data-mas-d="runImportDirPicker">رفع ملفات المجلد المحدد</button>' +
       '</div>' +
-      '<div class="panel pad" style="display:grid;gap:8px">' +
+      '<div class="mas-import-card">' +
       '<strong>3) استيراد فوري من مسار مجلد على الكمبيوتر</strong>' +
       '<input id="masImpLocalPath" dir="ltr" placeholder="C:\\Users\\...\\Downloads\\General">' +
       '<button type="button" class="outline" data-mas-d="runImportLocalPath">استيراد فوري من المسار</button>' +

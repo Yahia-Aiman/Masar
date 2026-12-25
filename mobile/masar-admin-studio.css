@@ -439,11 +439,60 @@
 
 .mas-drawer-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 18px 20px;
-  display: grid;
+  display: flex;
+  flex-direction: column;
   gap: 12px;
-  align-content: start;
+}
+
+.mas-drawer-body > * {
+  flex: 0 0 auto;
+}
+
+.mas-check-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 9px;
+  font-size: 13.5px;
+  color: var(--text, #f5f4fb);
+  cursor: pointer;
+}
+
+.mas-check-row input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  margin: 0;
+}
+
+.mas-import-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line, #ffffff12);
+  background: var(--surface, rgba(25, 25, 35, .86));
+  overflow: visible;
+}
+
+.mas-import-card strong {
+  font-size: 14px;
+  color: var(--text, #f5f4fb);
+}
+
+.mas-import-file {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1.5px dashed color-mix(in srgb, var(--accent, #bba6ff) 45%, var(--line, #ffffff22));
+  background: var(--bg, #0d0d13);
+  color: var(--text, #f5f4fb);
+  font-size: 13px;
+  cursor: pointer;
 }
 
 .mas-drawer-foot {
