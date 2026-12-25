@@ -166,6 +166,49 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
         mob_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
         self.assertIn("syncEnrolledFromCatalog({ reconcileRemovals: false })", mob_js)
 
+    def test_catalog_lectures_with_drive_or_sharepoint_infer_teams_source(self):
+        db = {
+            "settings": {"activeSemesterId": "sem_current"},
+            "semesters": [{"id": "sem_current", "name": "Fall 2026"}],
+            "courses": [{"id": "crs_prog", "semesterId": "sem_current", "name": "Programming I", "code": "P1", "catalogCourseId": "cat_prog", "teamsFolders": []}],
+            "tasks": [{
+                "id": "tsk_old",
+                "semesterId": "sem_current",
+                "courseId": "crs_prog",
+                "title": "Quiz 1",
+                "type": "material",
+                "source": "manual",
+                "sourceType": "catalog",
+                "catalogCourseId": "cat_prog",
+                "catalogItemId": "lec_q1",
+                "attachments": [{"id": "a1", "name": "quiz1.pdf", "originalUrl": "https://drive.google.com/file/d/AbCdEf123456/view"}],
+            }],
+            "enrolledCourseIds": ["cat_prog"],
+            "deletedIds": {},
+        }
+        cat = {
+            "version": 3,
+            "updatedAt": "2026-12-25T19:00:00Z",
+            "courses": [{
+                "id": "cat_prog",
+                "name": "Programming I",
+                "code": "P1",
+                "published": True,
+                "teamsFolders": [],
+                "lectures": [
+                    {"id": "lec_q1", "title": "Quiz 1", "files": [{"id": "f1", "name": "quiz1.pdf", "url": "https://drive.google.com/file/d/AbCdEf123456/view"}]},
+                    {"id": "lec_1", "title": "Lecture 1", "files": [{"id": "f2", "name": "Lecture_1.pdf", "url": "https://alexnationaluniv.sharepoint.com/Lecture_1.pdf"}]},
+                ],
+                "schedule": [],
+            }],
+        }
+        catalog_engine.merge_catalog_into_user_state(db, cat, ["cat_prog"])
+        by_item = {t["catalogItemId"]: t for t in db["tasks"]}
+        self.assertEqual(by_item["lec_q1"]["source"], "teams")
+        self.assertEqual(by_item["lec_q1"]["sourceType"], "teams")
+        self.assertEqual(by_item["lec_1"]["source"], "teams")
+        self.assertEqual(by_item["lec_1"]["sourceType"], "teams")
+
     def test_pwa_v29_and_catalog_parity(self):
         self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.29")
         ver = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))

@@ -624,7 +624,31 @@ def _merge_lecture(tasks: list, user_course: dict, cat_course: dict, lec: dict, 
         lec_folder = " / ".join(lec_folder_path)[:300]
     lec_source = str(lec.get("source") or "").strip().lower()
     if not lec_source:
-        lec_source = "teams" if (lec_folder or lec_folder_path or cat_course.get("teamsFolders")) else "manual"
+        def _is_teams_or_drive_file(fobj) -> bool:
+            if not isinstance(fobj, dict):
+                return False
+            if fobj.get("driveFileId") or fobj.get("localFileId"):
+                return True
+            u = str(fobj.get("url") or "").strip().lower()
+            if not u:
+                return False
+            try:
+                h = (urlparse(u).hostname or "").lower()
+            except Exception:
+                return False
+            return (
+                h in ("teams.cloud.microsoft", "teams.microsoft.com", "sharepoint.com", "onedrive.live.com", "drive.google.com", "docs.google.com")
+                or h.endswith((".sharepoint.com", ".onedrive.live.com", ".drive.google.com"))
+            )
+        has_teams_signal = bool(
+            lec_folder
+            or lec_folder_path
+            or cat_course.get("teamsFolders")
+            or user_course.get("teamsFolders")
+            or cat_course.get("teamsChannel")
+            or any(_is_teams_or_drive_file(f) for f in (lec.get("files") or []))
+        )
+        lec_source = "teams" if has_teams_signal else "manual"
     lec_source_type = "teams" if lec_source == "teams" else "catalog"
     lec_mod_at = _clean_ctrl(lec.get("modifiedAt"), 80)
     lec_mod_by = _clean_ctrl(lec.get("modifiedBy") or cat_course.get("instructor") or "", 120)
@@ -708,8 +732,10 @@ def _merge_lecture(tasks: list, user_course: dict, cat_course: dict, lec: dict, 
         existing["title"] = lec.get("title") or existing.get("title") or ""
         if lec.get("notes") and not existing.get("notes"):
             existing["notes"] = lec["notes"]
-        if lec_source and (not existing.get("source") or lec_source == "teams"):
+        if lec_source and (not existing.get("source") or existing.get("source") == "manual" or lec_source == "teams"):
             existing["source"] = lec_source
+        if lec_source == "teams" and existing.get("sourceType") in ("", None, "catalog"):
+            existing["sourceType"] = "teams"
         if lec_folder_path:
             ex_f_str, ex_f_path = sync_engine.normalize_folder_path(
                 str(existing.get("folder") or ""),

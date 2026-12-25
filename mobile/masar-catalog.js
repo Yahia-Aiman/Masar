@@ -743,8 +743,35 @@
           while (normFp.length && /^(documents|shared documents|المستندات)$/i.test(normFp[0])) normFp.shift();
           if (normFp.length && /^(class materials|مواد الفئة)$/i.test(normFp[0])) normFp = ['General', ...normFp].slice(0, 8);
           const lecFolder = normFp.length ? normFp.join(' / ').slice(0, 300) : String(lec.folder || '').trim();
-          const hasTeamsTree = Boolean(lecFolder || normFp.length || (Array.isArray(cat.teamsFolders) && cat.teamsFolders.length));
-          const lecSource = String(lec.source || (hasTeamsTree ? 'teams' : 'manual')).trim().toLowerCase();
+          const isTeamsOrDriveFile = (fobj) => {
+            if (!fobj || typeof fobj !== 'object') return false;
+            if (fobj.driveFileId || fobj.localFileId) return true;
+            const u = String(fobj.url || '').trim();
+            if (!u) return false;
+            try {
+              const h = new URL(u).hostname.toLowerCase();
+              return (
+                h === 'teams.cloud.microsoft' ||
+                h === 'teams.microsoft.com' ||
+                h === 'sharepoint.com' ||
+                h.endsWith('.sharepoint.com') ||
+                h === 'onedrive.live.com' ||
+                h.endsWith('.onedrive.live.com') ||
+                h === 'drive.google.com' ||
+                h.endsWith('.drive.google.com') ||
+                h === 'docs.google.com'
+              );
+            } catch { return false; }
+          };
+          const hasTeamsSignal = Boolean(
+            lecFolder ||
+            normFp.length ||
+            (Array.isArray(cat.teamsFolders) && cat.teamsFolders.length) ||
+            (Array.isArray(crs.teamsFolders) && crs.teamsFolders.length) ||
+            String(cat.teamsChannel || '').trim() ||
+            (Array.isArray(lec.files) && lec.files.some(isTeamsOrDriveFile))
+          );
+          const lecSource = String(lec.source || (hasTeamsSignal ? 'teams' : 'manual')).trim().toLowerCase();
           const lecSourceType = lecSource === 'teams' ? 'teams' : 'catalog';
           const lecModAt = String(lec.modifiedAt || '').trim();
           const lecModBy = String(lec.modifiedBy || cat.instructor || '').trim();
@@ -769,8 +796,8 @@
             if (ex.id) delete raw.deletedIds[ex.id];
             ex.title = lec.title;
             if (lec.notes && !ex.notes) ex.notes = lec.notes;
-            if (lecSource && (!ex.source || lecSource === 'teams')) ex.source = lecSource;
-            if (lecSource === 'teams' && ex.sourceType === 'catalog') ex.sourceType = 'teams';
+            if (lecSource && (!ex.source || ex.source === 'manual' || lecSource === 'teams')) ex.source = lecSource;
+            if (lecSource === 'teams' && (!ex.sourceType || ex.sourceType === 'catalog')) ex.sourceType = 'teams';
             if (normFp.length && (!Array.isArray(ex.folderPath) || normFp.length >= ex.folderPath.length || String(ex.folder || '').toLowerCase() === 'general')) {
               ex.folder = lecFolder;
               ex.folderPath = normFp;

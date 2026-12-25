@@ -9348,8 +9348,10 @@ def main():
             DB["enrolledUpdatedAt"] = iso_now()
             dirty_startup = True
         if DB.get("enrolledCourseIds") and ((DB.get("catalog") or {}).get("courses") or []):
+            teams_before = sum(1 for t in (DB.get("tasks") or []) if isinstance(t, dict) and t.get("source") == "teams")
             rec_stats = _merge_enrolled_catalog_if_needed(DB)
-            if rec_stats and (int(rec_stats.get("coursesAdded") or 0) + int(rec_stats.get("itemsAdded") or 0) > 0):
+            teams_after = sum(1 for t in (DB.get("tasks") or []) if isinstance(t, dict) and t.get("source") == "teams")
+            if teams_after != teams_before or (rec_stats and (int(rec_stats.get("coursesAdded") or 0) + int(rec_stats.get("itemsAdded") or 0) > 0)):
                 dirty_startup = True
         if dirty_startup:
             SYNC_VERSION += 1

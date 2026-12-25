@@ -78,7 +78,7 @@
   function getItemSource(task) {
     if (!task || typeof task !== 'object') return 'manual';
     const explicit = String(task.source || '').trim().toLowerCase();
-    if (explicit === 'teams' || explicit === 'whatsapp' || explicit === 'outlook' || explicit === 'manual') {
+    if (explicit === 'teams' || explicit === 'whatsapp' || explicit === 'outlook') {
       return explicit;
     }
     const st = String(task.sourceType || '').trim().toLowerCase();
@@ -87,6 +87,29 @@
     if (st === 'teams') return 'teams';
     if (String(task.sourceName || '').toLowerCase().includes('shared/')) return 'teams';
     if (String(task.folder || '').trim()) return 'teams';
+    if (task.catalogItemId && Array.isArray(task.attachments) && task.attachments.length) {
+      const hasTeamsOrDrive = task.attachments.some((a) => {
+        if (!a || typeof a !== 'object') return false;
+        if (a.driveFileId || a.localFileId) return true;
+        const u = String(a.originalUrl || a.url || '').trim();
+        if (!u) return false;
+        try {
+          const h = new URL(u).hostname.toLowerCase();
+          return (
+            h === 'teams.cloud.microsoft' ||
+            h === 'teams.microsoft.com' ||
+            h === 'sharepoint.com' ||
+            h.endsWith('.sharepoint.com') ||
+            h === 'onedrive.live.com' ||
+            h.endsWith('.onedrive.live.com') ||
+            h === 'drive.google.com' ||
+            h.endsWith('.drive.google.com') ||
+            h === 'docs.google.com'
+          );
+        } catch { return false; }
+      });
+      if (hasTeamsOrDrive) return 'teams';
+    }
     return 'manual';
   }
 
