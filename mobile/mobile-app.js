@@ -1986,7 +1986,19 @@ function renderPlannerHome() {
     miniTimerBtn;
 
   const gridCls = !hasSide ? 'grid single' : (uiPrefs.flip ? 'grid flip' : 'grid');
+  const isEmptyWorkspace = semesterCourses().length === 0 && semesterTasks().length === 0;
+  const emptyCard = isEmptyWorkspace
+    ? '<section class="panel" style="margin-bottom:14px;padding:14px 16px;display:flex;flex-direction:column;gap:10px">' +
+      '<div><strong style="display:block;margin-bottom:2px">حسابك جاهز — ابدأ بإضافة موادك أو اختيارها من الكتالوج</strong>' +
+      '<span class="sub" style="margin:0">أضف موادك الشخصية فوراً أو اخترها من الكتالوج أو امسح صورة جدولك.</span></div>' +
+      '<div class="row" style="gap:8px;flex-wrap:wrap">' +
+      '<button type="button" class="primary" data-act="courses">' + icon('plus', '', 16) + '<span>إضافة مادة جديدة</span></button>' +
+      '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 16) + '<span>اختيار موادي من الكتالوج</span></button>' +
+      '<button type="button" class="outline" data-act="imageOcr">' + icon('camera', '', 16) + '<span>مسح صورة جدول (OCR)</span></button>' +
+      '</div></section>'
+    : '';
   return renderWelcomeRow(greet, C ? C.formatArabicDate(today(), true) : fullDate(today(), true), actionsHtml) +
+    emptyCard +
     '<div class="' + gridCls + '">' + renderPlanner() + (hasSide ? '<aside class="stack">' + widgets.join('') + '</aside>' : '') + '</div>';
 }
 
@@ -4243,6 +4255,10 @@ window.addEventListener('masar:catalog-synced', () => {
   dbState = loadLocalState();
   render();
   if (currentUser) scheduleCloudPush();
+});
+
+window.addEventListener('masar:open-courses', () => {
+  coursesDialog();
 });
 
 document.addEventListener('change', (e) => {

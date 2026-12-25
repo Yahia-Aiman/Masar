@@ -1282,17 +1282,37 @@ function renderPlannerHome() {
   const gridCls = !hasSide ? 'grid single' : (uiPrefs.flip ? 'grid flip' : 'grid');
   const isCloudConn = Boolean(dbState.settings?.cloudConnected);
   const hasFbCfg = Boolean(dbState.settings?.firebaseConfig?.projectId);
-  const quickStartBar = !isCloudConn
-    ? '<section class="panel" style="margin-bottom:14px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
+  const isEmptyWorkspace = semesterCourses().length === 0 && semesterTasks().length === 0;
+  const pubCatCount = (dbState.catalog?.courses || []).filter((c) => c && c.published !== false).length;
+  let startCard = '';
+  if (isEmptyWorkspace) {
+    const subMsg = pubCatCount > 0
+      ? ('حسابك جاهز — اختر موادك من الكتالوج (' + pubCatCount + ' مادة منشورة) أو أضف موادك الشخصية مباشرة.')
+      : 'حسابك جاهز — ابدأ بإضافة موادك الشخصية أو اسحبها من Teams / واتساب أو جدول PDF.';
+    startCard = '<section class="panel" style="margin-bottom:14px;padding:14px 16px;display:flex;flex-direction:column;gap:10px">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
+      '<div><strong style="display:block;margin-bottom:2px">حسابك جاهز — ابدأ بإضافة موادك أو اختيارها من الكتالوج</strong>' +
+      '<span class="sub" style="margin:0">' + esc(subMsg) + '</span></div>' +
+      (!isCloudConn ? '<button type="button" class="primary" data-act="' + (hasFbCfg ? 'cloudGoogleLogin' : 'cloudSync') + '">' + icon('bolt', '', 16) + '<span>تسجيل الدخول بحساب Google</span></button>' : '') +
+      '</div>' +
+      '<div class="row" style="gap:8px;flex-wrap:wrap">' +
+      '<button type="button" class="primary" data-act="courses">' + icon('plus', '', 16) + '<span>إضافة مادة جديدة</span></button>' +
+      '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 16) + '<span>اختيار موادي من الكتالوج</span></button>' +
+      '<button type="button" class="outline" data-act="autosync">' + icon('bolt', '', 16) + '<span>سحب تلقائي من Teams / واتساب</span></button>' +
+      '<button type="button" class="outline" data-act="pdfSchedule">' + icon('file', '', 16) + '<span>استيراد جدول PDF / صورة</span></button>' +
+      '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 16) + '<span>لوحة الإدارة (Admin Studio)</span></button>' +
+      '</div></section>';
+  } else if (!isCloudConn) {
+    startCard = '<section class="panel" style="margin-bottom:14px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
       '<span class="sub" style="margin:0">سجّل الدخول بحساب Google لمزامنة جدولك وموادك، أو اختر موادك من الكتالوج.</span>' +
       '<div class="row" style="gap:8px;flex-wrap:wrap">' +
       '<button type="button" class="primary" data-act="' + (hasFbCfg ? 'cloudGoogleLogin' : 'cloudSync') + '">' + icon('bolt', '', 16) + '<span>تسجيل الدخول بحساب Google</span></button>' +
       '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 16) + '<span>اختيار موادي من الكتالوج</span></button>' +
       '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 16) + '<span>لوحة الإدارة</span></button>' +
-      '</div></section>'
-    : '';
+      '</div></section>';
+  }
   return renderWelcomeRow(greet, C.formatArabicDate(today(), true), actionsHtml) +
-    quickStartBar +
+    startCard +
     '<div class="' + gridCls + '">' + renderPlanner() + (hasSide ? '<aside class="stack">' + widgets.join('') + '</aside>' : '') + '</div>';
 }
 
@@ -6028,6 +6048,10 @@ window.addEventListener('masar:catalog-synced', async () => {
     await syncFromServer();
     render();
   } catch {}
+});
+
+window.addEventListener('masar:open-courses', () => {
+  coursesDialog();
 });
 
 void boot();

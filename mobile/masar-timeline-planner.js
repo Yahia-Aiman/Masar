@@ -214,7 +214,16 @@
     });
 
     if (!laneCourses.length) {
-      html += '<div class="mtp-empty">لا توجد مواعيد في هذه الفترة — استخدم الأسهم أو «مهمة جديدة».</div>';
+      if (!allCourses.length) {
+        html += '<div class="mtp-empty" style="display:flex;flex-direction:column;align-items:center;gap:10px;padding:24px 16px">' +
+          '<span>لا توجد مواد بعد في هذا الحساب — أضف مادة جديدة أو اختر من الكتالوج لتبدأ.</span>' +
+          '<div class="row" style="gap:8px;flex-wrap:wrap;justify-content:center">' +
+          '<button type="button" class="primary" data-act="courses">+ إضافة مادة</button>' +
+          '<button type="button" class="soft" data-act="openCatalogPicker">اختيار من الكتالوج</button>' +
+          '</div></div>';
+      } else {
+        html += '<div class="mtp-empty">لا توجد مواعيد في هذه الفترة — استخدم الأسهم أو «مهمة جديدة».</div>';
+      }
     } else {
       for (const c of laneCourses) {
         const cid = String(c.id || '');

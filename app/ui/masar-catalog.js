@@ -1681,10 +1681,18 @@
           </button>
         </div>
       </div>
-      <div class="mc-grid">
+      <div class="${cardsHtml || q ? 'mc-grid' : ''}">
         ${cardsHtml || (q
           ? '<div class="mc-meta">لا توجد مواد مطابقة للبحث.</div>'
-          : '<div class="mc-meta">لا توجد مواد في الكتالوج بعد — أضف مواد من تبويب إدارة الكتالوج (Admin) أو انشرها من إضافة Teams.</div>')}
+          : `<div class="mc-section">
+              <h4>لا توجد مواد منشورة في كتالوج هذا الخادم بعد</h4>
+              <p class="mc-meta" style="margin:0">تقدر تضيف موادك الشخصية فوراً أو تنشر مواد في الكتالوج من لوحة الإدارة.</p>
+              <div class="mc-row-actions" style="flex-wrap:wrap">
+                <button type="button" class="mc-btn primary" data-action="open-personal-courses">+ إضافة مادة لحسابي الشخصي</button>
+                ${!isMobileApp() && window.MasarAdminStudio ? '<button type="button" class="mc-btn" data-action="open-admin-studio-direct">فتح لوحة الإدارة المتكاملة (Admin Studio)</button>' : ''}
+                <button type="button" class="mc-btn" data-action="switch-admin-tab">تبويب إدارة الكتالوج</button>
+              </div>
+            </div>`)}
       </div>
     `;
   }
@@ -2144,6 +2152,21 @@
       })
     );
     dlg.querySelector('[data-action="save-enroll"]')?.addEventListener('click', () => saveEnrollmentAndSync());
+    dlg.querySelector('[data-action="open-personal-courses"]')?.addEventListener('click', () => {
+      closeModal();
+      window.dispatchEvent(new CustomEvent('masar:open-courses'));
+    });
+    dlg.querySelector('[data-action="open-admin-studio-direct"]')?.addEventListener('click', () => {
+      const tok = state.adminToken || '';
+      closeModal();
+      if (window.MasarAdminStudio && typeof window.MasarAdminStudio.open === 'function') {
+        window.MasarAdminStudio.open({ adminToken: tok });
+      }
+    });
+    dlg.querySelector('[data-action="switch-admin-tab"]')?.addEventListener('click', () => {
+      state.tab = 'admin';
+      renderDialog();
+    });
     dlg.querySelector('[data-action="check-delta"]')?.addEventListener('click', async () => {
       await runAutoDeltaSync(false);
       await loadCatalog(true);
