@@ -471,6 +471,10 @@ class TestAdminStudioEngine(unittest.TestCase):
         self.assertIn("pullPublicCatalogFromCloud", mob_js)
         self.assertIn("pullStudentGradesFromCloud", mob_js)
 
+        # One-click mark all overdue done present on both Desktop & Mobile
+        self.assertIn("markAllOverdueDone", app_js)
+        self.assertIn("markAllOverdueDone", mob_js)
+
     def test_paired_assets_csp_and_registration(self):
         paired = (
             "masar-timeline-planner.js",
