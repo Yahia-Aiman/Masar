@@ -609,6 +609,7 @@ def default_db() -> dict:
             "soundEnabled": True,
             "desktopNotificationsEnabled": True,
             "geminiApiKey": "",
+            "geminiAutoReview": True,
             "telegramBotToken": "",
             "telegramChatId": "",
             "telegramEnabled": False,
@@ -1970,6 +1971,206 @@ def _sanitize_attachments(raw_atts) -> list:
     return out
 
 
+_GENERAL_ZIP_SEM = threading.BoundedSemaphore(1)
+
+
+def _extract_general_zip_entries(raw_zip: bytes):
+    """Safely extracts allowed entries & folder list from a Teams General.zip without trusting header sizes."""
+    import stat as _stat
+    entries = []
+    extra_folders = []
+    total_uncompressed = 0
+    max_uncompressed = 300 * 1024 * 1024
+    max_zip_entries = 2000
+    skipped_oversized = 0
+    truncated_limit = False
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_zip_entries:
+                return [], [], 0, False, "عدد العناصر داخل ملف الـ ZIP يتجاوز الحد المسموح (2000 عنصر).", 413
+            for zinfo in infos:
+                name = str(zinfo.filename or "").replace("\\", "/")
+                if not name or "\x00" in name or name.startswith("/") or ".." in name.split("/") or ":" in name:
+                    continue
+                if name.startswith("__MACOSX/"):
+                    continue
+                if _stat.S_ISLNK(zinfo.external_attr >> 16):
+                    continue
+                if zinfo.is_dir():
+                    if len(extra_folders) < 200:
+                        extra_folders.append(name.rstrip("/"))
+                    continue
+                leaf = name.rsplit("/", 1)[-1]
+                if not leaf or leaf.startswith((".", "~$")) or leaf.lower() in ("thumbs.db", "desktop.ini"):
+                    continue
+                if Path(leaf).suffix.lower() not in catalog_engine.GENERAL_IMPORT_ALLOWED_EXTS:
+                    continue
+                if len(entries) >= catalog_engine.GENERAL_IMPORT_MAX_FILES:
+                    truncated_limit = True
+                    break
+                if zinfo.file_size > catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES:
+                    skipped_oversized += 1
+                    continue
+                remaining_budget = max_uncompressed - total_uncompressed
+                if remaining_budget <= 0:
+                    return [], [], 0, False, "الحجم الكلي بعد فك الضغط يتجاوز 300 MB — قسّم الملفات أو استخدم مسار المجلد المحلي.", 413
+                per_entry_cap = min(catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES, remaining_budget)
+                chunks = []
+                read_bytes = 0
+                oversized_entry = False
+                with zf.open(zinfo, "r") as member_f:
+                    while True:
+                        chunk = member_f.read(65536)
+                        if not chunk:
+                            break
+                        read_bytes += len(chunk)
+                        if read_bytes > per_entry_cap:
+                            oversized_entry = True
+                            break
+                        chunks.append(chunk)
+                total_uncompressed += read_bytes
+                if oversized_entry:
+                    if total_uncompressed >= max_uncompressed:
+                        return [], [], 0, False, "الحجم الكلي بعد فك الضغط يتجاوز 300 MB — قسّم الملفات أو استخدم مسار المجلد المحلي.", 413
+                    skipped_oversized += 1
+                    continue
+                data_bytes = b"".join(chunks)
+                dt = zinfo.date_time
+                mod_str = f"{dt[0]:04d}-{dt[1]:02d}-{dt[2]:02d}" if dt and dt[0] >= 1980 else ""
+                entries.append({
+                    "relPath": name,
+                    "fileBytes": data_bytes,
+                    "modifiedAt": mod_str,
+                })
+    except zipfile.BadZipFile:
+        return [], [], 0, False, "الملف ليس أرشيف ZIP صالحاً.", 400
+    return entries, extra_folders, skipped_oversized, truncated_limit, "", 200
+
+
+def _extract_general_folder_entries(body: dict):
+    """Safely collects allowed entries from either a local Windows/POSIX folder path or browser base64 batch."""
+    entries = []
+    extra_folders = []
+    skipped_oversized = 0
+    folder_path_raw = str(body.get("folderPath") or "").strip()
+    if folder_path_raw:
+        try:
+            root_p = Path(folder_path_raw).expanduser().resolve()
+        except Exception:
+            return [], [], 0, "مسار المجلد غير صالح.", 400
+        if not root_p.is_dir() or len(root_p.parts) <= 1 or _is_forbidden_library_dir(root_p):
+            return [], [], 0, "المسار غير مسموح به أو غير موجود كمجلد محلي.", 400
+        if os.name == "nt" and any(part.lower() in ("programdata", "system32") for part in root_p.parts[:3]):
+            return [], [], 0, "لا يمكن استيراد مجلدات النظام.", 400
+        total_local_bytes = 0
+        max_local_bytes = 300 * 1024 * 1024
+        for cur_dir, dirnames, filenames in os.walk(str(root_p), followlinks=False):
+            cur_p = Path(cur_dir)
+            try:
+                if not cur_p.resolve().is_relative_to(root_p):
+                    dirnames[:] = []
+                    continue
+                rel_dir = cur_p.relative_to(root_p)
+            except (ValueError, OSError):
+                dirnames[:] = []
+                continue
+            if len(rel_dir.parts) > 8:
+                dirnames[:] = []
+                continue
+            safe_dirs = []
+            for d in dirnames:
+                if d.startswith(".") or d.lower() == "__macosx":
+                    continue
+                dp = cur_p / d
+                try:
+                    if dp.is_symlink() or not dp.resolve().is_relative_to(root_p):
+                        continue
+                except OSError:
+                    continue
+                safe_dirs.append(d)
+            dirnames[:] = safe_dirs
+            if rel_dir.parts and len(extra_folders) < 200:
+                extra_folders.append("/".join(rel_dir.parts))
+            for fn in filenames:
+                if len(entries) >= catalog_engine.GENERAL_IMPORT_MAX_FILES:
+                    break
+                fp = cur_p / fn
+                if fp.is_symlink() or not fp.is_file():
+                    continue
+                try:
+                    if not fp.resolve().is_relative_to(root_p):
+                        continue
+                    st_info = fp.stat()
+                except OSError:
+                    continue
+                if st_info.st_size > catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES:
+                    skipped_oversized += 1
+                    continue
+                if fp.suffix.lower() not in catalog_engine.GENERAL_IMPORT_ALLOWED_EXTS:
+                    continue
+                rem_budget = max_local_bytes - total_local_bytes
+                if rem_budget <= 0:
+                    return [], [], 0, "الحجم الكلي للمجلد يتجاوز 300 MB — استورد كل مجلد فرعي على حدة.", 413
+                per_cap = min(catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES, rem_budget)
+                try:
+                    chunks = []
+                    read_b = 0
+                    oversized_f = False
+                    with fp.open("rb") as fh:
+                        while True:
+                            chunk = fh.read(65536)
+                            if not chunk:
+                                break
+                            read_b += len(chunk)
+                            if read_b > per_cap:
+                                oversized_f = True
+                                break
+                            chunks.append(chunk)
+                    total_local_bytes += read_b
+                    if oversized_f:
+                        if total_local_bytes >= max_local_bytes:
+                            return [], [], 0, "الحجم الكلي للمجلد يتجاوز 300 MB — استورد كل مجلد فرعي على حدة.", 413
+                        skipped_oversized += 1
+                        continue
+                    rel_str = "/".join((*rel_dir.parts, fn))
+                    mod_str = datetime.datetime.fromtimestamp(st_info.st_mtime, tz=datetime.timezone.utc).date().isoformat()
+                    entries.append({
+                        "relPath": rel_str,
+                        "fileBytes": b"".join(chunks),
+                        "modifiedAt": mod_str,
+                    })
+                except OSError:
+                    continue
+    else:
+        raw_files = body.get("files") if isinstance(body.get("files"), list) else []
+        if not raw_files:
+            return [], [], 0, "أدخل مسار مجلد محلي أو اختر ملفات المجلد.", 400
+        for rf in raw_files[:50]:
+            if not isinstance(rf, dict):
+                continue
+            rel_p = str(rf.get("relPath") or rf.get("name") or "").strip()
+            b64 = str(rf.get("base64Data") or "").strip()
+            if not rel_p or not b64 or len(b64) > 36_000_000:
+                continue
+            try:
+                raw_b = base64.b64decode(b64, validate=True)
+            except Exception:
+                continue
+            if len(raw_b) > 25 * 1024 * 1024:
+                skipped_oversized += 1
+                continue
+            raw_mime = str(rf.get("mimeType") or "").strip()[:100]
+            safe_mime = raw_mime if re.fullmatch(r"[A-Za-z0-9.+\-]+/[A-Za-z0-9.+\-]+", raw_mime) else ""
+            entries.append({
+                "relPath": rel_p,
+                "fileBytes": raw_b,
+                "mimeType": safe_mime,
+                "modifiedAt": str(rf.get("modifiedAt") or "").strip()[:80],
+            })
+    return entries, extra_folders, skipped_oversized, "", 200
+
+
 def _is_forbidden_library_dir(cand: Path) -> bool:
     try:
         res = cand.resolve()
@@ -1993,8 +2194,26 @@ def _is_forbidden_library_dir(cand: Path) -> bool:
                 sp = Path(sys_root)
                 if res == sp or res.is_relative_to(sp):
                     return True
-        if any(part.lower() in (".ssh", ".aws", ".gnupg") for part in res.parts):
+        try:
+            home_p = Path.home().resolve()
+            if res == home_p or (home_p.parent != home_p and res == home_p.parent):
+                return True
+        except Exception:
+            pass
+        if any(part.lower() in (".ssh", ".aws", ".gnupg", ".kube", ".azure", ".config", ".docker", ".git", ".npm") for part in res.parts):
             return True
+        low_parts = [part.lower() for part in res.parts]
+        if "appdata" in low_parts:
+            ai = low_parts.index("appdata")
+            if ai + 1 >= len(low_parts):
+                return True
+            sub = low_parts[ai + 1]
+            if sub in ("roaming", "locallow"):
+                return True
+            if sub == "local" and ai + 2 < len(low_parts) and low_parts[ai + 2] in (
+                "google", "microsoft", "mozilla", "bravesoftware", "packages", "discord", "telegram desktop"
+            ):
+                return True
     except Exception:
         return True
     return False
@@ -2712,6 +2931,90 @@ def ingest_synced_payload(payload: dict) -> dict:
         )
         extracted_items = off_batch.get("items") or []
 
+    # Optional Gemini 2.5 Flash auto-triage on non-structured text items (fail-open)
+    ai_dismissed_count = 0
+    ai_duplicate_count = 0
+    with DB_LOCK:
+        auto_ai_review = bool((DB.get("settings") or {}).get("geminiAutoReview", True))
+        existing_ctx = []
+        if api_key and auto_ai_review and extracted_items:
+            for et in DB.get("tasks") or []:
+                if not isinstance(et, dict) or et.get("semesterId") != sem_id or et.get("completed"):
+                    continue
+                ec = next((c["name"] for c in existing_sem_courses if c.get("id") == et.get("courseId")), "")
+                existing_ctx.append({
+                    "id": str(et.get("id") or ""),
+                    "title": str(et.get("title") or ""),
+                    "type": str(et.get("type") or ""),
+                    "courseName": ec,
+                    "dueAt": str(et.get("dueAt") or ""),
+                })
+    if api_key and auto_ai_review and extracted_items:
+        ai_candidates = []
+        cand_map = {}
+        for idx_i, it_i in enumerate(extracted_items):
+            if not isinstance(it_i, dict) or it_i.get("_structured") or it_i.get("manualClip"):
+                continue
+            it_type_i = str(it_i.get("type") or "").lower()
+            has_real_file = bool(it_i.get("mediaFiles") or it_i.get("attachmentUrls"))
+            if it_type_i == "material" and has_real_file:
+                continue
+            if len(ai_candidates) >= 25:
+                break
+            cid_key = f"ing_{idx_i}"
+            cand_map[cid_key] = idx_i
+            ai_candidates.append({
+                "id": cid_key,
+                "title": str(it_i.get("title") or "")[:180],
+                "type": it_type_i,
+                "courseGuess": str(it_i.get("courseGuess") or active_course or "")[:100],
+                "dueAt": str(it_i.get("dueAt") or "")[:40],
+                "sourceType": source_type,
+                "author": str(it_i.get("author") or "")[:80],
+                "textSnippet": str(it_i.get("originalMessage") or it_i.get("notes") or "")[:350],
+            })
+        if ai_candidates:
+            try:
+                rev_out = sync_engine.gemini_review_items(
+                    api_key,
+                    ai_candidates,
+                    existing_sem_courses,
+                    existing_ctx[-40:],
+                )
+                if rev_out.get("ok"):
+                    drop_indices = set()
+                    for rr in rev_out.get("results") or []:
+                        pos = cand_map.get(rr.get("id"))
+                        if pos is None:
+                            continue
+                        target_it = extracted_items[pos]
+                        v = rr.get("verdict")
+                        cf = float(rr.get("confidence", 0.5))
+                        orig_type_i = str(target_it.get("type") or "").lower()
+                        high_stakes = orig_type_i in ("exam", "quiz", "assignment", "project")
+                        if v == "dismiss" and cf >= 0.78 and not high_stakes:
+                            drop_indices.add(pos)
+                            ai_dismissed_count += 1
+                        elif v == "duplicate" and cf >= 0.80 and rr.get("duplicateOfId"):
+                            drop_indices.add(pos)
+                            ai_duplicate_count += 1
+                        elif (v == "keep" and cf < 0.72) or (v in ("dismiss", "duplicate")):
+                            target_it["_forceReview"] = True
+                            target_it["_aiReview"] = rr
+                        else:
+                            target_it["_aiReview"] = rr
+                            if rr.get("suggestedTitle"):
+                                target_it["title"] = rr["suggestedTitle"]
+                            if rr.get("suggestedType"):
+                                target_it["type"] = rr["suggestedType"]
+                            eff_t = str(rr.get("suggestedType") or target_it.get("type") or "").lower()
+                            if rr.get("suggestedDueAt") and eff_t not in ("material", "grade"):
+                                target_it["dueAt"] = rr["suggestedDueAt"]
+                    if drop_indices:
+                        extracted_items = [x for j, x in enumerate(extracted_items) if j not in drop_indices]
+            except Exception as _ai_exc:
+                LOGGER.warning("Gemini auto-review failed open: %s", type(_ai_exc).__name__)
+
     # Merge structured JSON items (Teams Net-Hook / Assignments / Calendar / Context Clipper) directly
     for sit in raw_structured:
         if not isinstance(sit, dict):
@@ -3049,12 +3352,18 @@ def ingest_synced_payload(payload: dict) -> dict:
                 structured=is_structured,
             )
 
+            force_review = bool(it.get("_forceReview", False))
+            ai_rev = it.get("_aiReview") if isinstance(it.get("_aiReview"), dict) else None
             if (
-                review_threshold != "off"
-                and not skip_review
+                (force_review or (
+                    review_threshold != "off"
+                    and not skip_review
+                    and not is_manual_clip
+                    and not is_structured
+                    and conf["level"] == "medium"
+                ))
                 and not is_manual_clip
                 and not is_structured
-                and conf["level"] == "medium"
             ):
                 c_hash = sync_engine.compute_post_fingerprint(source_name, str(it.get("author") or ""), str(it.get("notes") or ""), str(it.get("title") or ""))
                 # Skip if already present as a task
@@ -3064,31 +3373,38 @@ def ingest_synced_payload(payload: dict) -> dict:
                 if existing_t is not None:
                     duplicate_count += 1
                     continue
-                queued = queue_review_item(
-                    DB,
-                    {
-                        "kind": "task",
-                        "title": str(it.get("title") or "")[:200],
-                        "type": in_type,
-                        "courseId": cid,
-                        "courseName": matched_c["name"] if matched_c else "",
-                        "dueAt": clean_due,
-                        "author": str(it.get("author") or "")[:120],
-                        "notes": str(it.get("notes") or "")[:3000],
-                        "originalMessage": str(it.get("originalMessage") or "")[:3000],
-                        "requirements": it.get("requirements") or [],
-                        "attachments": atts,
-                        "sourceType": source_type,
-                        "sourceName": source_name,
-                        "whatsappGroup": wa_group,
-                        "externalMessageId": ext_msg_id,
-                        "lastModifiedAt": last_mod,
-                        "contentHash": c_hash,
-                        "confidence": conf["score"],
-                        "confidenceReasons": conf["reasons"],
-                    },
-                    now,
-                )
+                rev_payload = {
+                    "kind": "task",
+                    "title": str(it.get("title") or "")[:200],
+                    "type": in_type,
+                    "courseId": cid,
+                    "courseName": matched_c["name"] if matched_c else "",
+                    "dueAt": clean_due,
+                    "author": str(it.get("author") or "")[:120],
+                    "notes": str(it.get("notes") or "")[:3000],
+                    "originalMessage": str(it.get("originalMessage") or "")[:3000],
+                    "requirements": it.get("requirements") or [],
+                    "attachments": atts,
+                    "sourceType": source_type,
+                    "sourceName": source_name,
+                    "whatsappGroup": wa_group,
+                    "externalMessageId": ext_msg_id,
+                    "lastModifiedAt": last_mod,
+                    "contentHash": c_hash,
+                    "confidence": conf["score"],
+                    "confidenceReasons": conf["reasons"],
+                }
+                if ai_rev:
+                    rev_payload["aiVerdict"] = ai_rev.get("verdict") or "keep"
+                    rev_payload["aiReason"] = ai_rev.get("reason") or ""
+                    rev_payload["aiConfidence"] = float(ai_rev.get("confidence", 0.5))
+                    rev_payload["aiSuggestedTitle"] = ai_rev.get("suggestedTitle") or ""
+                    rev_payload["aiSuggestedType"] = ai_rev.get("suggestedType") or ""
+                    rev_payload["aiSuggestedCourse"] = ai_rev.get("suggestedCourse") or ""
+                    rev_payload["aiSuggestedDueAt"] = ai_rev.get("suggestedDueAt") or ""
+                    rev_payload["aiDuplicateOfId"] = ai_rev.get("duplicateOfId") or ""
+                    rev_payload["aiReviewedAt"] = now
+                queued = queue_review_item(DB, rev_payload, now)
                 if queued:
                     review_queued_count += 1
                 else:
@@ -3551,6 +3867,8 @@ def ingest_synced_payload(payload: dict) -> dict:
         "chatDuplicateCount": wa_chat_dups,
         "reviewQueuedCount": review_queued_count,
         "filteredStudentCount": filtered_student_count,
+        "aiDismissedCount": ai_dismissed_count,
+        "aiDuplicateCount": ai_duplicate_count,
         "duplicateTitles": duplicate_titles,
         "coursesAccepted": courses_added,
         "syncVersion": SYNC_VERSION,
@@ -4703,6 +5021,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "hasPasscode": _is_admin_passcode_configured(DB),
                     "envManaged": bool(_get_env_admin_passcode()),
                     "unlocked": unlocked,
+                    "isFriendDistribution": is_friend_distribution(),
                 })
             return
 
@@ -5019,17 +5338,19 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not is_authorized_api_request("POST", p, dict(self.headers), parse_qs(parsed.query)):
                 self._send_json({"error": "Unauthorized"}, 403)
                 return
-        if p == "/api/admin/import-general-zip":
-            if is_friend_distribution():
-                self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
-                return
-            client_ip = str(self.client_address[0] if self.client_address else "local")
-            with DB_LOCK:
-                db_snap = {"settings": dict(DB.get("settings") or {})}
-            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
-            if not adm_ok:
-                self._send_json(adm_err, adm_status)
-                return
+        if p in ("/api/admin/import-general-zip", "/api/local/import-general-zip"):
+            is_local_route = (p == "/api/local/import-general-zip")
+            if not is_local_route:
+                if is_friend_distribution():
+                    self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                    return
+                client_ip = str(self.client_address[0] if self.client_address else "local")
+                with DB_LOCK:
+                    db_snap = {"settings": dict(DB.get("settings") or {})}
+                adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+                if not adm_ok:
+                    self._send_json(adm_err, adm_status)
+                    return
             try:
                 content_len = int(self.headers.get("Content-Length") or "0")
             except ValueError:
@@ -5038,99 +5359,58 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if content_len <= 0 or content_len > max_zip_upload:
                 self._send_json({"ok": False, "error": "حجم ملف الـ ZIP يجب أن يكون بين 1 بايت و 150 MB."}, 413 if content_len > max_zip_upload else 400)
                 return
-            raw_zip = self.rfile.read(content_len)
-            qs = parse_qs(parsed.query)
-            course_key = str((qs.get("courseId") or [""])[0] or (qs.get("courseName") or [""])[0]).strip()
-            pub_flag = str((qs.get("published") or ["1"])[0]).strip().lower() not in ("0", "false", "no")
-            if not course_key:
-                self._send_json({"ok": False, "error": "اختر مادة أو اكتب اسم مادة جديدة قبل الرفع."}, 400)
+            if not _GENERAL_ZIP_SEM.acquire(blocking=False):
+                self._send_json({"ok": False, "error": "هناك عملية استيراد ZIP جارية حالياً — انتظر لحظة وأعد المحاولة."}, 429)
                 return
-            entries = []
-            extra_folders = []
-            total_uncompressed = 0
-            max_uncompressed = 300 * 1024 * 1024
-            max_zip_entries = 2000
-            skipped_oversized = 0
-            truncated_limit = False
             try:
-                import stat as _stat
-                with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
-                    infos = zf.infolist()
-                    if len(infos) > max_zip_entries:
-                        self._send_json({"ok": False, "error": "عدد العناصر داخل ملف الـ ZIP يتجاوز الحد المسموح (2000 عنصر)."}, 413)
-                        return
-                    for zinfo in infos:
-                        name = str(zinfo.filename or "").replace("\\", "/")
-                        if not name or name.startswith("/") or ".." in name.split("/") or ":" in name:
-                            continue
-                        if name.startswith("__MACOSX/"):
-                            continue
-                        if _stat.S_ISLNK(zinfo.external_attr >> 16):
-                            continue
-                        if zinfo.is_dir():
-                            extra_folders.append(name.rstrip("/"))
-                            continue
-                        if len(entries) >= catalog_engine.GENERAL_IMPORT_MAX_FILES:
-                            truncated_limit = True
-                            break
-                        if zinfo.file_size > catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES:
-                            skipped_oversized += 1
-                            continue
-                        remaining_budget = max_uncompressed - total_uncompressed
-                        if remaining_budget <= 0:
-                            self._send_json({"ok": False, "error": "الحجم الكلي بعد فك الضغط يتجاوز 300 MB — قسّم الملفات أو استخدم مسار المجلد المحلي."}, 413)
-                            return
-                        per_entry_cap = min(catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES, remaining_budget)
-                        chunks = []
-                        read_bytes = 0
-                        oversized_entry = False
-                        with zf.open(zinfo, "r") as member_f:
-                            while True:
-                                chunk = member_f.read(65536)
-                                if not chunk:
-                                    break
-                                read_bytes += len(chunk)
-                                if read_bytes > per_entry_cap:
-                                    oversized_entry = True
-                                    break
-                                chunks.append(chunk)
-                        if oversized_entry:
-                            if total_uncompressed + read_bytes >= max_uncompressed:
-                                self._send_json({"ok": False, "error": "الحجم الكلي بعد فك الضغط يتجاوز 300 MB — قسّم الملفات أو استخدم مسار المجلد المحلي."}, 413)
-                                return
-                            skipped_oversized += 1
-                            continue
-                        data_bytes = b"".join(chunks)
-                        total_uncompressed += len(data_bytes)
-                        dt = zinfo.date_time
-                        mod_str = f"{dt[0]:04d}-{dt[1]:02d}-{dt[2]:02d}" if dt and dt[0] >= 1980 else ""
-                        entries.append({
-                            "relPath": name,
-                            "fileBytes": data_bytes,
-                            "modifiedAt": mod_str,
-                        })
-            except zipfile.BadZipFile:
-                self._send_json({"ok": False, "error": "الملف ليس أرشيف ZIP صالحاً."}, 400)
-                return
-            with DB_LOCK:
-                res = catalog_engine.import_general_files_to_catalog(
-                    DB,
-                    course_key,
-                    entries,
-                    FILES_DIR,
-                    published=pub_flag,
-                    extra_folders=extra_folders,
-                )
-                if res.get("ok"):
-                    res["skippedOversized"] = int(res.get("skippedOversized") or 0) + skipped_oversized
-                    if truncated_limit:
-                        res["truncatedLimit"] = True
-                    admin_studio_engine.ensure_studio_state(DB)
-                    SYNC_VERSION += 1
-                    save_db(DB)
-            if res.get("ok"):
-                _trigger_public_catalog_push_async()
-            self._send_json(res, 200 if res.get("ok") else 400)
+                raw_zip = self.rfile.read(content_len)
+                qs = parse_qs(parsed.query)
+                course_key = str((qs.get("courseId") or [""])[0] or (qs.get("courseName") or [""])[0]).strip()
+                pub_flag = str((qs.get("published") or ["1"])[0]).strip().lower() not in ("0", "false", "no")
+                raw_scope = str((qs.get("scope") or ["catalog"])[0]).strip().lower()
+                scope = "personal" if is_local_route else (raw_scope if raw_scope in ("catalog", "personal", "both") else "catalog")
+                if not course_key:
+                    self._send_json({"ok": False, "error": "اختر مادة أو اكتب اسم مادة جديدة قبل الرفع."}, 400)
+                    return
+                entries, extra_folders, skipped_oversized, truncated_limit, zip_err, zip_status = _extract_general_zip_entries(raw_zip)
+                if zip_err:
+                    self._send_json({"ok": False, "error": zip_err}, zip_status)
+                    return
+                with DB_LOCK:
+                    if scope == "personal":
+                        res = catalog_engine.import_general_files_to_personal_workspace(
+                            DB, course_key, entries, FILES_DIR, extra_folders=extra_folders
+                        )
+                    else:
+                        res = catalog_engine.import_general_files_to_catalog(
+                            DB, course_key, entries, FILES_DIR, published=pub_flag, extra_folders=extra_folders
+                        )
+                        if res.get("ok") and scope == "both" and res.get("courseId"):
+                            if not pub_flag:
+                                catalog_engine.import_general_files_to_personal_workspace(
+                                    DB, str(res.get("courseName") or course_key), entries, FILES_DIR, extra_folders=extra_folders
+                                )
+                            else:
+                                cat_cid = str(res["courseId"])
+                                enr = list(DB.get("enrolledCourseIds") or [])
+                                if cat_cid not in enr:
+                                    enr.append(cat_cid)
+                                DB["enrolledCourseIds"] = enr
+                                catalog_engine.merge_catalog_into_user_state(DB, DB.get("catalog"), enr)
+                    if res.get("ok"):
+                        res["scope"] = scope
+                        res["skippedOversized"] = int(res.get("skippedOversized") or 0) + skipped_oversized
+                        if truncated_limit:
+                            res["truncatedLimit"] = True
+                        if scope != "personal":
+                            admin_studio_engine.ensure_studio_state(DB)
+                        SYNC_VERSION += 1
+                        save_db(DB)
+                if res.get("ok") and scope != "personal":
+                    _trigger_public_catalog_push_async()
+                self._send_json(res, 200 if res.get("ok") else 400)
+            finally:
+                _GENERAL_ZIP_SEM.release()
             return
 
         try:
@@ -5145,7 +5425,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 allowed = {
                     "language", "theme", "compact", "sort", "seenAlertsDate", "focusSession",
                     "displayName", "activeSemesterId", "soundEnabled",
-                    "desktopNotificationsEnabled", "geminiApiKey",
+                    "desktopNotificationsEnabled", "geminiApiKey", "geminiAutoReview",
                     "telegramBotToken", "telegramChatId", "telegramEnabled",
                     "monitoredWhatsAppGroups", "freeSlots", "reminderRules", "autoDeployWeb",
                     "dailyDigestEnabled", "dailyDigestHour", "onboardingCompleted",
@@ -5160,7 +5440,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         if k in ("geminiApiKey", "telegramBotToken") and not str(v or "").strip():
                             # Write-only secret fields: empty input preserves stored secret unless explicitly cleared
                             continue
-                        if k in ("onboardingCompleted", "autoDownloadPdfs"):
+                        if k in ("onboardingCompleted", "autoDownloadPdfs", "geminiAutoReview"):
                             DB["settings"][k] = bool(v)
                         elif k == "pdfLibraryDir":
                             raw_pd = str(v or "").strip()
@@ -5258,127 +5538,54 @@ if (!cfg.apiKey || !cfg.projectId) {{
             self._send_json({"ok": True, "note": note})
             return
 
-        if p == "/api/admin/import-general-folder":
-            if is_friend_distribution():
-                self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
-                return
-            client_ip = str(self.client_address[0] if self.client_address else "local")
-            with DB_LOCK:
-                db_snap = {"settings": dict(DB.get("settings") or {})}
-            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
-            if not adm_ok:
-                self._send_json(adm_err, adm_status)
-                return
+        if p in ("/api/admin/import-general-folder", "/api/local/import-general-folder"):
+            is_local_route = (p == "/api/local/import-general-folder")
+            if not is_local_route:
+                if is_friend_distribution():
+                    self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                    return
+                client_ip = str(self.client_address[0] if self.client_address else "local")
+                with DB_LOCK:
+                    db_snap = {"settings": dict(DB.get("settings") or {})}
+                adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+                if not adm_ok:
+                    self._send_json(adm_err, adm_status)
+                    return
             course_key = str(body.get("courseId") or body.get("courseName") or "").strip()
             pub_flag = bool(body.get("published", True))
+            raw_scope = str(body.get("scope") or "catalog").strip().lower()
+            scope = "personal" if is_local_route else (raw_scope if raw_scope in ("catalog", "personal", "both") else "catalog")
             if not course_key:
                 self._send_json({"ok": False, "error": "اختر مادة أو اكتب اسم مادة جديدة."}, 400)
                 return
-            entries = []
-            extra_folders = []
-            skipped_oversized = 0
-            folder_path_raw = str(body.get("folderPath") or "").strip()
-            if folder_path_raw:
-                try:
-                    root_p = Path(folder_path_raw).expanduser().resolve()
-                except Exception:
-                    self._send_json({"ok": False, "error": "مسار المجلد غير صالح."}, 400)
-                    return
-                if not root_p.is_dir() or len(root_p.parts) <= 1 or _is_forbidden_library_dir(root_p):
-                    self._send_json({"ok": False, "error": "المسار غير مسموح به أو غير موجود كمجلد محلي."}, 400)
-                    return
-                if os.name == "nt" and any(part.lower() in ("programdata", "system32") for part in root_p.parts[:3]):
-                    self._send_json({"ok": False, "error": "لا يمكن استيراد مجلدات النظام."}, 400)
-                    return
-                total_local_bytes = 0
-                max_local_bytes = 300 * 1024 * 1024
-                for cur_dir, dirnames, filenames in os.walk(str(root_p), followlinks=False):
-                    cur_p = Path(cur_dir)
-                    try:
-                        rel_dir = cur_p.relative_to(root_p)
-                    except ValueError:
-                        dirnames[:] = []
-                        continue
-                    if len(rel_dir.parts) > 8:
-                        dirnames[:] = []
-                        continue
-                    dirnames[:] = [d for d in dirnames if not d.startswith(".") and d.lower() != "__macosx"]
-                    if rel_dir.parts:
-                        extra_folders.append("/".join(rel_dir.parts))
-                    for fn in filenames:
-                        if len(entries) >= catalog_engine.GENERAL_IMPORT_MAX_FILES:
-                            break
-                        fp = cur_p / fn
-                        if fp.is_symlink() or not fp.is_file():
-                            continue
-                        try:
-                            if not fp.resolve().is_relative_to(root_p):
-                                continue
-                            st_info = fp.stat()
-                        except OSError:
-                            continue
-                        if st_info.st_size > catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES:
-                            skipped_oversized += 1
-                            continue
-                        if fp.suffix.lower() not in catalog_engine.GENERAL_IMPORT_ALLOWED_EXTS:
-                            continue
-                        if total_local_bytes + st_info.st_size > max_local_bytes:
-                            self._send_json({"ok": False, "error": "الحجم الكلي للمجلد يتجاوز 300 MB — استورد كل مجلد فرعي على حدة."}, 413)
-                            return
-                        try:
-                            rel_str = "/".join((*rel_dir.parts, fn))
-                            mod_str = datetime.datetime.fromtimestamp(st_info.st_mtime, tz=datetime.timezone.utc).date().isoformat()
-                            raw_local = fp.read_bytes()
-                            total_local_bytes += len(raw_local)
-                            entries.append({
-                                "relPath": rel_str,
-                                "fileBytes": raw_local,
-                                "modifiedAt": mod_str,
-                            })
-                        except OSError:
-                            continue
-            else:
-                raw_files = body.get("files") if isinstance(body.get("files"), list) else []
-                if not raw_files:
-                    self._send_json({"ok": False, "error": "أدخل مسار مجلد محلي أو اختر ملفات المجلد."}, 400)
-                    return
-                for rf in raw_files[:50]:
-                    if not isinstance(rf, dict):
-                        continue
-                    rel_p = str(rf.get("relPath") or rf.get("name") or "").strip()
-                    b64 = str(rf.get("base64Data") or "").strip()
-                    if not rel_p or not b64 or len(b64) > 36_000_000:
-                        continue
-                    try:
-                        raw_b = base64.b64decode(b64, validate=True)
-                    except Exception:
-                        continue
-                    if len(raw_b) > 25 * 1024 * 1024:
-                        skipped_oversized += 1
-                        continue
-                    raw_mime = str(rf.get("mimeType") or "").strip()[:100]
-                    safe_mime = raw_mime if re.fullmatch(r"[A-Za-z0-9.+\-]+/[A-Za-z0-9.+\-]+", raw_mime) else ""
-                    entries.append({
-                        "relPath": rel_p,
-                        "fileBytes": raw_b,
-                        "mimeType": safe_mime,
-                        "modifiedAt": str(rf.get("modifiedAt") or "").strip()[:80],
-                    })
+            entries, extra_folders, skipped_oversized, fld_err, fld_status = _extract_general_folder_entries(body)
+            if fld_err:
+                self._send_json({"ok": False, "error": fld_err}, fld_status)
+                return
             with DB_LOCK:
-                res = catalog_engine.import_general_files_to_catalog(
-                    DB,
-                    course_key,
-                    entries,
-                    FILES_DIR,
-                    published=pub_flag,
-                    extra_folders=extra_folders,
-                )
+                if scope == "personal":
+                    res = catalog_engine.import_general_files_to_personal_workspace(
+                        DB, course_key, entries, FILES_DIR, extra_folders=extra_folders
+                    )
+                else:
+                    res = catalog_engine.import_general_files_to_catalog(
+                        DB, course_key, entries, FILES_DIR, published=pub_flag, extra_folders=extra_folders
+                    )
+                    if res.get("ok") and scope == "both" and res.get("courseId"):
+                        cat_cid = str(res["courseId"])
+                        enr = list(DB.get("enrolledCourseIds") or [])
+                        if cat_cid not in enr:
+                            enr.append(cat_cid)
+                        DB["enrolledCourseIds"] = enr
+                        catalog_engine.merge_catalog_into_user_state(DB, DB.get("catalog"), enr)
                 if res.get("ok"):
+                    res["scope"] = scope
                     res["skippedOversized"] = int(res.get("skippedOversized") or 0) + skipped_oversized
-                    admin_studio_engine.ensure_studio_state(DB)
+                    if scope != "personal":
+                        admin_studio_engine.ensure_studio_state(DB)
                     SYNC_VERSION += 1
                     save_db(DB)
-            if res.get("ok"):
+            if res.get("ok") and scope != "personal":
                 _trigger_public_catalog_push_async()
             self._send_json(res, 200 if res.get("ok") else 400)
             return
@@ -6507,6 +6714,257 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     SYNC_VERSION += 1
                     save_db(DB)
             self._send_json({"ok": True})
+            return
+
+        if p == "/api/review-inbox/ai-review":
+            with DB_LOCK:
+                api_key = str((DB.get("settings") or {}).get("geminiApiKey") or "").strip()
+                if not api_key:
+                    self._send_json({"ok": False, "error": "أضف مفتاح Gemini API أولاً من الإعدادات."}, 400)
+                    return
+                sem_id = DB["settings"]["activeSemesterId"]
+                courses_ctx = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                inbox = DB.get("reviewInbox") or []
+                pending = [r for r in inbox if r.get("status", "pending") == "pending" and r.get("kind") != "exam_schedule"][:25]
+                if not pending:
+                    self._send_json({"ok": True, "reviewedCount": 0, "items": inbox})
+                    return
+                existing_ctx = [
+                    {
+                        "id": str(t.get("id") or ""),
+                        "title": str(t.get("title") or ""),
+                        "type": str(t.get("type") or ""),
+                        "courseName": next((c["name"] for c in courses_ctx if c.get("id") == t.get("courseId")), ""),
+                        "dueAt": str(t.get("dueAt") or ""),
+                    }
+                    for t in (DB.get("tasks") or [])
+                    if isinstance(t, dict) and t.get("semesterId") == sem_id and not t.get("completed")
+                ][-40:]
+                ai_items = [
+                    {
+                        "id": str(r.get("id") or ""),
+                        "title": str(r.get("title") or ""),
+                        "type": str(r.get("type") or ""),
+                        "courseName": str(r.get("courseName") or ""),
+                        "dueAt": str(r.get("dueAt") or ""),
+                        "sourceType": str(r.get("sourceType") or ""),
+                        "author": str(r.get("author") or ""),
+                        "textSnippet": str(r.get("originalMessage") or r.get("notes") or "")[:500],
+                    }
+                    for r in pending
+                ]
+            try:
+                out = sync_engine.gemini_review_items(api_key, ai_items, courses_ctx, existing_ctx)
+            except Exception as exc:
+                LOGGER.warning("Gemini review-inbox error: %s", type(exc).__name__)
+                self._send_json({"ok": False, "error": "تعذر الاتصال بـ Gemini Flash حالياً — تأكد من مفتاح API واتصال الإنترنت."}, 502)
+                return
+            if not out.get("ok"):
+                self._send_json(out, 400)
+                return
+            by_id = {rr["id"]: rr for rr in (out.get("results") or []) if isinstance(rr, dict)}
+            now = iso_now()
+            reviewed_count = 0
+            with DB_LOCK:
+                for r in (DB.get("reviewInbox") or []):
+                    rr = by_id.get(str(r.get("id") or ""))
+                    if not rr:
+                        continue
+                    r["aiVerdict"] = rr["verdict"]
+                    r["aiReason"] = rr["reason"]
+                    r["aiConfidence"] = rr["confidence"]
+                    r["aiSuggestedTitle"] = rr["suggestedTitle"]
+                    r["aiSuggestedType"] = rr["suggestedType"]
+                    r["aiSuggestedCourse"] = rr["suggestedCourse"]
+                    r["aiSuggestedDueAt"] = rr["suggestedDueAt"]
+                    r["aiDuplicateOfId"] = rr["duplicateOfId"]
+                    r["aiReviewedAt"] = now
+                    reviewed_count += 1
+                if reviewed_count:
+                    SYNC_VERSION += 1
+                    save_db(DB)
+                items_out = list(DB.get("reviewInbox") or [])
+            self._send_json({"ok": True, "reviewedCount": reviewed_count, "items": items_out})
+            return
+
+        if p == "/api/review-inbox/ai-apply":
+            raw_app = body.get("approveIds") if isinstance(body.get("approveIds"), list) else []
+            raw_dis = body.get("dismissIds") if isinstance(body.get("dismissIds"), list) else []
+            approve_ids = {str(x) for x in raw_app[:50] if str(x).strip()}
+            dismiss_ids = {str(x) for x in raw_dis[:50] if str(x).strip()}
+            now = iso_now()
+            approved_count = 0
+            dismissed_count = 0
+            with DB_LOCK:
+                inbox = DB.get("reviewInbox") or []
+                sem_id = DB["settings"]["activeSemesterId"]
+                courses_ctx = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                kept = []
+                for rev in inbox:
+                    rid = str(rev.get("id") or "")
+                    if rid in dismiss_ids:
+                        dismissed_count += 1
+                        continue
+                    if rid in approve_ids and rev.get("status", "pending") == "pending":
+                        if rev.get("kind") == "exam_schedule":
+                            a_cnt, u_cnt = import_exams_into_db(rev.get("exams") or [], str(rev.get("fileId") or ""), str(rev.get("fileName") or "جدول الامتحانات.pdf"))
+                            approved_count += max(1, a_cnt + u_cnt)
+                        else:
+                            cid = str(rev.get("courseId") or "")
+                            if not cid and rev.get("aiSuggestedCourse"):
+                                mc = sync_engine.match_course_from_text(str(rev["aiSuggestedCourse"]), courses_ctx)
+                                if mc:
+                                    cid = mc["id"]
+                            eff_type = str(rev.get("aiSuggestedType") or rev.get("type") or "announcement")
+                            eff_due = "" if eff_type in ("material", "grade") else str(rev.get("aiSuggestedDueAt") or rev.get("dueAt") or "")
+                            sync_engine.merge_or_create_task(
+                                DB,
+                                sem_id,
+                                cid,
+                                {
+                                    "title": rev.get("aiSuggestedTitle") or rev.get("title"),
+                                    "author": rev.get("author") or "",
+                                    "externalMessageId": rev.get("externalMessageId") or "",
+                                    "lastModifiedAt": rev.get("lastModifiedAt") or "",
+                                    "type": eff_type,
+                                    "dueAt": eff_due,
+                                    "sourceType": rev.get("sourceType") or "teams",
+                                    "sourceName": rev.get("sourceName") or "Auto-Sync",
+                                    "whatsappGroup": rev.get("whatsappGroup") or "",
+                                    "originalMessage": rev.get("originalMessage") or "",
+                                    "notes": rev.get("notes") or "",
+                                    "requirements": rev.get("requirements") or [],
+                                    "attachments": rev.get("attachments") or [],
+                                },
+                                generate_task_study_blocks,
+                                now,
+                            )
+                            approved_count += 1
+                        continue
+                    kept.append(rev)
+                if approved_count or dismissed_count:
+                    DB["reviewInbox"] = kept
+                    SYNC_VERSION += 1
+                    save_db(DB)
+            self._send_json({"ok": True, "approvedCount": approved_count, "dismissedCount": dismissed_count})
+            return
+
+        if p == "/api/ai/audit-tasks":
+            include_all = bool(body.get("includeAll", False))
+            with DB_LOCK:
+                api_key = str((DB.get("settings") or {}).get("geminiApiKey") or "").strip()
+                if not api_key:
+                    self._send_json({"ok": False, "error": "أضف مفتاح Gemini API أولاً من الإعدادات."}, 400)
+                    return
+                sem_id = DB["settings"]["activeSemesterId"]
+                courses_ctx = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                c_name_map = {str(c.get("id") or ""): str(c.get("name") or "") for c in courses_ctx}
+                candidates = []
+                all_active = []
+                for t in (DB.get("tasks") or []):
+                    if not isinstance(t, dict) or t.get("semesterId") != sem_id or t.get("completed"):
+                        continue
+                    ttype = str(t.get("type") or "").lower()
+                    all_active.append({
+                        "id": str(t.get("id") or ""),
+                        "title": str(t.get("title") or ""),
+                        "type": ttype,
+                        "courseName": c_name_map.get(str(t.get("courseId") or ""), ""),
+                        "dueAt": str(t.get("dueAt") or ""),
+                    })
+                    if ttype in ("material", "grade"):
+                        continue
+                    src = str(t.get("sourceType") or t.get("source") or "").lower()
+                    if not include_all and src not in ("teams", "whatsapp"):
+                        continue
+                    candidates.append(t)
+                candidates = sorted(candidates, key=lambda x: str(x.get("updatedAt") or x.get("createdAt") or ""), reverse=True)[:25]
+                if not candidates:
+                    self._send_json({"ok": True, "scannedCount": 0, "suggestions": []})
+                    return
+                t_by_id = {str(t.get("id") or ""): t for t in candidates}
+                ai_items = [
+                    {
+                        "id": str(t.get("id") or ""),
+                        "title": str(t.get("title") or ""),
+                        "type": str(t.get("type") or ""),
+                        "courseName": c_name_map.get(str(t.get("courseId") or ""), ""),
+                        "dueAt": str(t.get("dueAt") or ""),
+                        "sourceType": str(t.get("sourceType") or ""),
+                        "author": str(t.get("author") or ""),
+                        "textSnippet": str(t.get("originalMessage") or t.get("notes") or "")[:500],
+                    }
+                    for t in candidates
+                ]
+            try:
+                out = sync_engine.gemini_review_items(api_key, ai_items, courses_ctx, all_active[-40:])
+            except Exception as exc:
+                LOGGER.warning("Gemini audit-tasks error: %s", type(exc).__name__)
+                self._send_json({"ok": False, "error": "تعذر الاتصال بـ Gemini Flash حالياً — تأكد من مفتاح API واتصال الإنترنت."}, 502)
+                return
+            if not out.get("ok"):
+                self._send_json(out, 400)
+                return
+            suggestions = []
+            for rr in (out.get("results") or []):
+                t = t_by_id.get(rr.get("id"))
+                if not t:
+                    continue
+                suggestions.append({
+                    **rr,
+                    "title": str(t.get("title") or ""),
+                    "type": str(t.get("type") or ""),
+                    "dueAt": str(t.get("dueAt") or ""),
+                    "sourceType": str(t.get("sourceType") or ""),
+                    "courseName": c_name_map.get(str(t.get("courseId") or ""), ""),
+                })
+            self._send_json({"ok": True, "scannedCount": len(candidates), "suggestions": suggestions})
+            return
+
+        if p == "/api/ai/audit-tasks/apply":
+            raw_del = body.get("deleteIds") if isinstance(body.get("deleteIds"), list) else []
+            delete_ids = {str(x) for x in raw_del[:50] if str(x).strip()}
+            raw_updates = body.get("updates") if isinstance(body.get("updates"), list) else []
+            now = iso_now()
+            deleted_count = 0
+            updated_count = 0
+            with DB_LOCK:
+                del_map = DB.setdefault("deletedIds", {})
+                kept_tasks = []
+                for t in (DB.get("tasks") or []):
+                    tid = str(t.get("id") or "")
+                    if tid in delete_ids:
+                        del_map[tid] = now
+                        deleted_count += 1
+                        continue
+                    kept_tasks.append(t)
+                DB["tasks"] = kept_tasks
+                t_map = {str(t.get("id") or ""): t for t in DB["tasks"]}
+                for upd in raw_updates[:50]:
+                    if not isinstance(upd, dict):
+                        continue
+                    t = t_map.get(str(upd.get("id") or ""))
+                    if not t:
+                        continue
+                    ch = False
+                    if upd.get("title"):
+                        t["title"] = sync_engine._clean_ai_str(upd["title"], 180)
+                        ch = True
+                    utype = str(upd.get("type") or "").strip().lower()
+                    if utype in ("assignment", "exam", "quiz", "project", "announcement", "material", "grade"):
+                        t["type"] = utype
+                        ch = True
+                    if "dueAt" in upd:
+                        dp = None if t.get("type") in ("material", "grade") else parse_iso(str(upd.get("dueAt") or ""))
+                        t["dueAt"] = dp.isoformat().replace("+00:00", "Z") if dp else ""
+                        ch = True
+                    if ch:
+                        t["updatedAt"] = now
+                        updated_count += 1
+                if deleted_count or updated_count:
+                    SYNC_VERSION += 1
+                    save_db(DB)
+            self._send_json({"ok": True, "deletedCount": deleted_count, "updatedCount": updated_count})
             return
 
         if p == "/api/whatsapp/chat/message":

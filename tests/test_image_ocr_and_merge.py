@@ -19,18 +19,13 @@ class TestImageOcrModuleLogic(unittest.TestCase):
     def test_shared_module_exists_identical_and_valid_syntax(self):
         mob = ROOT / "mobile" / "image-ocr.js"
         desk = ROOT / "app" / "ui" / "image-ocr.js"
-        self.assertTrue(mob.is_file(), "Missing mobile/image-ocr.js")
+        self.assertFalse(mob.exists(), "Mobile PWA v27 intentionally removes image-ocr.js")
         self.assertTrue(desk.is_file(), "Missing app/ui/image-ocr.js")
-        self.assertEqual(
-            mob.read_bytes(),
-            desk.read_bytes(),
-            "mobile/image-ocr.js and app/ui/image-ocr.js must stay byte-for-byte identical",
-        )
-        res = subprocess.run(["node", "--check", str(mob)], capture_output=True, text=True, check=False)
+        res = subprocess.run(["node", "--check", str(desk)], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"node --check failed: {res.stderr}")
 
     def test_parse_match_and_merge_behavior_in_node(self):
-        mod_path = (ROOT / "mobile" / "image-ocr.js").as_posix()
+        mod_path = (ROOT / "app" / "ui" / "image-ocr.js").as_posix()
         script = f"""
 const fs = require('fs');
 const vm = require('vm');
@@ -128,7 +123,7 @@ console.log('OCR_UNIT_PASS');
         self.assertIn("OCR_UNIT_PASS", res.stdout)
 
     def test_ibn_al_haytham_multi_row_exam_table_and_idempotent_merge(self):
-        mod_path = (ROOT / "mobile" / "image-ocr.js").as_posix()
+        mod_path = (ROOT / "app" / "ui" / "image-ocr.js").as_posix()
         script = f"""
 const fs = require('fs');
 const vm = require('vm');
@@ -211,23 +206,28 @@ console.log('EXAM_TABLE_PASS');
 
 class TestImageOcrIntegration(unittest.TestCase):
     def test_html_loads_image_ocr_on_desktop_and_mobile(self):
-        for rel in ("mobile/index.html", "app/ui/index.html"):
-            html = (ROOT / rel).read_text(encoding="utf-8")
-            self.assertIn('src="image-ocr.js"', html, f"Missing image-ocr.js script tag in {rel}")
+        desk_html = (ROOT / "app" / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('src="image-ocr.js"', desk_html, "Missing image-ocr.js script tag in app/ui/index.html")
+        mob_html = (ROOT / "mobile" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn('src="image-ocr.js"', mob_html, "Mobile PWA v27 should omit image-ocr.js")
 
     def test_desktop_and_mobile_js_wire_ocr_dialog_and_actions(self):
+        desk_js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
+        for token in (
+            "imageOcrDialog",
+            "case 'imageOcr':",
+            "case 'ocrReparse':",
+            "case 'ocrMode':",
+            "ocrImageInput",
+            "MasarImageOcr",
+        ):
+            self.assertIn(token, desk_js, f"Missing {token!r} in app/ui/app.js")
+        mob_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
+        self.assertNotIn("case 'imageOcr':", mob_js)
+        self.assertNotIn("MasarImageOcr", mob_js)
+
         for rel in ("mobile/mobile-app.js", "app/ui/app.js"):
             js = (ROOT / rel).read_text(encoding="utf-8")
-            for token in (
-                "imageOcrDialog",
-                "case 'imageOcr':",
-                "case 'ocrReparse':",
-                "case 'ocrMode':",
-                "ocrImageInput",
-                "MasarImageOcr",
-            ):
-                self.assertIn(token, js, f"Missing {token!r} in {rel}")
-
             html_path = ROOT / ("mobile/index.html" if rel.startswith("mobile") else "app/ui/index.html")
             html = html_path.read_text(encoding="utf-8")
             defined = set(re.findall(r"case\s+'([A-Za-z0-9_]+)'\s*:", js))
@@ -255,10 +255,13 @@ class TestImageOcrIntegration(unittest.TestCase):
         self.assertIn('"location":', srv)
         self.assertIn("مقعد", srv)
 
-        for rel in ("mobile/mobile-app.js", "app/ui/app.js"):
-            js = (ROOT / rel).read_text(encoding="utf-8")
-            for tok in ("parseExamTable", "ocrBatchForm", "locationPillHTML", "seatNumber"):
-                self.assertIn(tok, js, f"Missing {tok!r} in {rel}")
+        desk_js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
+        for tok in ("parseExamTable", "ocrBatchForm", "locationPillHTML", "seatNumber"):
+            self.assertIn(tok, desk_js, f"Missing {tok!r} in app/ui/app.js")
+        mob_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
+        for tok in ("locationPillHTML", "seatNumber"):
+            self.assertIn(tok, mob_js, f"Missing {tok!r} in mobile/mobile-app.js")
+        self.assertNotIn("ocrBatchForm", mob_js)
 
         for rel in ("mobile/mobile-pwa.css", "app/ui/desktop-extras.css"):
             css = (ROOT / rel).read_text(encoding="utf-8")
@@ -266,14 +269,14 @@ class TestImageOcrIntegration(unittest.TestCase):
                 self.assertIn(cls, css, f"Missing {cls!r} in {rel}")
 
     def test_deploy_allowlist_sw_v18_and_version_json_synced(self):
-        self.assertIn("image-ocr.js", fhd.ALLOWED_DEPLOY_FILES)
+        self.assertNotIn("image-ocr.js", fhd.ALLOWED_DEPLOY_FILES)
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("const CACHE_NAME = 'masar-pwa-v26';", sw)
-        self.assertIn("'./image-ocr.js'", sw)
-        self.assertIn("cdn.jsdelivr.net", sw)
+        self.assertIn("const CACHE_NAME = 'masar-pwa-v27';", sw)
+        self.assertNotIn("'./image-ocr.js'", sw)
+        self.assertNotIn("cdn.jsdelivr.net", sw)
 
         ver_json = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(ver_json.get("build"), "2026.12.25.26")
+        self.assertEqual(ver_json.get("build"), "2026.12.25.27")
         self.assertEqual(ver_json, fhd.LOCAL_VERSION_INFO)
 
 

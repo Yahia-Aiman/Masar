@@ -7,6 +7,8 @@
 
   const LS_MOBILE_STATE = 'masar.pwa.state.v3';
   const isMobileApp = () => location.pathname.startsWith('/mobile') || Boolean(document.querySelector('script[src*="mobile-app.js"]'));
+  const isFriendDesktop = () => Boolean(window.MASAR_IS_FRIEND_DIST || (state.adminStatus && state.adminStatus.isFriendDistribution));
+  const hideAdminTab = () => isMobileApp() || isFriendDesktop();
 
   const state = {
     tab: 'picker', // 'picker' | 'offline' | 'admin'
@@ -2218,8 +2220,8 @@
 
   function renderDialog() {
     const dlg = ensureDialog();
-    const mob = isMobileApp();
-    if (mob && state.tab === 'admin') state.tab = 'picker';
+    const noAdmin = hideAdminTab();
+    if (noAdmin && state.tab === 'admin') state.tab = 'picker';
     const content =
       state.tab === 'picker'
         ? renderPickerTab()
@@ -2239,7 +2241,7 @@
         <div class="mc-tabs" role="tablist">
           <button type="button" role="tab" class="mc-tab ${state.tab === 'picker' ? 'active' : ''}" data-tab="picker">اختيار موادك (${state.enrolledIds.size})</button>
           <button type="button" role="tab" class="mc-tab ${state.tab === 'offline' ? 'active' : ''}" data-tab="offline">ملفاتي الأوفلاين (${state.offlineFiles.length})</button>
-          ${mob ? '' : `<button type="button" role="tab" class="mc-tab ${state.tab === 'admin' ? 'active' : ''}" data-tab="admin">إدارة (Admin)</button>`}
+          ${noAdmin ? '' : `<button type="button" role="tab" class="mc-tab ${state.tab === 'admin' ? 'active' : ''}" data-tab="admin">إدارة (Admin)</button>`}
         </div>
         <div class="mc-body">
           ${content}
@@ -2482,7 +2484,7 @@
 
   async function openCatalogDialog(initialTab) {
     if (initialTab) state.tab = initialTab;
-    if (isMobileApp() && state.tab === 'admin') state.tab = 'picker';
+    if (hideAdminTab() && state.tab === 'admin') state.tab = 'picker';
     const dlg = ensureDialog();
     renderDialog();
     if (!dlg.open) dlg.showModal();

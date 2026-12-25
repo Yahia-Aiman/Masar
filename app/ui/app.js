@@ -1308,7 +1308,7 @@ function renderPlannerHome() {
       '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 16) + '<span>اختيار موادي من الكتالوج</span></button>' +
       '<button type="button" class="outline" data-act="autosync">' + icon('bolt', '', 16) + '<span>سحب تلقائي من Teams / واتساب</span></button>' +
       '<button type="button" class="outline" data-act="pdfSchedule">' + icon('file', '', 16) + '<span>استيراد جدول PDF / صورة</span></button>' +
-      '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 16) + '<span>لوحة الإدارة (Admin Studio)</span></button>' +
+      (!dbState.system?.isFriendDistribution ? '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 16) + '<span>لوحة الإدارة (Admin Studio)</span></button>' : '') +
       '</div></section>';
   } else if (!isCloudConn) {
     startCard = '<section class="panel" style="margin-bottom:14px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
@@ -1316,7 +1316,7 @@ function renderPlannerHome() {
       '<div class="row" style="gap:8px;flex-wrap:wrap">' +
       '<button type="button" class="primary" data-act="' + (hasFbCfg ? 'cloudGoogleLogin' : 'cloudSync') + '">' + icon('bolt', '', 16) + '<span>تسجيل الدخول بحساب Google</span></button>' +
       '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 16) + '<span>اختيار موادي من الكتالوج</span></button>' +
-      '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 16) + '<span>لوحة الإدارة</span></button>' +
+      (!dbState.system?.isFriendDistribution ? '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 16) + '<span>لوحة الإدارة</span></button>' : '') +
       '</div></section>';
   }
   return renderWelcomeRow(greet, C.formatArabicDate(today(), true), actionsHtml) +
@@ -1484,6 +1484,7 @@ function plannerToolsDialog() {
     '<button type="button" class="outline" data-act="pdfSchedule">' + icon('file', '', 18) + 'استيراد جدول PDF</button>' +
     '<button type="button" class="outline" data-act="imageOcr">' + icon('camera', '', 18) + 'مسح صورة (OCR)</button>' +
     '<button type="button" class="outline" data-act="autosync">' + icon('bolt', '', 18) + 'السحب التلقائي (Teams / WhatsApp)</button>' +
+    '<button type="button" class="outline" data-act="aiAuditTasks">' + icon('bolt', '', 18) + 'تنظيف المواعيد المشبوهة بـ Flash</button>' +
     '<button type="button" class="outline" data-act="overviewStats">' + icon('chart', '', 18) + 'ملخص الفصل والإحصائيات</button>' +
     '<button type="button" class="outline" data-act="export">' + icon('download', '', 18) + 'تصدير تقويم (.ics)</button>' +
     (visibleActive.length ? '<div class="sep"></div><button type="button" class="soft" data-act="markAllDone">' + icon('check', '', 18) + 'إكمال المعروض (' + visibleActive.length + ')</button>' : '') +
@@ -1507,7 +1508,7 @@ function profileMenuDialog() {
         '<button type="button" class="outline" data-act="cloudGoogleLogin">' + icon('bolt', '', 18) + 'تغيير حساب Google</button>'
       : '<button type="button" class="primary" data-act="' + (hasFbCfg ? 'cloudGoogleLogin' : 'cloudSync') + '">' + icon('bolt', '', 18) + 'تسجيل الدخول بحساب Google</button>') +
     '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 18) + 'كتالوج المواد (اختيار موادي ومواعيدي)</button>' +
-    '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 18) + 'لوحة الإدارة المتكاملة (Admin Studio)</button>' +
+    (!dbState.system?.isFriendDistribution ? '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 18) + 'لوحة الإدارة المتكاملة (Admin Studio)</button>' : '') +
     '<div class="sep"></div>' +
     '<button type="button" class="outline" data-act="semesters">' + icon('cal', '', 18) + 'تبديل وإدارة الفصول</button>' +
     '<button type="button" class="outline" data-act="courses">' + icon('books', '', 18) + 'إدارة المواد الدراسية</button>' +
@@ -1948,6 +1949,24 @@ function reviewInboxDialog() {
     show('reviewInbox', 'صندوق المراجعة الذكي', '<div class="empty">' + icon('check') + '<h3>كل شيء مراجَع ونظيف!</h3><p class="quiet">أي رسائل غير واضحة أو جداول امتحانات PDF مكتشفة تلقائياً ستظهر هنا.</p></div>');
     return;
   }
+  const hasAiVerdicts = items.some((r) => Boolean(r.aiVerdict));
+  const aiBadgeHTML = (r) => {
+    if (!r.aiVerdict) return '';
+    const v = r.aiVerdict;
+    const lbl = v === 'dismiss' ? '✕ كلام غير مهم' : (v === 'duplicate' ? '↻ مكرر' : '✓ ميعاد حقيقي');
+    const cls = v === 'keep' ? 'ver-badge-ok' : 'ver-badge-old';
+    const pct = Math.round(Number(r.aiConfidence || 0) * 100);
+    const diffs = [];
+    if (r.aiSuggestedTitle && r.aiSuggestedTitle !== r.title) diffs.push('العنوان الأصلي: ' + r.title);
+    if (r.aiSuggestedType && r.aiSuggestedType !== r.type) diffs.push('النوع المقترح: ' + r.aiSuggestedType);
+    if (r.aiSuggestedCourse && r.aiSuggestedCourse !== r.courseName) diffs.push('المادة المقترحة: ' + r.aiSuggestedCourse);
+    if (r.aiSuggestedDueAt && r.aiSuggestedDueAt !== r.dueAt) diffs.push('الموعد المقترح: ' + String(r.aiSuggestedDueAt).replace('T', ' ').slice(0, 16));
+    return '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0;font-size:.78rem">' +
+      '<span class="' + cls + '">' + lbl + (pct ? (' · ' + pct + '%') : '') + '</span>' +
+      (r.aiReason ? '<span class="quiet">' + esc(r.aiReason) + '</span>' : '') +
+      (diffs.length ? '<div class="quiet" style="width:100%;font-size:.75rem">' + diffs.map((d) => esc(d)).join(' · ') + '</div>' : '') +
+      '</div>';
+  };
   const cards = items.map((r) => {
     if (r.kind === 'exam_schedule') {
       const exs = Array.isArray(r.exams) ? r.exams : [];
@@ -1963,10 +1982,12 @@ function reviewInboxDialog() {
         btn('dismissReview', 'تجاهل', 'close', 'control', r.id) +
         '</div></article>';
     }
-    const dayVal = r.dueAt ? String(r.dueAt).slice(0, 10) : '';
+    const effDue = r.aiSuggestedDueAt || r.dueAt || '';
+    const dayVal = effDue ? String(effDue).slice(0, 10) : '';
     return '<article class="review-card" data-rev-id="' + esc(r.id) + '">' +
-      '<div class="between" style="flex-wrap:wrap;gap:6px"><strong><bdi>' + esc(r.title || '') + '</bdi></strong>' +
+      '<div class="between" style="flex-wrap:wrap;gap:6px"><strong><bdi>' + esc(r.aiSuggestedTitle || r.title || '') + '</bdi></strong>' +
       '<span class="quiet" style="font-size:.75rem">' + esc(r.sourceName || r.sourceType || '') + ' · ثقة ' + Math.round(Number(r.confidence || 0.6) * 100) + '%</span></div>' +
+      aiBadgeHTML(r) +
       (r.notes ? '<p class="quiet" style="font-size:.82rem;line-height:1.5;margin:4px 0">' + esc(String(r.notes).slice(0, 220)) + '</p>' : '') +
       '<div class="review-grid">' +
       '<label>المادة<select class="rv-crs"><option value="">— عام —</option>' +
@@ -1980,8 +2001,63 @@ function reviewInboxDialog() {
       '</div></article>';
   }).join('');
   show('reviewInbox', 'صندوق المراجعة الذكي (' + items.length + ')',
-    (items.length > 1 ? '<div class="actions" style="margin-bottom:10px">' + btn('approveAllReview', 'اعتماد الكل (' + items.length + ')', 'check', 'primary') + '</div>' : '') +
+    '<div class="actions" style="margin-bottom:10px;flex-wrap:wrap">' +
+    btn('aiReviewInbox', 'مراجعة ذكية بـ Gemini Flash', 'bolt', 'soft') +
+    (hasAiVerdicts ? btn('aiApplyInbox', 'تطبيق توصيات Flash', 'check', 'primary') : '') +
+    (items.length > 1 ? btn('approveAllReview', 'اعتماد الكل (' + items.length + ')', 'check', 'control') : '') +
+    '</div>' +
     '<div class="secondary">' + cards + '</div>'
+  );
+  dlg.className = 'preview-modal';
+}
+
+function localImportGeneralDialog() {
+  const courses = semesterCourses();
+  const opts = '<option value="">— مادة جديدة (اكتب اسمها تحت) —</option>' +
+    courses.map((c) => '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>').join('');
+  show(
+    'localImportGeneral',
+    'استيراد مجلد General (محلي — لنفسك فقط)',
+    '<div class="secondary">' +
+    '<p class="quiet" style="margin:0;font-size:.86rem">يستورد كل ملفات وفولدرات Teams من ملف <strong>General.zip</strong> أو مجلد على جهازك مباشرة إلى حسابك الشخصي المحلي فقط (لا يؤثر على الكتالوج المشترك).</p>' +
+    '<label>المادة<select id="locImpCourseSel">' + opts + '</select></label>' +
+    '<label>اسم مادة جديدة (إذا اخترت «مادة جديدة»)<input id="locImpCourseName" placeholder="مثال: Discrete fall 2026"></label>' +
+    '<div class="panel secondary" style="gap:8px"><strong>1) رفع ملف General.zip (حتى 150 MB)</strong>' +
+    '<input type="file" id="locImpZipFile" accept=".zip">' +
+    '<button type="button" class="primary" data-act="runLocalImportZip">استيراد ملف ZIP</button></div>' +
+    '<div class="panel secondary" style="gap:8px"><strong>2) استيراد من مسار مجلد على الكمبيوتر</strong>' +
+    '<input id="locImpLocalPath" dir="ltr" placeholder="C:\\Users\\...\\Downloads\\General">' +
+    '<button type="button" class="soft" data-act="runLocalImportPath">استيراد من المسار</button></div>' +
+    '<div id="locImpResult" class="quiet" style="font-size:.84rem"></div>' +
+    '</div>'
+  );
+}
+
+let aiAuditDraft = [];
+function aiAuditTasksDialog() {
+  if (!aiAuditDraft.length) {
+    show('aiAudit', 'تنظيف المواعيد المشبوهة بـ Gemini Flash', '<div class="empty">' + icon('check') + '<h3>كل المواعيد نظيفة وممتازة!</h3></div>');
+    return;
+  }
+  const rowsHtml = aiAuditDraft.map((s) => {
+    const precheck = s.verdict === 'dismiss' || s.verdict === 'duplicate';
+    const lbl = s.verdict === 'dismiss' ? '✕ كلام غير مهم' : (s.verdict === 'duplicate' ? '↻ مكرر' : '✓ ميعاد حقيقي');
+    const cls = s.verdict === 'keep' ? 'ver-badge-ok' : 'ver-badge-old';
+    return '<label class="review-card" style="display:flex;flex-direction:row;align-items:flex-start;gap:10px;cursor:pointer">' +
+      '<input type="checkbox" class="ai-aud-chk" data-tid="' + esc(s.id) + '"' + (precheck ? ' checked' : '') + ' style="width:17px;height:17px;margin-top:4px;flex:none">' +
+      '<div style="flex:1;min-width:0">' +
+      '<div class="between" style="gap:6px;flex-wrap:wrap"><strong><bdi>' + esc(s.title) + '</bdi></strong><span class="' + cls + '">' + lbl + ' · ' + Math.round(Number(s.confidence || 0) * 100) + '%</span></div>' +
+      '<small class="quiet">' + esc(s.courseName || 'عام') + (s.dueAt ? (' · ' + esc(String(s.dueAt).slice(0, 10))) : '') + (s.reason ? (' — ' + esc(s.reason)) : '') + '</small>' +
+      '</div></label>';
+  }).join('');
+  show(
+    'aiAudit',
+    'تنظيف المواعيد المشبوهة بـ Gemini Flash (' + aiAuditDraft.length + ')',
+    '<div class="secondary">' +
+    '<p class="quiet" style="margin:0;font-size:.84rem">علّم على المهام اللي عاوز تحذفها واضغط «تطبيق التنظيف المحدد». مش هيتم حذف أي حاجة بدون موافقتك.</p>' +
+    rowsHtml +
+    '<div class="actions">' + btn('aiApplyTaskAudit', 'تطبيق التنظيف المحدد', 'trash', 'danger') + btn('close', 'إلغاء') + '</div>' +
+    '</div>'
   );
   dlg.className = 'preview-modal';
 }
@@ -2520,7 +2596,7 @@ function render(top = false) {
   if (screen === 'study') {
     mainEl.innerHTML = banner + renderStudyMode();
   } else if (screen === 'materials') {
-    mainEl.innerHTML = banner + renderWelcomeRow('مكتبة المحاضرات', 'ملفاتك ومراجعك مقسّمة حسب المادة', '<button type="button" class="primary" data-act="new">' + icon('plus', '', 19) + '<span>إضافة شرح</span></button><button type="button" class="outline" data-act="search" aria-label="بحث">' + icon('search', '', 18) + '</button>') + materialsView();
+    mainEl.innerHTML = banner + renderWelcomeRow('مكتبة المحاضرات', 'ملفاتك ومراجعك مقسّمة حسب المادة', '<button type="button" class="primary" data-act="new">' + icon('plus', '', 19) + '<span>إضافة شرح</span></button><button type="button" class="soft" data-act="localImportGeneral">' + icon('download', '', 17) + '<span>استيراد General (محلي)</span></button><button type="button" class="outline" data-act="search" aria-label="بحث">' + icon('search', '', 18) + '</button>') + materialsView();
   } else if (screen === 'grades') {
     mainEl.innerHTML = banner + renderWelcomeRow('الدرجات والنتائج', 'أعمال السنة وحاسبة الدرجة المطلوبة في الفاينال', '<button type="button" class="primary" data-act="new">' + icon('plus', '', 19) + '<span>إضافة درجات</span></button>') + gradesView();
   } else if (screen === 'whatsapp') {
@@ -3877,6 +3953,7 @@ function settingsDialog(tabOverride) {
       '<h3 class="settings-section-head">الذكاء الاصطناعي (Gemini) وبوت تليجرام (اختياري)</h3>' +
       '<form id="integrationsForm" class="secondary">' +
       '<label>Gemini API Key (اختياري للاستخراج الأذكى)<input name="geminiApiKey" type="password" dir="ltr" value="" placeholder="' + (s.hasGeminiApiKey ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : 'AIzaSy...') + '"></label>' +
+      '<label style="flex-direction:row;align-items:center;gap:8px;margin-top:4px"><input type="checkbox" name="geminiAutoReview"' + (s.geminiAutoReview !== false ? ' checked' : '') + '> مراجعة وفلترة تلقائية بـ Gemini Flash عند السحب من الإضافة</label>' +
       '<label>Telegram Bot Token<input name="telegramBotToken" type="password" dir="ltr" value="" placeholder="' + (s.hasTelegramBotToken ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : '123456:ABC...') + '"></label>' +
       '<label>Telegram Chat ID<input name="telegramChatId" dir="ltr" value="' + esc(s.telegramChatId || '') + '" placeholder="123456789"></label>' +
       (s.telegramPairingCode ? '<div class="quiet" style="font-size:.82rem">رمز إقران تليجرام (أرسله للبوت): <bdi dir="ltr"><code>/start ' + esc(s.telegramPairingCode) + '</code></bdi></div>' : '') +
@@ -4093,6 +4170,7 @@ async function action(a, v) {
       window.MasarCatalog?.open?.('picker');
       break;
     case 'openAdminStudio':
+      if (dbState.system?.isFriendDistribution) break;
       close();
       window.MasarAdminStudio?.open?.();
       break;
@@ -4408,6 +4486,98 @@ async function action(a, v) {
         toast('تم اعتماد ' + (res.approvedCount || 0) + ' عناصر ✓');
       } catch (err) { toast(err.message); }
       break;
+    case 'aiReviewInbox':
+      try {
+        toast('جاري المراجعة الذكية بـ Gemini Flash...');
+        const res = await api('/api/review-inbox/ai-review', 'POST', {});
+        await syncFromServer();
+        render();
+        reviewInboxDialog();
+        toast('تمت مراجعة ' + (res.reviewedCount || 0) + ' عنصر بـ Gemini Flash ✓');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'aiApplyInbox': {
+      const items = Array.isArray(dbState.reviewInbox) ? dbState.reviewInbox : [];
+      const approveIds = items.filter((r) => r.aiVerdict === 'keep').map((r) => r.id);
+      const dismissIds = items.filter((r) => r.aiVerdict === 'dismiss' || r.aiVerdict === 'duplicate').map((r) => r.id);
+      try {
+        const res = await api('/api/review-inbox/ai-apply', 'POST', { approveIds, dismissIds });
+        await syncFromServer();
+        render();
+        reviewInboxDialog();
+        toast('تم اعتماد ' + (res.approvedCount || 0) + ' وحذف ' + (res.dismissedCount || 0) + ' ✓');
+      } catch (err) { toast(err.message); }
+      break;
+    }
+    case 'aiAuditTasks':
+      try {
+        toast('جاري فحص المواعيد بـ Gemini Flash...');
+        const res = await api('/api/ai/audit-tasks', 'POST', {});
+        aiAuditDraft = Array.isArray(res.suggestions) ? res.suggestions : [];
+        aiAuditTasksDialog();
+      } catch (err) { toast(err.message); }
+      break;
+    case 'aiApplyTaskAudit': {
+      const deleteIds = [...dlg.querySelectorAll('.ai-aud-chk:checked')].map((el) => el.dataset.tid).filter(Boolean);
+      if (!deleteIds.length) { toast('لم تحدد أي مهمة للحذف'); break; }
+      try {
+        const res = await api('/api/ai/audit-tasks/apply', 'POST', { deleteIds, updates: [] });
+        await syncFromServer();
+        close();
+        render();
+        toast('تم تنظيف ' + (res.deletedCount || 0) + ' مهمة بنجاح ✓');
+      } catch (err) { toast(err.message); }
+      break;
+    }
+    case 'localImportGeneral':
+      localImportGeneralDialog();
+      break;
+    case 'runLocalImportZip': {
+      const selEl = $('#locImpCourseSel');
+      const nameEl = $('#locImpCourseName');
+      const zInp = $('#locImpZipFile');
+      const resBox = $('#locImpResult');
+      const courseId = String(selEl?.value || '').trim();
+      const courseName = String(nameEl?.value || '').trim();
+      const file = zInp?.files?.[0];
+      if (!courseId && !courseName) { toast('اختر مادة أو اكتب اسم مادة جديدة'); break; }
+      if (!file) { toast('اختر ملف General.zip أولاً'); break; }
+      if (resBox) resBox.textContent = 'جاري رفع وفك ضغط ' + file.name + ' ...';
+      try {
+        const qs = new URLSearchParams();
+        if (courseId) qs.set('courseId', courseId); else qs.set('courseName', courseName);
+        const hdrs = { 'Content-Type': 'application/zip' };
+        if (MASAR_SESSION_TOKEN) hdrs['X-Masar-Session'] = MASAR_SESSION_TOKEN;
+        const resp = await fetch('/api/local/import-general-zip?' + qs.toString(), { method: 'POST', headers: hdrs, body: file });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) { if (resBox) resBox.textContent = data.error || 'فشل الاستيراد'; break; }
+        await syncFromServer();
+        render();
+        if (resBox) resBox.textContent = 'تم الحفظ محلياً ✓ — مجلدات: ' + (data.foldersAdded || 0) + ' · ملفات جديدة: ' + (data.filesImported || 0) + ' · مكررة: ' + (data.filesDeduplicated || 0);
+        toast('تم استيراد المجلد محلياً ✓');
+      } catch (err) { if (resBox) resBox.textContent = err.message; }
+      break;
+    }
+    case 'runLocalImportPath': {
+      const selEl = $('#locImpCourseSel');
+      const nameEl = $('#locImpCourseName');
+      const pInp = $('#locImpLocalPath');
+      const resBox = $('#locImpResult');
+      const courseId = String(selEl?.value || '').trim();
+      const courseName = String(nameEl?.value || '').trim();
+      const folderPath = String(pInp?.value || '').trim();
+      if (!courseId && !courseName) { toast('اختر مادة أو اكتب اسم مادة جديدة'); break; }
+      if (!folderPath) { toast('أدخل مسار المجلد المحلي أولاً'); break; }
+      if (resBox) resBox.textContent = 'جاري فحص واستيراد المجلد المحلي...';
+      try {
+        const data = await api('/api/local/import-general-folder', 'POST', { courseId, courseName, folderPath });
+        await syncFromServer();
+        render();
+        if (resBox) resBox.textContent = 'تم الحفظ محلياً ✓ — مجلدات: ' + (data.foldersAdded || 0) + ' · ملفات جديدة: ' + (data.filesImported || 0) + ' · مكررة: ' + (data.filesDeduplicated || 0);
+        toast('تم استيراد المجلد محلياً ✓');
+      } catch (err) { if (resBox) resBox.textContent = err.message; }
+      break;
+    }
     case 'openPdfFolder':
       try {
         await api('/api/pdfs/open-folder', 'POST', {});
@@ -5922,6 +6092,7 @@ document.addEventListener('submit', async (e) => {
     } catch (err) { toast('فشل الحفظ: ' + err.message); }
   } else if (f.id === 'integrationsForm') {
     const geminiApiKey = String(fd.get('geminiApiKey') || '').trim();
+    const geminiAutoReview = f.querySelector('[name="geminiAutoReview"]')?.checked ?? true;
     const telegramBotToken = String(fd.get('telegramBotToken') || '').trim();
     const telegramChatId = String(fd.get('telegramChatId') || '').trim();
     const hasTgToken = Boolean(telegramBotToken || dbState.settings.hasTelegramBotToken);
@@ -5931,6 +6102,7 @@ document.addEventListener('submit', async (e) => {
     try {
       await api('/api/settings', 'POST', {
         geminiApiKey,
+        geminiAutoReview,
         telegramBotToken,
         telegramChatId,
         telegramEnabled: Boolean(hasTgToken && telegramChatId),
@@ -6080,6 +6252,7 @@ document.addEventListener('paste', (e) => {
 async function syncFromServer() {
   const data = await api('/api/state');
   dbState = data;
+  window.MASAR_IS_FRIEND_DIST = Boolean(dbState.system?.isFriendDistribution);
   compact = Boolean(dbState.settings.compact);
   sort = ['time', 'subject', 'reverse'].includes(dbState.settings.sort) ? dbState.settings.sort : 'time';
   seen = String(dbState.settings.seenAlertsDate || '');

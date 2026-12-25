@@ -574,7 +574,6 @@ class TestMobilePreviewAndPairedParity(unittest.TestCase):
         paired = (
             "masar-catalog.js",
             "masar-teams-explorer.js",
-            "masar-admin-studio.js",
             "masar-ui-core.js",
             "masar-personal-grades.js",
             "masar-idb.js",

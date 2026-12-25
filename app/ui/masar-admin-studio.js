@@ -762,10 +762,15 @@
     drawerBackdrop.innerHTML = '<div class="mas-drawer is-wide" role="dialog" aria-modal="true">' +
       '<div class="mas-drawer-head"><h2>استيراد مجلد General من Teams</h2><button type="button" class="ico" data-mas-d="close" aria-label="إغلاق">×</button></div>' +
       '<div class="mas-drawer-body">' +
-      '<small class="muted">ارفع ملف <strong>General.zip</strong> اللي نزلته من Teams، أو اختر المجلد المفكوك من جهازك، أو الصق مسار المجلد المحلي — سيتم حفظ كل الفولدرات الفرعية في الكتالوج المركزي مباشرة (بدون التأثير على وضع الطالب عندك).</small>' +
+      '<small class="muted">ارفع ملف <strong>General.zip</strong> اللي نزلته من Teams، أو اختر المجلد المفكوك من جهازك، أو الصق مسار المجلد المحلي — مع تحديد صريح هل يُحفظ للجميع في الكتالوج أم لنفسك فقط محلياً.</small>' +
+      '<label class="field">نطاق الحفظ<select id="masImpScope">' +
+      '<option value="catalog" selected>للجميع — الكتالوج المشترك و Google Drive (لا يغيّر وضع الطالب)</option>' +
+      '<option value="personal">لنفسي فقط — محلي في وضع الطالب (لا يظهر لأصحابك)</option>' +
+      '<option value="both">لنفسي وللجميع معاً (الكتالوج + وضع الطالب)</option>' +
+      '</select></label>' +
       '<label class="field">المادة الهدف<select id="masImpCourseSel">' + opts + '</select></label>' +
       '<label class="field">اسم مادة جديدة (إذا اخترت «مادة جديدة»)<input id="masImpCourseName" placeholder="مثال: Discrete fall 2026"></label>' +
-      '<label class="mas-check-row"><input type="checkbox" id="masImpPublished" checked><span>نشر الملفات مباشرة للطلاب في الكتالوج</span></label>' +
+      '<label class="mas-check-row" id="masImpPubWrap"><input type="checkbox" id="masImpPublished" checked><span>نشر الملفات مباشرة للطلاب في الكتالوج</span></label>' +
       '<div class="mas-import-card">' +
       '<strong>1) رفع ملف ZIP مباشر (الأسهل — حتى 150 MB)</strong>' +
       '<input type="file" id="masImpZipFile" class="mas-import-file" accept=".zip">' +
@@ -788,6 +793,13 @@
       '<button type="button" class="outline" data-mas-d="close">إغلاق</button>' +
       '</div></div>';
     drawerBackdrop.hidden = false;
+    const scopeSel = drawerBackdrop.querySelector('#masImpScope');
+    const pubWrap = drawerBackdrop.querySelector('#masImpPubWrap');
+    if (scopeSel && pubWrap) {
+      scopeSel.addEventListener('change', () => {
+        pubWrap.style.display = scopeSel.value === 'personal' ? 'none' : 'flex';
+      });
+    }
   }
 
   function fileToBase64(file) {
@@ -1020,13 +1032,20 @@
       }
     }
     else if (act === 'runImportZip' || act === 'runImportDirPicker' || act === 'runImportLocalPath') {
+      const scopeEl = drawerBackdrop.querySelector('#masImpScope');
+      const scope = scopeEl ? String(scopeEl.value || 'catalog').trim() : 'catalog';
       const selEl = drawerBackdrop.querySelector('#masImpCourseSel');
       const nameEl = drawerBackdrop.querySelector('#masImpCourseName');
       const pubEl = drawerBackdrop.querySelector('#masImpPublished');
       const resBox = drawerBackdrop.querySelector('#masImpResult');
       const courseId = selEl ? String(selEl.value || '').trim() : '';
-      const courseName = nameEl ? String(nameEl.value || '').trim() : '';
+      const selText = (selEl && selEl.selectedIndex > 0 && selEl.options[selEl.selectedIndex])
+        ? String(selEl.options[selEl.selectedIndex].text || '').trim()
+        : '';
+      const typedName = nameEl ? String(nameEl.value || '').trim() : '';
+      const courseName = typedName || (scope === 'personal' ? selText : '');
       const published = pubEl ? Boolean(pubEl.checked) : true;
+      const scopeTag = scope === 'personal' ? ' (لنفسي فقط — محلي)' : (scope === 'both' ? ' (لنفسي وللجميع)' : ' (للكتالوج المشترك)');
       if (!courseId && !courseName) { showToast('اختر مادة أو اكتب اسم مادة جديدة أولاً.'); return; }
       const setRes = (txt, isErr) => { if (resBox) { resBox.style.color = isErr ? 'var(--bad)' : 'var(--good)'; resBox.textContent = txt; } };
       b.disabled = true;
@@ -1036,7 +1055,7 @@
           const file = zInp && zInp.files && zInp.files[0];
           if (!file) { showToast('اختر ملف General.zip أولاً.'); return; }
           setRes('جاري رفع وفك ضغط ' + file.name + ' ...', false);
-          const qs = new URLSearchParams({ published: published ? '1' : '0' });
+          const qs = new URLSearchParams({ published: published ? '1' : '0', scope });
           if (courseId) qs.set('courseId', courseId);
           else qs.set('courseName', courseName);
           const headers = { 'Content-Type': 'application/zip' };
@@ -1046,16 +1065,16 @@
           const resp = await fetch('/api/admin/import-general-zip?' + qs.toString(), { method: 'POST', headers, body: file });
           const data = await resp.json().catch(() => ({}));
           if (!resp.ok || !data.ok) { setRes(data.error || 'فشل استيراد ملف ZIP', true); return; }
-          setRes('تم بنجاح ✓ — مجلدات جديدة: ' + (data.foldersAdded || 0) + ' · ملفات جديدة: ' + (data.filesImported || 0) + ' · مكررة: ' + (data.filesDeduplicated || 0) + (data.skippedOversized ? (' · أكبر من 50MB: ' + data.skippedOversized) : ''), false);
+          setRes('تم بنجاح ✓' + scopeTag + ' — مجلدات جديدة: ' + (data.foldersAdded || 0) + ' · ملفات جديدة: ' + (data.filesImported || 0) + ' · مكررة: ' + (data.filesDeduplicated || 0) + (data.skippedOversized ? (' · أكبر من 50MB: ' + data.skippedOversized) : ''), false);
           await refreshState();
         } else if (act === 'runImportLocalPath') {
           const pInp = drawerBackdrop.querySelector('#masImpLocalPath');
           const fp = pInp ? String(pInp.value || '').trim() : '';
           if (!fp) { showToast('أدخل مسار المجلد المحلي أولاً.'); return; }
           setRes('جاري فحص واستيراد المجلد المحلي...', false);
-          const r = await apiReq('POST', '/api/admin/import-general-folder', { courseId, courseName, folderPath: fp, published });
+          const r = await apiReq('POST', '/api/admin/import-general-folder', { courseId, courseName, folderPath: fp, published, scope });
           if (!r.ok || !r.data.ok) { setRes((r.data && r.data.error) || 'فشل استيراد المجلد', true); return; }
-          setRes('تم بنجاح ✓ — مجلدات جديدة: ' + (r.data.foldersAdded || 0) + ' · ملفات جديدة: ' + (r.data.filesImported || 0) + ' · مكررة: ' + (r.data.filesDeduplicated || 0), false);
+          setRes('تم بنجاح ✓' + scopeTag + ' — مجلدات جديدة: ' + (r.data.foldersAdded || 0) + ' · ملفات جديدة: ' + (r.data.filesImported || 0) + ' · مكررة: ' + (r.data.filesDeduplicated || 0), false);
           await refreshState();
         } else {
           const dInp = drawerBackdrop.querySelector('#masImpDirFiles');
@@ -1064,7 +1083,7 @@
           let totalImp = 0, totalDup = 0, totalFolders = 0, skippedOversized = 0, batch = [], batchBytes = 0;
           const flushBatch = async () => {
             if (!batch.length) return;
-            const r = await apiReq('POST', '/api/admin/import-general-folder', { courseId, courseName, files: batch, published });
+            const r = await apiReq('POST', '/api/admin/import-general-folder', { courseId, courseName, files: batch, published, scope });
             if (r.ok && r.data && r.data.ok) {
               totalImp += Number(r.data.filesImported || 0);
               totalDup += Number(r.data.filesDeduplicated || 0);
@@ -1091,7 +1110,7 @@
             batchBytes += f.size;
           }
           await flushBatch();
-          setRes('تم بنجاح ✓ — مجلدات جديدة: ' + totalFolders + ' · ملفات جديدة: ' + totalImp + ' · مكررة: ' + totalDup + (skippedOversized ? (' · أكبر من 25MB: ' + skippedOversized) : ''), false);
+          setRes('تم بنجاح ✓' + scopeTag + ' — مجلدات جديدة: ' + totalFolders + ' · ملفات جديدة: ' + totalImp + ' · مكررة: ' + totalDup + (skippedOversized ? (' · أكبر من 25MB: ' + skippedOversized) : ''), false);
           await refreshState();
         }
       } catch (err) {

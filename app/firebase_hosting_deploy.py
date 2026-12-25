@@ -21,9 +21,12 @@ HOSTING_API = "https://firebasehosting.googleapis.com/v1beta1"
 
 LOCAL_VERSION_INFO = {
     "version": "4.0.0",
-    "build": "2026.12.25.26",
-    "releasedAt": "2026-12-25T05:30:00+02:00",
+    "build": "2026.12.25.27",
+    "releasedAt": "2026-12-25T15:35:00+02:00",
     "changes": [
+        "تبسيط نسخة الموبايل (PWA v27) لتصبح رفيق الطالب السريع: عرض المواعيد والدرجات والمحاضرات ومعاينة Google Drive وتعليم «تم ✓» وإضافة مهام شخصية بسيطة (بدون OCR أو لوحة الإدارة — كلها متاحة على الكمبيوتر)",
+        "إضافة المراجع الذكي بـ Gemini 2.5 Flash على الديسكتوب: فلترة تلقائية عند السحب، مراجعة صندوق المراجعة بضغطة واحدة، وتنظيف المواعيد المشبوهة بمعاينة آمنة",
+        "إضافة نطاق الحفظ الصريح (للجميع / لنفسي فقط / لنفسي وللجميع) واستيراد مجلد General محلياً لأصحاب نسخة الديسكتوب",
         "تجهيز كامل لتجربة الأصدقاء على الموبايل: سحب تلقائي للكتالوج المشترك (public/catalog)، مزامنة الدرجات الشخصية بخصوصية تامة لكل رقم جامعي، وإزالة المادة تلقائياً عند إلغاء تسجيلها",
         "إضافة المخطط الزمني الأفقي (خط زمني) ولوحة الإدارة المتكاملة (Admin Studio) بنفس ثيم مسار الحالي مع فصل المسودات والنشر المجدول والدرجات الدقيقة",
         "إصلاح زر التحديث ومزامنة الدرجات الفورية على الموبايل (getDocFromServer + spinner + توست واضح) وإضافة تعديل شيتات الدرجات المنشورة للأدمن",
@@ -44,7 +47,6 @@ LOCAL_VERSION_INFO = {
 ALLOWED_DEPLOY_FILES = {
     "index.html",
     "mobile-app.js",
-    "image-ocr.js",
     "whatsapp-chat.js",
     "whatsapp-chat.css",
     "masar-ui-core.js",
@@ -57,8 +59,6 @@ ALLOWED_DEPLOY_FILES = {
     "masar-personal-grades.css",
     "masar-timeline-planner.js",
     "masar-timeline-planner.css",
-    "masar-admin-studio.js",
-    "masar-admin-studio.css",
     "ar.ttf",
     "arb.ttf",
     "en.ttf",

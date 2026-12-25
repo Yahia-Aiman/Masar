@@ -467,7 +467,7 @@ class TestAdminStudioEngine(unittest.TestCase):
         cat_js = (ROOT / "mobile" / "masar-catalog.js").read_text(encoding="utf-8")
         mob_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
         self.assertIn("MasarMobileCloud.pullPublicCatalog", cat_js)
-        self.assertIn("mob ? '' : `<button", cat_js)
+        self.assertIn("noAdmin ? '' : `<button", cat_js)
         self.assertIn("pullPublicCatalogFromCloud", mob_js)
         self.assertIn("pullStudentGradesFromCloud", mob_js)
 
@@ -555,9 +555,15 @@ class TestAdminStudioEngine(unittest.TestCase):
         paired = (
             "masar-timeline-planner.js",
             "masar-timeline-planner.css",
+            "masar-catalog.js",
+            "masar-teams-explorer.js",
+            "masar-teams-explorer.css",
+            "masar-personal-grades.js",
+            "masar-personal-grades.css",
+        )
+        desktop_only_admin = (
             "masar-admin-studio.js",
             "masar-admin-studio.css",
-            "masar-catalog.js",
         )
         sw_txt = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
         inline_ev_re = re.compile(r"\bon(?:click|change|input|submit|keydown|keyup|focus|blur)\s*=", re.IGNORECASE)
@@ -568,12 +574,22 @@ class TestAdminStudioEngine(unittest.TestCase):
             self.assertTrue(p_desk.exists(), f"Missing {p_desk}")
             self.assertTrue(p_mob.exists(), f"Missing {p_mob}")
             self.assertEqual(p_desk.read_bytes(), p_mob.read_bytes(), f"Byte mismatch: {fname}")
-            if fname.endswith(".js") and fname.startswith(("masar-timeline-", "masar-admin-")):
+            if fname.endswith(".js") and fname.startswith("masar-timeline-"):
                 js_txt = p_desk.read_text(encoding="utf-8")
                 self.assertIsNone(inline_ev_re.search(js_txt), f"Inline handler found in {fname}")
-            if fname.startswith(("masar-timeline-", "masar-admin-")):
+            if fname.startswith("masar-timeline-"):
                 self.assertIn(fname, sw_txt)
                 self.assertIn(fname, firebase_hosting_deploy.ALLOWED_DEPLOY_FILES)
+
+        for fname in desktop_only_admin:
+            p_desk = ROOT / "app" / "ui" / fname
+            p_mob = ROOT / "mobile" / fname
+            self.assertTrue(p_desk.exists(), f"Missing {p_desk}")
+            self.assertFalse(p_mob.exists(), f"Mobile PWA v27 intentionally omits {fname}")
+            self.assertNotIn(fname, sw_txt)
+            self.assertNotIn(fname, firebase_hosting_deploy.ALLOWED_DEPLOY_FILES)
+            if fname.endswith(".js"):
+                self.assertIsNone(inline_ev_re.search(p_desk.read_text(encoding="utf-8")), f"Inline handler found in {fname}")
 
         self.assertIn("admin_studio_engine.py", release_builder.ALLOWED_APP_PY_FILES)
 

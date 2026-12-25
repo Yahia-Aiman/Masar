@@ -1,5 +1,5 @@
 // Masar Mobile PWA Service Worker — Offline App Shell, Catalog & PDF Cache + Android Notifications
-const CACHE_NAME = 'masar-pwa-v26';
+const CACHE_NAME = 'masar-pwa-v27';
 const PDF_CACHE_NAME = 'masar-pdfs-v1';
 const ALERTS_CACHE_NAME = 'masar-alerts-v1';
 const ALERTS_STATE_KEY = '/__masar_alerts_state.json';
@@ -18,8 +18,6 @@ const APP_SHELL = [
   './masar-personal-grades.css',
   './masar-timeline-planner.js',
   './masar-timeline-planner.css',
-  './masar-admin-studio.js',
-  './masar-admin-studio.css',
   './ar.ttf',
   './arb.ttf',
   './en.ttf',
@@ -32,7 +30,6 @@ const APP_SHELL = [
   './mobile-pwa.css',
   './firebase-config.js',
   './mobile-app.js',
-  './image-ocr.js',
   './whatsapp-chat.js',
   './whatsapp-chat.css',
   './masar.svg',
@@ -163,12 +160,8 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Cache-first for fonts, icons, Firebase SDK CDN & pinned Tesseract.js OCR assets (fast offline launch!)
-  const isPinnedOcrCdn = url.hostname === 'cdn.jsdelivr.net' && (
-    url.pathname.startsWith('/npm/tesseract.js@5/') ||
-    url.pathname.startsWith('/npm/@tesseract.js-data/')
-  );
-  if (url.origin === self.location.origin || url.hostname === 'www.gstatic.com' || isPinnedOcrCdn) {
+  // Cache-first for fonts, icons & Firebase SDK CDN (fast offline launch!)
+  if (url.origin === self.location.origin || url.hostname === 'www.gstatic.com') {
     event.respondWith(
       caches.open(CACHE_NAME).then((cache) =>
         cache.match(req).then((cached) => {

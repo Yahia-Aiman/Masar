@@ -1727,7 +1727,7 @@ def import_general_files_to_catalog(
             (files_dir / stored).write_bytes(raw_bytes)
             raw_mime_e = str(e.get("mimeType") or "").strip()[:100]
             valid_mime_e = raw_mime_e if re.fullmatch(r"[A-Za-z0-9.+\-]+/[A-Za-z0-9.+\-]+", raw_mime_e) else ""
-            mime_t = valid_mime_e or mimetypes.guess_type(fname)[0] or "application/octet-stream"
+            mime_t = mimetypes.guess_type(fname)[0] or valid_mime_e or "application/octet-stream"
             files_meta[fid] = {
                 "id": fid,
                 "originalName": fname,
@@ -1836,6 +1836,299 @@ def import_general_files_to_catalog(
         "skippedUnsupported": skipped_unsupported,
         "skippedOversized": skipped_oversized,
         "catalogVersion": int(catalog.get("version") or 1),
+    }
+
+
+def _build_disk_checked_sha_index(files_meta: dict, files_dir: Path) -> dict:
+    sha_index = {}
+    for fid_k, meta_v in (files_meta or {}).items():
+        if isinstance(meta_v, dict) and meta_v.get("sha256") and meta_v.get("originalName"):
+            stored = str(meta_v.get("storedFileName") or "").strip()
+            if stored and Path(stored).name == stored and (files_dir / stored).is_file():
+                sha_index[(str(meta_v["sha256"]), str(meta_v["originalName"]))] = str(fid_k)
+    return sha_index
+
+
+def import_general_files_to_personal_workspace(
+    db: dict,
+    course_id_or_name: str,
+    entries: list,
+    files_dir: Path,
+    extra_folders: list = None,
+) -> dict:
+    """
+    Imports downloaded Microsoft Teams General folder files/subfolders strictly into
+    the user's personal local workspace (`db['courses']` + `db['tasks']` + `db['filesMeta']`).
+    NEVER mutates `db['catalog']`, `db['enrolledCourseIds']`, or `public/catalog`.
+    """
+    clean_key = _clean_ctrl(course_id_or_name, 120)
+    if not clean_key:
+        return {"ok": False, "error": "اختر مادة أو اكتب اسم مادة جديدة."}
+
+    settings = db.setdefault("settings", {})
+    sem_id = str(settings.get("activeSemesterId") or "")
+    sems = db.setdefault("semesters", [])
+    if not sem_id and sems:
+        sem_id = str(sems[0].get("id") or "sem_default")
+        settings["activeSemesterId"] = sem_id
+    elif not sem_id:
+        sem_id = "sem_default"
+        sems.append({"id": sem_id, "name": "الفصل الحالي"})
+        settings["activeSemesterId"] = sem_id
+
+    courses = db.setdefault("courses", [])
+    tasks = db.setdefault("tasks", [])
+    files_meta = db.setdefault("filesMeta", {})
+    files_dir = Path(files_dir)
+    files_dir.mkdir(parents=True, exist_ok=True)
+    now_iso = _iso_now()
+
+    cat_courses = ((db.get("catalog") or {}).get("courses") or []) if isinstance(db.get("catalog"), dict) else []
+    cat_match = next((cc for cc in cat_courses if isinstance(cc, dict) and str(cc.get("id") or "") == clean_key), None)
+    resolved_name = _clean_ctrl(cat_match.get("name"), 120) if cat_match is not None and cat_match.get("name") else clean_key
+    resolved_code = _clean_ctrl(cat_match.get("code"), 24).upper() if cat_match is not None and cat_match.get("code") else ""
+
+    target = next(
+        (
+            c for c in courses
+            if isinstance(c, dict)
+            and (str(c.get("id") or "") == clean_key or str(c.get("catalogCourseId") or "") == clean_key)
+        ),
+        None,
+    )
+    if target is None:
+        nk = _norm_text(resolved_name)
+        ck = _norm_text(resolved_code)
+        target = next(
+            (
+                c for c in courses
+                if isinstance(c, dict)
+                and c.get("semesterId") == sem_id
+                and (
+                    _norm_text(c.get("name") or "") == nk
+                    or (ck and _norm_text(c.get("code") or "") == ck)
+                )
+            ),
+            None,
+        )
+    created_course = False
+    if target is None:
+        idx = len(courses)
+        target = {
+            "id": _safe_id("crs"),
+            "semesterId": sem_id,
+            "name": resolved_name[:120],
+            "code": resolved_code,
+            "color": _sanitize_hex_color(cat_match.get("color") if cat_match else None, COURSE_COLORS[idx % len(COURSE_COLORS)]),
+            "icon": str((cat_match.get("icon") if cat_match else None) or COURSE_ICONS[idx % len(COURSE_ICONS)])[:40],
+            "teamsFolders": [],
+            "createdAt": now_iso,
+            "updatedAt": now_iso,
+        }
+        if cat_match is not None:
+            target["catalogCourseId"] = str(cat_match["id"])
+        courses.append(target)
+        created_course = True
+
+    sha_index = _build_disk_checked_sha_index(files_meta, files_dir)
+
+    folder_lists = []
+    for ef in (extra_folders or []):
+        rp = _normalize_general_rel_parts(ef)
+        if rp:
+            folder_lists.append(rp)
+    for e in (entries or []):
+        if isinstance(e, dict):
+            rp = _normalize_general_rel_parts(e.get("relPath") or "")
+            if len(rp) > 1:
+                folder_lists.append(rp[:-1])
+    wrapper = _strip_general_wrapper_prefix(folder_lists)
+
+    discovered_folders = []
+    for ef in (extra_folders or [])[:200]:
+        rp = _normalize_general_rel_parts(ef)
+        if not rp:
+            continue
+        f_str, f_path = _build_general_folder_path(rp, wrapper)
+        discovered_folders.append({"folder": f_str, "path": f_path, "modifiedAt": "", "modifiedBy": ""})
+
+    files_imported = 0
+    files_deduplicated = 0
+    skipped_unsupported = 0
+    skipped_oversized = 0
+    folders_before = len(_normalize_teams_folders(target.get("teamsFolders")))
+    course_changed = created_course
+    cid = str(target["id"])
+
+    for e in (entries or [])[:GENERAL_IMPORT_MAX_FILES]:
+        if not isinstance(e, dict):
+            continue
+        rp = _normalize_general_rel_parts(e.get("relPath") or "")
+        if not rp:
+            skipped_unsupported += 1
+            continue
+        fname = _clean_ctrl(rp[-1], 160)
+        if not fname or fname.startswith((".", "~$")) or fname.lower() in ("thumbs.db", "desktop.ini"):
+            skipped_unsupported += 1
+            continue
+        ext = Path(fname).suffix.lower()
+        if ext not in GENERAL_IMPORT_ALLOWED_EXTS:
+            skipped_unsupported += 1
+            continue
+        raw_bytes = e.get("fileBytes")
+        if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+            skipped_unsupported += 1
+            continue
+        raw_bytes = bytes(raw_bytes)
+        if len(raw_bytes) > GENERAL_IMPORT_MAX_FILE_BYTES:
+            skipped_oversized += 1
+            continue
+        if ext == ".pdf" and not raw_bytes.startswith(b"%PDF-"):
+            skipped_unsupported += 1
+            continue
+
+        f_str, f_path = _build_general_folder_path(rp[:-1], wrapper)
+        mod_at = _clean_ctrl(e.get("modifiedAt"), 80)
+        mod_by = _clean_ctrl(e.get("modifiedBy"), 120)
+        discovered_folders.append({"folder": f_str, "path": f_path, "modifiedAt": mod_at, "modifiedBy": mod_by})
+
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        existing_fid = sha_index.get((digest, fname))
+        if existing_fid:
+            fid = existing_fid
+            files_deduplicated += 1
+        else:
+            fid = f"f_{secrets.token_hex(10)}"
+            stored = f"{fid}{ext}"
+            (files_dir / stored).write_bytes(raw_bytes)
+            raw_mime_e = str(e.get("mimeType") or "").strip()[:100]
+            valid_mime_e = raw_mime_e if re.fullmatch(r"[A-Za-z0-9.+\-]+/[A-Za-z0-9.+\-]+", raw_mime_e) else ""
+            mime_t = mimetypes.guess_type(fname)[0] or valid_mime_e or "application/octet-stream"
+            files_meta[fid] = {
+                "id": fid,
+                "originalName": fname,
+                "mimeType": mime_t,
+                "sizeBytes": len(raw_bytes),
+                "storedFileName": stored,
+                "sha256": digest,
+                "uploadedAt": now_iso,
+            }
+            sha_index[(digest, fname)] = fid
+
+        mime_t = str(files_meta[fid].get("mimeType") or mimetypes.guess_type(fname)[0] or "application/octet-stream")
+        f_type = sync_engine.sanitize_file_type("", fname)
+        att_obj = {
+            "id": _safe_id("att"),
+            "name": fname,
+            "localFileId": fid,
+            "originalUrl": "",
+            "mimeType": mime_t,
+            "sizeBytes": len(raw_bytes),
+            "source": "teams",
+            "folder": f_str,
+            "folderPath": f_path,
+            "modifiedAt": mod_at,
+            "modifiedBy": mod_by,
+            "fileType": f_type,
+        }
+        stem = re.sub(r"\.[A-Za-z0-9]{1,6}$", "", fname)
+        clean_title = re.sub(r"[_\-]+", " ", stem).strip() or fname
+        clean_title = re.sub(r"\s+", " ", clean_title)[:180]
+
+        existing_task = next(
+            (
+                t for t in tasks
+                if isinstance(t, dict)
+                and str(t.get("courseId") or "") == cid
+                and t.get("type") == "material"
+                and _norm_text(t.get("title") or "") == _norm_text(clean_title)
+                and _norm_text(t.get("folder") or "") == _norm_text(f_str)
+            ),
+            None,
+        ) or (
+            next(
+                (
+                    t for t in tasks
+                    if isinstance(t, dict)
+                    and str(t.get("courseId") or "") == cid
+                    and t.get("type") == "material"
+                    and _norm_text(t.get("title") or "") == _norm_text(clean_title)
+                    and _norm_text(t.get("folder") or "") in ("", "general")
+                ),
+                None,
+            )
+            if _norm_text(f_str) not in ("", "general")
+            else None
+        )
+        if existing_task is not None:
+            atts = existing_task.setdefault("attachments", [])
+            nk = _norm_file_key(fname)
+            matched_att = next((a for a in atts if isinstance(a, dict) and _norm_file_key(a.get("name") or "") == nk), None)
+            if matched_att is not None:
+                if not matched_att.get("localFileId"):
+                    matched_att["localFileId"] = fid
+                    files_imported += 1
+                    course_changed = True
+                matched_att["folder"] = f_str
+                matched_att["folderPath"] = f_path
+            else:
+                atts.append(att_obj)
+                files_imported += 1
+                course_changed = True
+            if f_path and (not existing_task.get("folderPath") or len(f_path) > len(existing_task.get("folderPath") or [])):
+                existing_task["folder"] = f_str
+                existing_task["folderPath"] = f_path
+                course_changed = True
+            existing_task["source"] = "teams"
+            existing_task["sourceType"] = "teams"
+            existing_task["updatedAt"] = now_iso
+        else:
+            tasks.append({
+                "id": _safe_id("tsk"),
+                "semesterId": str(target.get("semesterId") or sem_id),
+                "courseId": cid,
+                "type": "material",
+                "title": clean_title,
+                "notes": f"مجلد Teams (General): {f_str}",
+                "source": "teams",
+                "sourceType": "teams",
+                "sourceName": "General (محلي)",
+                "folder": f_str,
+                "folderPath": f_path,
+                "modifiedAt": mod_at,
+                "modifiedBy": mod_by,
+                "fileType": f_type,
+                "dueAt": "",
+                "status": "todo",
+                "completed": False,
+                "attachments": [att_obj],
+                "requirements": [],
+                "createdAt": now_iso,
+                "updatedAt": now_iso,
+            })
+            files_imported += 1
+            course_changed = True
+
+    merged_tfs, tfs_ch = _merge_catalog_folder_list(target.get("teamsFolders"), discovered_folders)
+    target["teamsFolders"] = merged_tfs
+    if tfs_ch:
+        course_changed = True
+    folders_added = max(0, len(merged_tfs) - folders_before)
+
+    if course_changed:
+        target["updatedAt"] = now_iso
+
+    return {
+        "ok": True,
+        "scope": "personal",
+        "courseId": cid,
+        "courseName": target["name"],
+        "createdCourse": created_course,
+        "foldersAdded": folders_added,
+        "filesImported": files_imported,
+        "filesDeduplicated": files_deduplicated,
+        "skippedUnsupported": skipped_unsupported,
+        "skippedOversized": skipped_oversized,
     }
 
 
