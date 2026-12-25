@@ -11,10 +11,19 @@ Masar Auto-Sync Browser Extension Builder v3.0 (Chrome / Edge — Manifest V3)
 - Safe Anti-Ban WhatsApp Web watcher for user-selected college groups
 """
 
+import base64
 import io
 import json
 import zipfile
 from pathlib import Path
+
+
+
+_EXTENSION_ICONS_B64 = {
+    "icon16.png": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAClElEQVR4nG2Tz2tUdxTFP/e+98aZyaiM2OlMYmK1REGNtWoiRahUwVXwH+hSDbhxWwhdCIob/wN/rNyJC3EjQhcilkqCgqXaRtKmPhNmDE3V1JlJ5vve93YxL2lSvKsvXy7n3HPuuQJQGxg+K+j3hvUBCggfLwO8IHOGv1SPJ69JbWDktEhwHTxmtqZXujDZn0gX08yyt2KWnpFa//AbVCuY+YwdEMxSzFJEAlQD0jTBe08QBIioR0Txfj5EpJKx6OqclhJFPYRREeeauE6TQmEj+XyeVrtFZ7mlgoJIRTNd60ok4Og3Vzg5epNC4RMg5dz5q4xfuE25XCVJHCIKYOsME1ES12JrZYhq72HevX3JfONnBnd/xZ69g8R//sHc7BS5XD5TjOj/uDHzbNt+giAQ4pn7ONfm8PAoYQgTj+/g3PIKO+t0g+DTDsVSlb7+r/lncZ7ZVw+pVD9n6MAxGo0WL379kXyxhK1RvQogorikTbV2hE2be6nPPeLvhWmG9h+n1tvDs6cPaPz+EpoJvuMgW+uaCQzVkP7PTuC9J575gSCMODQ8SuLg6ZN77Dp/in0XvyUql7AkBRHCVfOSNuUtg9S2HeXtwjRzr39ix85DDH15kOlfZljsXeaL704ThCHuQ5sXl2+RK5fI1ij41PFpbQQRx6uZe7RbC+zZdwxhkcnJu/z12zSd+js67z+wODWLhgEYJrWBEVuREEWlrheuifcpheJGVJWlpSau2aa0s0rYk+f98xjNhV3v1kbZLFWzrhcA3qeYGYEGSKCkSw7znqCQ89CNsiIyLigiot3cR/+tSEPCMAIRzBu6ISIsbkCQlSiPaz2euGGWjGHEQLp6fpmsdRdqZuYtxYjNkrF6PHHjX42wIUc3PIxIAAAAAElFTkSuQmCC",
+    "icon48.png": "iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAIXElEQVR4nNWaTWxVxxXHf2fu3PfFM9ji0/jhEApR0kASiE0alChp8yWRqGoXbNpFFTWLpEpVKVJ3lbrpolKrqF1ValNl067aTRcJTUJQUCtQsIGQtBBQC9gxNjjGwXZ4X/feOV3c+z4MfvazXQIc6cnS89zx/z8z5zfnzliYFfs8+EsE0F3ofw7PfB/VPUABSPPVRgUYQeQwkfvz2MjAO9drBJBG+/gXGwp9/cazvwB9FjGgDlX9irUn4kSoaQB510Xhzy6NDA40m0gMPGHhUNjd2/+SYH4nxljnIo2fFMMso19p1DUY44k6FyrulbHhgTdqmqXmZn1h9w+ttW84F9Ye8m6R6BahUWzEShiGL10eOfpH2OcJwMa7Ht0J7qiqCvFom1srtmU4QEVEweweHTpywgCohq+LGAsKt694AAOKiLGq4esAsrG372nEe09VHbe3+OZwImLQ6Bnj1LwY675FqFlSqILBqXnRCLonXlpyp4w+sVaHoHusIj3J4C8blSJzd9FqH1ls++ZHVRVFeqwI/iI0zhtRWCUBQUMM4Hk+c41PEFTiBjL7AWt9aGGuOUTw7XIEX9cd+ZUFBJltQYTStXFUw9lKRVi7bvMNOgXhiy8uEUVhyxlqjmUbEDEE1S/Z0LOHx7/1a8KwhIhB1WFtjsmJf/PBe68iSYoZYygVZ7h/xxP86Ce/pVpVRAzOOTIZ4fy5s/zmVz/AmPZS8v+QuIKqo/fuZ7A2h4iHGIuIh/WzXBw+RBB8idQ3dsE5R/8jL5DOWIzx8Lz4k05bPjr+HuXSDMa0Vwgs04DgXJUV+Y1s2PgNguBLQEAdIh7l4hUujhzC2izgEBHCoMLqtQW+vv0xyiVN+lCMEaamypw8cYBUOku8Ld1kAyKGICjR3fMouRXrcS5ARFBVfD/H+OVBpqeG8bw0qvFSqVSKbN/xBF2rOwhDl7R3pDPCmdNHuXzpPKlUpu0KeJkzoHiez6bNT6EuopGk8R8fvvA+zZhRVTybYlf/Xpyjqb2AwrGBtxPh7RN9yQZEDGFYorNrG6vXPVhP3thUhpnpYcbHBrA2Xg4ihmq1RKH3PrZue4BKWTHGJLNlGL88waenDpPJ5HCuveWzLAMgRFGVQu+TpPw8qvFLUkyfDKMj/6RUmsAYn7gAE4JqmZ27niWb8+oiVR3pNHxy8iBTU58ne0b7Vc2SDahGpFMr6el9kiiqNHVlCMMyI0Pv18UDOBeyIt/JQ7ueJag2duF4ZpRjA/vjDWwR4pdsQMQQBkXWrN/Jqs4thGG5nozWzzJ55TSTE6fqy8cYQ7lcZOs9/fQUClSrrr5XpNPC0IWzXDj/Men04pbPkg3U2L9p81OIsTRGTfGMz8jQQYJ6TjTa9/XvxXiNWkdVsT4cH9xPpXKtqf1NNSC4qMH+MGgIFWMplycZHfkH1maYxf41MfsrZZqS3WN6qsLJjw6SSrXP/mUZEDEEYTP7q8QjHOHbHOOXBpmeGpqH/REi8W6czsCZ0x9yeezcoti/LAM19hduYH8crdj/cP9eXPNByDLYv2QDzexfsxj2b7qPr217gEqlNftVXVxCt1GBLtnAktn/8Nzs//jkQaaujmP9FIigYYSrBqCKeDehGq2zf9N87G9QaX72w/GB/dh0mqgcEMwU8VfmyG5cjXgewdVryZjNPyNtvw/U6v7uwmOs6tpCEBQbdb+f48rn/+LKxCmszdXZXyzOsOPBb9JTKFAuN7PfcO6/Zxga+gQbeaR7VnH/K3vp3LkFL5OiOjnD2NvHuPCng4DEs9EiwRcxAwuzP7ye/a4F+y2cOP53ilNT5DdvoO/3r7Lx24+Q6spj0j65TWu496ffZfvPv4eGEfPtzm0aaLC/u132h7W6/3EqZZI3rIT90xU+/uggvpdi649fIFdYQ+XzqVisU6JKSOnSVXq+8wjdz/cRzpRb5kRbBprZn53Fftea/eUa+/OEYYzbGvvPfnqUseGzrLq7QOdDdxPMlDApm1AIxAhihKgasu7JHWCk5SS0OQNLq/sfblH3Dw68jQsjbD4TC3dzqBOByOF35DDWa7nJLWigxv5VXVtZvfaBOHmT0fe89Dzsv5ctW3dQLiVvXc7h+1JnfzbfQWn8C4LpImLnSFLnEN9SujiBqwSImZtGbcyAEEUVeu96mnSmCxFBPIuIwU91zMn+arVM3+69dHTE7awVxBhyOYnr/qvj+NkslfGrjO0/RqozjwsdGjnUKRpGGN+iQcjFv32I+F5LCi2IUdWQdLqTtet3Urx2mSgq189+wrDEZxcO3FD35/NdbLtnN5OT0wRVTViuVCswePQtrPXRKMKuyHDuD++QK6yh+/k+NIhQpxhriCohp3/5VyaP/Qe/I4e2KLOlu3f3AhWUImLx/RVofIYaf5cso/pJRN2w4nmWTDYfJzSN7HCqlIrTjQMrkXjUo4gNz+1i7WP346/MUvxsgtG3Brh68jx+RxadK0faNxCbcC6uIutqkp8y10WOKpGLagPfeEDkxvOepFE4U4778zxcEGJ8i82lW458LawqwcLno5IsE2YBpWbuxuaSvB7O5U2v/wIAf1Uu6UpB0qC6oHhVAiPoxWRKF1xKc39ada5zflq2jxzqkiROknk+MSKCoBeNIoeTC47Fvw7dslAHBkUOGyPuzeSC41ZdpS4hRMBhxL1pRocHD6i6D4zxTHyVebuHRsZ4RtV9MDo8eMAAiNjXVF2YZObtvJRcUoOFIvY1AAP7vNGhIyeiSF82xnrEBcttOBMaAWKM9aJIXx4dOnKiftF9J/+rQVILHQphnzc2PPCGc9EeVX1XRESM9aSde56bFM0aVPVd56I9sfh9Xqz5hpG98/7d5n8cX9IILRvikAAAAABJRU5ErkJggg==",
+    "icon128.png": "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",
+}
 
 
 def build_extension_files(app_url: str, sync_token: str, allowed_groups: list) -> dict:
@@ -24,9 +33,9 @@ def build_extension_files(app_url: str, sync_token: str, allowed_groups: list) -
     manifest = {
         "manifest_version": 3,
         "name": "Masar Auto-Sync — Microsoft Teams & WhatsApp Web",
-        "version": "4.1.0",
+        "version": "4.3.0",
         "description": "Resilient background sync for Microsoft Teams multi-channel courses, Assignments, Calendar, Shared PDFs, WhatsApp Web & chunked diff-publish to Masar Central Catalog.",
-        "permissions": ["storage", "activeTab", "scripting", "tabs", "contextMenus", "sidePanel"],
+        "permissions": ["storage", "activeTab", "scripting", "tabs", "contextMenus", "sidePanel", "notifications"],
         "host_permissions": list(dict.fromkeys([
             "https://teams.microsoft.com/*",
             "https://*.teams.microsoft.com/*",
@@ -49,6 +58,11 @@ def build_extension_files(app_url: str, sync_token: str, allowed_groups: list) -
         "action": {
             "default_popup": "popup.html",
             "default_title": "مسار — المزامنة التلقائية",
+            "default_icon": {
+                "16": "icon16.png",
+                "48": "icon48.png",
+                "128": "icon128.png",
+            },
         },
         "content_scripts": [
             {
@@ -56,6 +70,7 @@ def build_extension_files(app_url: str, sync_token: str, allowed_groups: list) -
                     "https://teams.microsoft.com/*",
                     "https://*.teams.microsoft.com/*",
                     "https://teams.cloud.microsoft/*",
+                    "https://*.cloud.microsoft/*",
                     "https://teams.live.com/*",
                     "https://assignments.onenote.com/*",
                 ],
@@ -91,6 +106,11 @@ def build_extension_files(app_url: str, sync_token: str, allowed_groups: list) -
                 "run_at": "document_idle",
             },
         ],
+        "icons": {
+            "16": "icon16.png",
+            "48": "icon48.png",
+            "128": "icon128.png",
+        },
     }
 
     default_config = {
@@ -205,6 +225,7 @@ async function getConfig() {
     'sentExtIds',
     'pdfQueueStats',
     'syncLog',
+    'remoteWaGroups',
   ]);
   let bundled = {};
   try {
@@ -213,6 +234,7 @@ async function getConfig() {
   } catch {}
 
   const merged = {
+    remoteWaGroups: Array.isArray(stored.remoteWaGroups) ? stored.remoteWaGroups : [],
     appUrl: (stored.appUrl || bundled.appUrl || 'http://127.0.0.1:47821').replace(/\/+$/, ''),
     catalogUrl: (stored.catalogUrl || bundled.catalogUrl || '').replace(/\/+$/, ''),
     adminPasscode: stored.adminPasscode || '',
@@ -983,13 +1005,15 @@ async function fetchRemoteCatalogCourses(targetBase, cfg) {
       headers.Authorization = 'Bearer ' + cfg.syncToken;
     }
     const resp = await fetch(targetBase + '/api/catalog', { method: 'GET', headers });
-    if (!resp.ok) return [];
-    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) return null;
+    const data = await resp.json();
     return Array.isArray(data.courses) ? data.courses : (data.catalog && Array.isArray(data.catalog.courses) ? data.catalog.courses : []);
   } catch {
-    return [];
+    return null;
   }
 }
+
+const CATALOG_READ_ERROR = 'تعذر قراءة الكتالوج الحالي، فتم إيقاف النشر حتى لا تتكرر الملفات. تأكد من الرابط وأن الخادم يعمل.';
 
 async function publishCoursesChunkedToCatalog(rawCourses, sourceTabId, { diffOnly = true, onProgress } = {}) {
   const cfg = await getConfig();
@@ -1006,6 +1030,7 @@ async function publishCoursesChunkedToCatalog(rawCourses, sourceTabId, { diffOnl
   if (diffOnly) {
     if (onProgress) onProgress(5, 'مقارنة الملفات المسحوبة مع الكتالوج الحالي...');
     const remoteCourses = await fetchRemoteCatalogCourses(targetBase, cfg);
+    if (!remoteCourses) return { ok: false, error: CATALOG_READ_ERROR };
     const diff = computeCatalogDiffLocal(rawCourses, remoteCourses);
     skippedExisting = diff.totalAlreadySynced;
     coursesToUpload = diff.courses
@@ -1652,7 +1677,7 @@ const SweepRunner = {
     if (isCatalogBatch && !catalogTargets.length) {
       return { ok: false, error: 'فعّل مادة واحدة على الأقل في خانة «للكتالوج» من الخطوة 1 أولاً.' };
     }
-    if (!isCatalogBatch && kind !== 'publish_catalog_open' && kind !== 'scan_shared_open' && !confirmed.length) {
+    if (!isCatalogBatch && kind !== 'publish_catalog_open' && kind !== 'scan_shared_open' && kind !== 'publish_diff_confirmed' && !confirmed.length) {
       return { ok: false, error: 'فعّل مادة واحدة على الأقل في خانة «عندي» من الخطوة 1 أولاً.' };
     }
 
@@ -1664,6 +1689,7 @@ const SweepRunner = {
     await this.updateState({ running: true, kind, pct: 5, label: 'جاري البدء في الخلفية...', statusText: '', statusKind: '', diffPreview: null });
     updateBadge('...', '#5d69e6');
 
+    const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000);
     void (async () => {
       try {
         if (kind === 'sweep_posts') {
@@ -1688,8 +1714,13 @@ const SweepRunner = {
           const r = await this.runSweepShared(tabId, catalogTargets, { collectOnly: true });
           await this.updateState({ pct: 88, label: 'مقارنة الملفات المسحوبة مع الكتالوج الحالي...' });
           const remoteCourses = isAllowedCatalogUrl(targetBase) ? await fetchRemoteCatalogCourses(targetBase, cfg) : [];
+          if (!remoteCourses) throw new Error(CATALOG_READ_ERROR);
           const diff = computeCatalogDiffLocal(r.collectedCourses, remoteCourses);
           this.pendingDiffBatch = { tabId, courses: r.collectedCourses, diff };
+          try {
+            const slim = r.collectedCourses.map((c) => ({ ...c, files: c.files.map(({ previewBase64, previewMime, ...f }) => f) }));
+            await chrome.storage.session.set({ pendingDiffBatch: { tabId, courses: slim } });
+          } catch {}
           const summaryLines = diff.courses.map((c) => {
             const tag = c.isNewCourse ? ' [مادة جديدة]' : '';
             return '• ' + c.name + tag + ': +' + c.newFiles.length + ' جديد (' + c.newPdfCount + ' PDF)' + (c.alreadySyncedCount ? ' · ' + c.alreadySyncedCount + ' موجود' : '');
@@ -1834,7 +1865,7 @@ const SweepRunner = {
             }
           }
         } else if (kind === 'publish_diff_confirmed') {
-          const batch = this.pendingDiffBatch;
+          const batch = this.pendingDiffBatch || (await chrome.storage.session.get('pendingDiffBatch')).pendingDiffBatch;
           if (!batch || !batch.courses || !batch.courses.length) {
             await this.updateState({ running: false, pct: 0, statusText: 'لا توجد معاينة محفوظة — اضغط «معاينة الجديد» أولاً.', statusKind: 'err' });
           } else {
@@ -1843,6 +1874,7 @@ const SweepRunner = {
               onProgress: (pct, label) => { void this.updateState({ pct, label }); },
             });
             this.pendingDiffBatch = null;
+            if (res.ok) await chrome.storage.session.remove('pendingDiffBatch');
             if (!res.ok) {
               await this.updateState({ running: false, pct: 0, diffPreview: null, statusText: 'فشل النشر في الكتالوج:\n' + res.error, statusKind: 'err' });
             } else if (res.alreadyUpToDate) {
@@ -1863,6 +1895,17 @@ const SweepRunner = {
       } catch (e) {
         await this.updateState({ running: false, pct: 0, statusText: 'خطأ أثناء التنفيذ: ' + (e && e.message ? e.message : String(e)), statusKind: 'err' });
       } finally {
+        clearInterval(keepAlive);
+        if (!this.stopRequested && this.state.statusText) {
+          try {
+            chrome.notifications.create({
+              type: 'basic',
+              iconUrl: 'icon128.png',
+              title: this.state.statusKind === 'err' ? 'مسار: العملية فيها مشكلة' : 'مسار: العملية خلصت',
+              message: this.state.statusText.slice(0, 220),
+            });
+          } catch {}
+        }
         updateBadge(badgeCount ? String(badgeCount) : '', '#197a5a');
       }
     })();
@@ -1870,6 +1913,14 @@ const SweepRunner = {
     return { ok: true, started: true };
   },
 };
+
+// Restore the last job (and its catalog preview) after the worker is restarted
+chrome.storage.local.get(['activeJob']).then(({ activeJob }) => {
+  if (!activeJob || SweepRunner.state.updatedAt) return;
+  SweepRunner.state = activeJob.running
+    ? { ...activeJob, running: false, statusText: 'توقفت العملية السابقة قبل أن تكتمل. شغّلها مرة أخرى.', statusKind: 'err' }
+    : activeJob;
+});
 
 // =========================================================
 // CONTEXT MENUS & LIFECYCLE
@@ -2007,7 +2058,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           });
           if (r.ok) {
             const remote = await r.json();
-            if (Array.isArray(remote.monitoredWhatsAppGroups)) cfg.remoteWaGroups = remote.monitoredWhatsAppGroups;
+            if (Array.isArray(remote.monitoredWhatsAppGroups)) {
+              cfg.remoteWaGroups = remote.monitoredWhatsAppGroups;
+              await chrome.storage.local.set({ remoteWaGroups: cfg.remoteWaGroups });
+            }
             if (Array.isArray(remote.desktopCourses)) cfg.desktopCourses = remote.desktopCourses;
             cfg.autoDownloadPdfs = remote.autoDownloadPdfs !== false;
             cfg.maxAutoPdfMb = Number(remote.maxAutoPdfMb || 25);
@@ -2399,7 +2453,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         </svg>
       </div>
       <div>
-        <h1>مسار — المزامنة v4.1</h1>
+        <h1>مسار — المزامنة v4.3</h1>
         <small>Teams Multi-Channel · PDF · WhatsApp</small>
       </div>
     </div>
@@ -2408,6 +2462,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       <span id="connPill" class="conn-pill"><i class="dot"></i><span>فحص</span></span>
     </div>
   </div>
+
+  <!-- LIVE PROGRESS BAR (PERSISTS ACROSS POPUP CLOSE) -->
+  <div id="progWrap" class="prog-wrap">
+    <div class="prog-top">
+      <span id="progText">جاري المسح في الخلفية...</span>
+      <button id="stopBtn" type="button" class="btn-danger" style="padding:3px 9px; font-size:10.5px;">إيقاف</button>
+    </div>
+    <div class="bar-bg"><div id="progBar" class="bar-fill"></div></div>
+  </div>
+
+  <!-- STATUS OUTPUT -->
+  <div id="status" class="status">جاهز للمزامنة مع مسار.</div>
 
   <!-- QUICK SMART ALL-IN-ONE SYNC + LIVE PDF QUEUE MONITOR -->
   <section class="step-card" style="border-color:#3c477d;background:linear-gradient(135deg,#191e36,#151822);">
@@ -2476,6 +2542,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     </div>
   </section>
 
+  <details>
+    <summary>سحب يدوي (المواعيد فقط أو الملفات فقط)</summary>
   <!-- STEP 2: Sync Deadlines & Posts (Multi-Channel) -->
   <section class="step-card">
     <div class="step-head">
@@ -2502,6 +2570,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     </div>
   </section>
 
+  </details>
+
   <!-- STEP 4: Diff Preview + Chunked Publish to Central Admin Course Catalog -->
   <section class="step-card" style="border-color:#205745;background:linear-gradient(135deg,#11241e,#151822);">
     <div class="step-head">
@@ -2525,18 +2595,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     </div>
   </section>
 
-  <!-- LIVE PROGRESS BAR (PERSISTS ACROSS POPUP CLOSE) -->
-  <div id="progWrap" class="prog-wrap">
-    <div class="prog-top">
-      <span id="progText">جاري المسح في الخلفية...</span>
-      <button id="stopBtn" type="button" class="btn-danger" style="padding:3px 9px; font-size:10.5px;">إيقاف</button>
-    </div>
-    <div class="bar-bg"><div id="progBar" class="bar-fill"></div></div>
-  </div>
-
-  <!-- STATUS OUTPUT -->
-  <div id="status" class="status">جاهز للمزامنة مع مسار.</div>
-
   <div class="footer-row">
     <label class="switch"><input id="autoSync" type="checkbox" checked /> سحب تلقائي في الخلفية عند تصفح Teams وواتساب</label>
   </div>
@@ -2544,6 +2602,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   <details>
     <summary>سجل السحب الأخير (آخر 30 عملية)</summary>
     <div id="syncLogBox" style="max-height:130px;overflow-y:auto;margin-top:6px;font-size:10.5px;color:var(--sub);line-height:1.5;">لا توجد عمليات مسجلة بعد.</div>
+  </details>
+  <details>
+    <summary>أدوات: فحص المشاكل ونسخ الإعدادات</summary>
+    <div class="btn-row single"><button id="diagBtn" type="button" class="btn-soft">افحص التبويب المفتوح وانسخ التقرير</button></div>
+    <div class="btn-row">
+      <button id="exportCfgBtn" type="button" class="btn-outline">نسخ الإعدادات</button>
+      <button id="importCfgBtn" type="button" class="btn-outline">استرجاع من المربع</button>
+    </div>
+    <textarea id="toolsBox" rows="6" dir="auto" placeholder="التقرير أو نسخة الإعدادات تظهر هنا. للاسترجاع: الصق النسخة ثم اضغط «استرجاع من المربع»."></textarea>
   </details>
   <details>
     <summary>الإعدادات المتقدمة (رابط الكتالوج · الأدمن · واتساب)</summary>
@@ -3354,6 +3421,93 @@ if (previewDiffCatalogBtn) previewDiffCatalogBtn.addEventListener('click', () =>
 if (publishAllCatalogBtn) publishAllCatalogBtn.addEventListener('click', () => { void startBackgroundJob('publish_catalog_all', true); });
 if (publishOpenCatalogBtn) publishOpenCatalogBtn.addEventListener('click', () => { void startBackgroundJob('publish_catalog_open', true); });
 if (confirmDiffPublishBtn) confirmDiffPublishBtn.addEventListener('click', () => { void startBackgroundJob('publish_diff_confirmed', true); });
+
+// =========================================================
+// TOOLS: DIAGNOSTICS + SETTINGS BACKUP (secrets are never included)
+// =========================================================
+const BACKUP_TEXT_KEYS = ['appUrl', 'catalogUrl', 'waGroups', 'catalogPublishMode'];
+const BACKUP_LIST_KEYS = ['confirmedCourses', 'excludedCourses', 'catalogCourses'];
+
+async function showInToolsBox(text, doneMsg) {
+  $('toolsBox').value = text;
+  try {
+    await navigator.clipboard.writeText(text);
+    setStatus(doneMsg + ' واتنسخ ✓', 'ok');
+  } catch {
+    setStatus(doneMsg + ' في المربع، انسخه يدوياً.', 'ok');
+  }
+}
+
+// Runs inside the page: counts what the scrapers can actually see
+function probePage() {
+  const n = (sel) => document.querySelectorAll(sel).length;
+  return {
+    host: location.hostname,
+    teamsTree: n('[role="treeitem"]'),
+    teamsPosts: n('[data-tid="channel-pane-message"], [data-tid="post-message-container"]'),
+    tabs: n('[role="tab"]'),
+    fileRows: n('[data-automationid="DetailsRow"], [role="row"][aria-rowindex]'),
+    waMain: n('#main'),
+    waMessages: n('#main .message-in, #main .message-out, #main [data-testid="msg-container"]'),
+    waDataIds: n('#main [data-id]'),
+  };
+}
+
+$('diagBtn').addEventListener('click', async () => {
+  setStatus('جاري الفحص...');
+  const cfg = await sendMsgPromise({ type: 'MASAR_GET_CONFIG' });
+  const st = await chrome.storage.local.get(['masarSafetyBreaker']);
+  const lines = [
+    'مسار ' + chrome.runtime.getManifest().version + ' — ' + new Date().toLocaleString('ar-EG'),
+    'برنامج مسار: ' + (cfg.desktopOnline ? 'متصل' : 'غير متصل'),
+    'رمز المزامنة: ' + (cfg.syncToken ? 'موجود' : 'غير موجود'),
+    'كلمة مرور الأدمن: ' + (cfg.hasAdminPasscode ? 'موجودة' : 'غير موجودة'),
+    'المزامنة التلقائية: ' + (cfg.autoSync ? 'شغالة' : 'مقفولة'),
+    'مواد عندي: ' + (cfg.confirmedCourses || []).length,
+    'إيقاف وقائي: ' + (st.masarSafetyBreaker?.tripped ? st.masarSafetyBreaker.reason : 'لا'),
+    'ملفات PDF فاشلة: ' + (cfg.pdfQueueStats?.failed || 0),
+  ];
+  const { tab, err } = await getActiveTeamsTab(true);
+  if (err) {
+    lines.push('التبويب: ' + err);
+  } else {
+    try {
+      const target = { tabId: tab.id, allFrames: true };
+      for (const fr of await chrome.scripting.executeScript({ target, func: probePage })) {
+        if (fr.result) lines.push('إطار: ' + JSON.stringify(fr.result));
+      }
+      for (const fr of await chrome.scripting.executeScript({ target, func: inlineFrameScanner, args: [[]] })) {
+        const r = fr.result;
+        if (!r || !(r.activeCourse || r.courses?.length || r.items?.length)) continue;
+        lines.push('المادة/الجروب: ' + (r.activeCourse || 'لم تُكتشف') + ' · مواد: ' + (r.courses?.length || 0) + ' · منشورات: ' + (r.items?.length || 0));
+      }
+    } catch (e) {
+      lines.push('تعذر فحص الصفحة: ' + e.message);
+    }
+  }
+  (cfg.syncLog || []).slice(0, 5).forEach((l) => lines.push('سجل: ' + (l.title || '') + ' — ' + (l.detail || '')));
+  await showInToolsBox(lines.join('\n'), 'التقرير جاهز');
+});
+
+$('exportCfgBtn').addEventListener('click', async () => {
+  const data = await chrome.storage.local.get([...BACKUP_TEXT_KEYS, ...BACKUP_LIST_KEYS, 'autoSync']);
+  await showInToolsBox(JSON.stringify(data), 'نسخة الإعدادات جاهزة (بدون الرمز وكلمة المرور)');
+});
+
+$('importCfgBtn').addEventListener('click', async () => {
+  try {
+    const data = JSON.parse($('toolsBox').value);
+    const clean = {};
+    for (const k of BACKUP_TEXT_KEYS) if (typeof data[k] === 'string') clean[k] = data[k];
+    for (const k of BACKUP_LIST_KEYS) if (Array.isArray(data[k])) clean[k] = data[k].filter((x) => typeof x === 'string');
+    if (typeof data.autoSync === 'boolean') clean.autoSync = data.autoSync;
+    if (!Object.keys(clean).length) throw new Error('empty');
+    await chrome.storage.local.set(clean);
+    location.reload();
+  } catch {
+    setStatus('النص في المربع مش نسخة إعدادات صالحة.', 'err');
+  }
+});
 """
 
     teams_net_hook_js = r"""// Masar Read-Only MAIN-World Network Observer for Microsoft Teams (v4.0)
@@ -3597,7 +3751,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
 function injectTeamsClipBadges() {
   const host = location.hostname.toLowerCase();
   if (host.includes('sharepoint.com') || host.includes('sharepoint-df.com')) return;
-  const nodes = document.querySelectorAll('[data-tid="channel-pane-message"], [data-tid="post-message-container"], [data-tid*="assignment"]');
+  const nodes = document.querySelectorAll('[data-tid="channel-pane-message"], [data-tid="post-message-container"], [data-tid*="assignment-card"]');
   nodes.forEach((node) => {
     if (node.dataset.masarBound) return;
     if (node.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) return;
@@ -3608,10 +3762,10 @@ function injectTeamsClipBadges() {
     b.style.cssText = 'position:relative;margin:4px 6px;padding:2px 8px;border-radius:999px;border:1px solid #49549c;background:#202748;color:#d2d9ff;font-size:11px;font-weight:700;cursor:pointer;z-index:5;';
     b.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      const text = (node.innerText || '').trim();
+      const text = (node.innerText || '').replace(/(?:\+|✓ في) مسار/g, '').trim();
       if (text.length < 6) return;
       b.disabled = true;
-      b.textContent = '...';
+      b.style.opacity = '0.5';
       const activeCourse = detectActiveCourseAndPosts().activeCourse || '';
       const links = Array.from(node.querySelectorAll('a[href]')).map((a) => a.href).filter((h) => h.startsWith('https://')).slice(0, 8);
       safeSendExtMsg({
@@ -3625,6 +3779,7 @@ function injectTeamsClipBadges() {
         force: true,
       }, (resp) => {
         b.disabled = false;
+        b.style.opacity = '1';
         b.textContent = (resp && resp.ok) ? '✓ في مسار' : '+ مسار';
         if (resp && resp.ok) {
           b.style.background = '#112922';
@@ -3669,7 +3824,7 @@ function detectActiveCourseAndPosts() {
     if (mainPane) {
       mainPane.querySelectorAll('[data-tid="channel-pane-message"], [data-tid="post-message-container"], [data-tid="chat-pane-message"], [data-tid*="assignment"], [data-test*="assignment"], article').forEach((node) => {
         if (node.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) return;
-        const text = (node.innerText || '').trim();
+        const text = (node.innerText || '').replace(/(?:\+|✓ في) مسار/g, '').trim();
         const hasFileCard = Boolean(node.querySelector(fileCardSel));
         if (!text || text.length < 15 || text.length > 3500 || seen.has(text) || (!academicRe.test(text) && !hasFileCard)) return;
         seen.add(text);
@@ -4739,15 +4894,20 @@ window.addEventListener('message', (e) => {
   });
 });
 
+let waLastSig = '';
+
 async function scanWaAuto(allowedGroups, hasAdminCatalog = false) {
   const { activeGroup } = getActiveWaGroupMeta();
   const allowed = (allowedGroups || []).map((g) => String(g).toLowerCase()).filter(Boolean);
   if (!activeGroup || allowed.length === 0) return { activeGroup: '', items: [], chatMessages: [] };
   if (!allowed.some((g) => activeGroup.toLowerCase().includes(g))) return { activeGroup: '', items: [], chatMessages: [] };
   injectWaClipButtons(activeGroup, hasAdminCatalog);
+  // Skip the heavy capture and upload when no message or attachment changed
+  const sig = activeGroup + '|' + extractVisibleWaSnapshot(activeGroup, false).map((m) => m.uniqueMapKey + ':' + m.attachments.length).join(',');
+  if (sig === waLastSig) return { activeGroup: '', items: [], chatMessages: [] };
   const captured = await captureFullWhatsAppGroupChat({ scrollUp: false, includeMediaBlobs: true });
   if (!captured.ok) return { activeGroup: '', items: [], chatMessages: [] };
-  return captured;
+  return { ...captured, sig };
 }
 
 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
@@ -4804,7 +4964,7 @@ function runWaAutoSyncNow() {
         activeCourse: result.activeGroup, confirmedCoursesOnly: true, courses: [],
         items: result.items, chatMessages: result.chatMessages || [],
         groupSubtitle: result.groupSubtitle || '', membersCount: result.membersCount || 0, force: false,
-      });
+      }, (resp) => { if (resp && resp.ok) waLastSig = result.sig; });
     }
   });
 }
@@ -5008,7 +5168,7 @@ async function inlineFrameScanner(allowedGroups) {
     mainPane.querySelectorAll(postSelectorStr).forEach((node) => {
       if (node.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) return;
       if (node.parentElement && node.parentElement.closest(postSelectorStr)) return;
-      const text = (node.innerText || '').trim();
+      const text = (node.innerText || '').replace(/(?:\+|✓ في) مسار/g, '').trim();
       if (!text || text.length < 15 || text.length > 3500 || seen.has(text)) return;
       const hasFileCard = Boolean(node.querySelector(fileCardSel));
       if (!academicRe.test(text) && !hasFileCard && !node.querySelector('a[href*="sharepoint"], a[href*="onedrive"], a[href*=".pdf"], a[href*="drive.google"]')) return;
@@ -5900,6 +6060,7 @@ function navigateBackFromSharedFolder(parentLabel, isLeavingRootReplacement = fa
         "whatsapp-blob-hook.js": whatsapp_blob_hook_js,
         "whatsapp-content.js": whatsapp_content_js,
         "README.txt": readme,
+        **{icon_name: base64.b64decode(icon_b64) for icon_name, icon_b64 in _EXTENSION_ICONS_B64.items()},
     }
 
 
@@ -5907,7 +6068,10 @@ def write_unpacked_extension(target_dir: Path, app_url: str, sync_token: str, al
     target_dir.mkdir(parents=True, exist_ok=True)
     files = build_extension_files(app_url, sync_token, allowed_groups)
     for name, content in files.items():
-        (target_dir / name).write_text(content, encoding="utf-8")
+        if isinstance(content, bytes):
+            (target_dir / name).write_bytes(content)
+        else:
+            (target_dir / name).write_text(content, encoding="utf-8")
     return target_dir
 
 
@@ -5916,5 +6080,6 @@ def build_extension_zip_bytes(app_url: str, sync_token: str, allowed_groups: lis
     files = build_extension_files(app_url, sync_token, allowed_groups)
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, content in files.items():
-            zf.writestr(name, content.encode("utf-8"))
+            data = content if isinstance(content, bytes) else content.encode("utf-8")
+            zf.writestr(name, data)
     return buf.getvalue()

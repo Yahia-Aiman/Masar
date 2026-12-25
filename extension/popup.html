@@ -185,7 +185,7 @@
         </svg>
       </div>
       <div>
-        <h1>مسار — المزامنة v4.1</h1>
+        <h1>مسار — المزامنة v4.3</h1>
         <small>Teams Multi-Channel · PDF · WhatsApp</small>
       </div>
     </div>
@@ -194,6 +194,18 @@
       <span id="connPill" class="conn-pill"><i class="dot"></i><span>فحص</span></span>
     </div>
   </div>
+
+  <!-- LIVE PROGRESS BAR (PERSISTS ACROSS POPUP CLOSE) -->
+  <div id="progWrap" class="prog-wrap">
+    <div class="prog-top">
+      <span id="progText">جاري المسح في الخلفية...</span>
+      <button id="stopBtn" type="button" class="btn-danger" style="padding:3px 9px; font-size:10.5px;">إيقاف</button>
+    </div>
+    <div class="bar-bg"><div id="progBar" class="bar-fill"></div></div>
+  </div>
+
+  <!-- STATUS OUTPUT -->
+  <div id="status" class="status">جاهز للمزامنة مع مسار.</div>
 
   <!-- QUICK SMART ALL-IN-ONE SYNC + LIVE PDF QUEUE MONITOR -->
   <section class="step-card" style="border-color:#3c477d;background:linear-gradient(135deg,#191e36,#151822);">
@@ -262,6 +274,8 @@
     </div>
   </section>
 
+  <details>
+    <summary>سحب يدوي (المواعيد فقط أو الملفات فقط)</summary>
   <!-- STEP 2: Sync Deadlines & Posts (Multi-Channel) -->
   <section class="step-card">
     <div class="step-head">
@@ -288,6 +302,8 @@
     </div>
   </section>
 
+  </details>
+
   <!-- STEP 4: Diff Preview + Chunked Publish to Central Admin Course Catalog -->
   <section class="step-card" style="border-color:#205745;background:linear-gradient(135deg,#11241e,#151822);">
     <div class="step-head">
@@ -311,18 +327,6 @@
     </div>
   </section>
 
-  <!-- LIVE PROGRESS BAR (PERSISTS ACROSS POPUP CLOSE) -->
-  <div id="progWrap" class="prog-wrap">
-    <div class="prog-top">
-      <span id="progText">جاري المسح في الخلفية...</span>
-      <button id="stopBtn" type="button" class="btn-danger" style="padding:3px 9px; font-size:10.5px;">إيقاف</button>
-    </div>
-    <div class="bar-bg"><div id="progBar" class="bar-fill"></div></div>
-  </div>
-
-  <!-- STATUS OUTPUT -->
-  <div id="status" class="status">جاهز للمزامنة مع مسار.</div>
-
   <div class="footer-row">
     <label class="switch"><input id="autoSync" type="checkbox" checked /> سحب تلقائي في الخلفية عند تصفح Teams وواتساب</label>
   </div>
@@ -330,6 +334,15 @@
   <details>
     <summary>سجل السحب الأخير (آخر 30 عملية)</summary>
     <div id="syncLogBox" style="max-height:130px;overflow-y:auto;margin-top:6px;font-size:10.5px;color:var(--sub);line-height:1.5;">لا توجد عمليات مسجلة بعد.</div>
+  </details>
+  <details>
+    <summary>أدوات: فحص المشاكل ونسخ الإعدادات</summary>
+    <div class="btn-row single"><button id="diagBtn" type="button" class="btn-soft">افحص التبويب المفتوح وانسخ التقرير</button></div>
+    <div class="btn-row">
+      <button id="exportCfgBtn" type="button" class="btn-outline">نسخ الإعدادات</button>
+      <button id="importCfgBtn" type="button" class="btn-outline">استرجاع من المربع</button>
+    </div>
+    <textarea id="toolsBox" rows="6" dir="auto" placeholder="التقرير أو نسخة الإعدادات تظهر هنا. للاسترجاع: الصق النسخة ثم اضغط «استرجاع من المربع»."></textarea>
   </details>
   <details>
     <summary>الإعدادات المتقدمة (رابط الكتالوج · الأدمن · واتساب)</summary>

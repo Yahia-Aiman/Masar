@@ -788,3 +788,90 @@ if (previewDiffCatalogBtn) previewDiffCatalogBtn.addEventListener('click', () =>
 if (publishAllCatalogBtn) publishAllCatalogBtn.addEventListener('click', () => { void startBackgroundJob('publish_catalog_all', true); });
 if (publishOpenCatalogBtn) publishOpenCatalogBtn.addEventListener('click', () => { void startBackgroundJob('publish_catalog_open', true); });
 if (confirmDiffPublishBtn) confirmDiffPublishBtn.addEventListener('click', () => { void startBackgroundJob('publish_diff_confirmed', true); });
+
+// =========================================================
+// TOOLS: DIAGNOSTICS + SETTINGS BACKUP (secrets are never included)
+// =========================================================
+const BACKUP_TEXT_KEYS = ['appUrl', 'catalogUrl', 'waGroups', 'catalogPublishMode'];
+const BACKUP_LIST_KEYS = ['confirmedCourses', 'excludedCourses', 'catalogCourses'];
+
+async function showInToolsBox(text, doneMsg) {
+  $('toolsBox').value = text;
+  try {
+    await navigator.clipboard.writeText(text);
+    setStatus(doneMsg + ' واتنسخ ✓', 'ok');
+  } catch {
+    setStatus(doneMsg + ' في المربع، انسخه يدوياً.', 'ok');
+  }
+}
+
+// Runs inside the page: counts what the scrapers can actually see
+function probePage() {
+  const n = (sel) => document.querySelectorAll(sel).length;
+  return {
+    host: location.hostname,
+    teamsTree: n('[role="treeitem"]'),
+    teamsPosts: n('[data-tid="channel-pane-message"], [data-tid="post-message-container"]'),
+    tabs: n('[role="tab"]'),
+    fileRows: n('[data-automationid="DetailsRow"], [role="row"][aria-rowindex]'),
+    waMain: n('#main'),
+    waMessages: n('#main .message-in, #main .message-out, #main [data-testid="msg-container"]'),
+    waDataIds: n('#main [data-id]'),
+  };
+}
+
+$('diagBtn').addEventListener('click', async () => {
+  setStatus('جاري الفحص...');
+  const cfg = await sendMsgPromise({ type: 'MASAR_GET_CONFIG' });
+  const st = await chrome.storage.local.get(['masarSafetyBreaker']);
+  const lines = [
+    'مسار ' + chrome.runtime.getManifest().version + ' — ' + new Date().toLocaleString('ar-EG'),
+    'برنامج مسار: ' + (cfg.desktopOnline ? 'متصل' : 'غير متصل'),
+    'رمز المزامنة: ' + (cfg.syncToken ? 'موجود' : 'غير موجود'),
+    'كلمة مرور الأدمن: ' + (cfg.hasAdminPasscode ? 'موجودة' : 'غير موجودة'),
+    'المزامنة التلقائية: ' + (cfg.autoSync ? 'شغالة' : 'مقفولة'),
+    'مواد عندي: ' + (cfg.confirmedCourses || []).length,
+    'إيقاف وقائي: ' + (st.masarSafetyBreaker?.tripped ? st.masarSafetyBreaker.reason : 'لا'),
+    'ملفات PDF فاشلة: ' + (cfg.pdfQueueStats?.failed || 0),
+  ];
+  const { tab, err } = await getActiveTeamsTab(true);
+  if (err) {
+    lines.push('التبويب: ' + err);
+  } else {
+    try {
+      const target = { tabId: tab.id, allFrames: true };
+      for (const fr of await chrome.scripting.executeScript({ target, func: probePage })) {
+        if (fr.result) lines.push('إطار: ' + JSON.stringify(fr.result));
+      }
+      for (const fr of await chrome.scripting.executeScript({ target, func: inlineFrameScanner, args: [[]] })) {
+        const r = fr.result;
+        if (!r || !(r.activeCourse || r.courses?.length || r.items?.length)) continue;
+        lines.push('المادة/الجروب: ' + (r.activeCourse || 'لم تُكتشف') + ' · مواد: ' + (r.courses?.length || 0) + ' · منشورات: ' + (r.items?.length || 0));
+      }
+    } catch (e) {
+      lines.push('تعذر فحص الصفحة: ' + e.message);
+    }
+  }
+  (cfg.syncLog || []).slice(0, 5).forEach((l) => lines.push('سجل: ' + (l.title || '') + ' — ' + (l.detail || '')));
+  await showInToolsBox(lines.join('\n'), 'التقرير جاهز');
+});
+
+$('exportCfgBtn').addEventListener('click', async () => {
+  const data = await chrome.storage.local.get([...BACKUP_TEXT_KEYS, ...BACKUP_LIST_KEYS, 'autoSync']);
+  await showInToolsBox(JSON.stringify(data), 'نسخة الإعدادات جاهزة (بدون الرمز وكلمة المرور)');
+});
+
+$('importCfgBtn').addEventListener('click', async () => {
+  try {
+    const data = JSON.parse($('toolsBox').value);
+    const clean = {};
+    for (const k of BACKUP_TEXT_KEYS) if (typeof data[k] === 'string') clean[k] = data[k];
+    for (const k of BACKUP_LIST_KEYS) if (Array.isArray(data[k])) clean[k] = data[k].filter((x) => typeof x === 'string');
+    if (typeof data.autoSync === 'boolean') clean.autoSync = data.autoSync;
+    if (!Object.keys(clean).length) throw new Error('empty');
+    await chrome.storage.local.set(clean);
+    location.reload();
+  } catch {
+    setStatus('النص في المربع مش نسخة إعدادات صالحة.', 'err');
+  }
+});

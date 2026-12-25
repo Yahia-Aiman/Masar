@@ -103,6 +103,7 @@ async function getConfig() {
     'sentExtIds',
     'pdfQueueStats',
     'syncLog',
+    'remoteWaGroups',
   ]);
   let bundled = {};
   try {
@@ -111,6 +112,7 @@ async function getConfig() {
   } catch {}
 
   const merged = {
+    remoteWaGroups: Array.isArray(stored.remoteWaGroups) ? stored.remoteWaGroups : [],
     appUrl: (stored.appUrl || bundled.appUrl || 'http://127.0.0.1:47821').replace(/\/+$/, ''),
     catalogUrl: (stored.catalogUrl || bundled.catalogUrl || '').replace(/\/+$/, ''),
     adminPasscode: stored.adminPasscode || '',
@@ -881,13 +883,15 @@ async function fetchRemoteCatalogCourses(targetBase, cfg) {
       headers.Authorization = 'Bearer ' + cfg.syncToken;
     }
     const resp = await fetch(targetBase + '/api/catalog', { method: 'GET', headers });
-    if (!resp.ok) return [];
-    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) return null;
+    const data = await resp.json();
     return Array.isArray(data.courses) ? data.courses : (data.catalog && Array.isArray(data.catalog.courses) ? data.catalog.courses : []);
   } catch {
-    return [];
+    return null;
   }
 }
+
+const CATALOG_READ_ERROR = 'تعذر قراءة الكتالوج الحالي، فتم إيقاف النشر حتى لا تتكرر الملفات. تأكد من الرابط وأن الخادم يعمل.';
 
 async function publishCoursesChunkedToCatalog(rawCourses, sourceTabId, { diffOnly = true, onProgress } = {}) {
   const cfg = await getConfig();
@@ -904,6 +908,7 @@ async function publishCoursesChunkedToCatalog(rawCourses, sourceTabId, { diffOnl
   if (diffOnly) {
     if (onProgress) onProgress(5, 'مقارنة الملفات المسحوبة مع الكتالوج الحالي...');
     const remoteCourses = await fetchRemoteCatalogCourses(targetBase, cfg);
+    if (!remoteCourses) return { ok: false, error: CATALOG_READ_ERROR };
     const diff = computeCatalogDiffLocal(rawCourses, remoteCourses);
     skippedExisting = diff.totalAlreadySynced;
     coursesToUpload = diff.courses
@@ -1550,7 +1555,7 @@ const SweepRunner = {
     if (isCatalogBatch && !catalogTargets.length) {
       return { ok: false, error: 'فعّل مادة واحدة على الأقل في خانة «للكتالوج» من الخطوة 1 أولاً.' };
     }
-    if (!isCatalogBatch && kind !== 'publish_catalog_open' && kind !== 'scan_shared_open' && !confirmed.length) {
+    if (!isCatalogBatch && kind !== 'publish_catalog_open' && kind !== 'scan_shared_open' && kind !== 'publish_diff_confirmed' && !confirmed.length) {
       return { ok: false, error: 'فعّل مادة واحدة على الأقل في خانة «عندي» من الخطوة 1 أولاً.' };
     }
 
@@ -1562,6 +1567,7 @@ const SweepRunner = {
     await this.updateState({ running: true, kind, pct: 5, label: 'جاري البدء في الخلفية...', statusText: '', statusKind: '', diffPreview: null });
     updateBadge('...', '#5d69e6');
 
+    const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo(() => {}), 20000);
     void (async () => {
       try {
         if (kind === 'sweep_posts') {
@@ -1586,8 +1592,13 @@ const SweepRunner = {
           const r = await this.runSweepShared(tabId, catalogTargets, { collectOnly: true });
           await this.updateState({ pct: 88, label: 'مقارنة الملفات المسحوبة مع الكتالوج الحالي...' });
           const remoteCourses = isAllowedCatalogUrl(targetBase) ? await fetchRemoteCatalogCourses(targetBase, cfg) : [];
+          if (!remoteCourses) throw new Error(CATALOG_READ_ERROR);
           const diff = computeCatalogDiffLocal(r.collectedCourses, remoteCourses);
           this.pendingDiffBatch = { tabId, courses: r.collectedCourses, diff };
+          try {
+            const slim = r.collectedCourses.map((c) => ({ ...c, files: c.files.map(({ previewBase64, previewMime, ...f }) => f) }));
+            await chrome.storage.session.set({ pendingDiffBatch: { tabId, courses: slim } });
+          } catch {}
           const summaryLines = diff.courses.map((c) => {
             const tag = c.isNewCourse ? ' [مادة جديدة]' : '';
             return '• ' + c.name + tag + ': +' + c.newFiles.length + ' جديد (' + c.newPdfCount + ' PDF)' + (c.alreadySyncedCount ? ' · ' + c.alreadySyncedCount + ' موجود' : '');
@@ -1732,7 +1743,7 @@ const SweepRunner = {
             }
           }
         } else if (kind === 'publish_diff_confirmed') {
-          const batch = this.pendingDiffBatch;
+          const batch = this.pendingDiffBatch || (await chrome.storage.session.get('pendingDiffBatch')).pendingDiffBatch;
           if (!batch || !batch.courses || !batch.courses.length) {
             await this.updateState({ running: false, pct: 0, statusText: 'لا توجد معاينة محفوظة — اضغط «معاينة الجديد» أولاً.', statusKind: 'err' });
           } else {
@@ -1741,6 +1752,7 @@ const SweepRunner = {
               onProgress: (pct, label) => { void this.updateState({ pct, label }); },
             });
             this.pendingDiffBatch = null;
+            if (res.ok) await chrome.storage.session.remove('pendingDiffBatch');
             if (!res.ok) {
               await this.updateState({ running: false, pct: 0, diffPreview: null, statusText: 'فشل النشر في الكتالوج:\n' + res.error, statusKind: 'err' });
             } else if (res.alreadyUpToDate) {
@@ -1761,6 +1773,17 @@ const SweepRunner = {
       } catch (e) {
         await this.updateState({ running: false, pct: 0, statusText: 'خطأ أثناء التنفيذ: ' + (e && e.message ? e.message : String(e)), statusKind: 'err' });
       } finally {
+        clearInterval(keepAlive);
+        if (!this.stopRequested && this.state.statusText) {
+          try {
+            chrome.notifications.create({
+              type: 'basic',
+              iconUrl: 'icon128.png',
+              title: this.state.statusKind === 'err' ? 'مسار: العملية فيها مشكلة' : 'مسار: العملية خلصت',
+              message: this.state.statusText.slice(0, 220),
+            });
+          } catch {}
+        }
         updateBadge(badgeCount ? String(badgeCount) : '', '#197a5a');
       }
     })();
@@ -1768,6 +1791,14 @@ const SweepRunner = {
     return { ok: true, started: true };
   },
 };
+
+// Restore the last job (and its catalog preview) after the worker is restarted
+chrome.storage.local.get(['activeJob']).then(({ activeJob }) => {
+  if (!activeJob || SweepRunner.state.updatedAt) return;
+  SweepRunner.state = activeJob.running
+    ? { ...activeJob, running: false, statusText: 'توقفت العملية السابقة قبل أن تكتمل. شغّلها مرة أخرى.', statusKind: 'err' }
+    : activeJob;
+});
 
 // =========================================================
 // CONTEXT MENUS & LIFECYCLE
@@ -1905,7 +1936,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           });
           if (r.ok) {
             const remote = await r.json();
-            if (Array.isArray(remote.monitoredWhatsAppGroups)) cfg.remoteWaGroups = remote.monitoredWhatsAppGroups;
+            if (Array.isArray(remote.monitoredWhatsAppGroups)) {
+              cfg.remoteWaGroups = remote.monitoredWhatsAppGroups;
+              await chrome.storage.local.set({ remoteWaGroups: cfg.remoteWaGroups });
+            }
             if (Array.isArray(remote.desktopCourses)) cfg.desktopCourses = remote.desktopCourses;
             cfg.autoDownloadPdfs = remote.autoDownloadPdfs !== false;
             cfg.maxAutoPdfMb = Number(remote.maxAutoPdfMb || 25);

@@ -827,15 +827,20 @@ window.addEventListener('message', (e) => {
   });
 });
 
+let waLastSig = '';
+
 async function scanWaAuto(allowedGroups, hasAdminCatalog = false) {
   const { activeGroup } = getActiveWaGroupMeta();
   const allowed = (allowedGroups || []).map((g) => String(g).toLowerCase()).filter(Boolean);
   if (!activeGroup || allowed.length === 0) return { activeGroup: '', items: [], chatMessages: [] };
   if (!allowed.some((g) => activeGroup.toLowerCase().includes(g))) return { activeGroup: '', items: [], chatMessages: [] };
   injectWaClipButtons(activeGroup, hasAdminCatalog);
+  // Skip the heavy capture and upload when no message or attachment changed
+  const sig = activeGroup + '|' + extractVisibleWaSnapshot(activeGroup, false).map((m) => m.uniqueMapKey + ':' + m.attachments.length).join(',');
+  if (sig === waLastSig) return { activeGroup: '', items: [], chatMessages: [] };
   const captured = await captureFullWhatsAppGroupChat({ scrollUp: false, includeMediaBlobs: true });
   if (!captured.ok) return { activeGroup: '', items: [], chatMessages: [] };
-  return captured;
+  return { ...captured, sig };
 }
 
 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
@@ -892,7 +897,7 @@ function runWaAutoSyncNow() {
         activeCourse: result.activeGroup, confirmedCoursesOnly: true, courses: [],
         items: result.items, chatMessages: result.chatMessages || [],
         groupSubtitle: result.groupSubtitle || '', membersCount: result.membersCount || 0, force: false,
-      });
+      }, (resp) => { if (resp && resp.ok) waLastSig = result.sig; });
     }
   });
 }

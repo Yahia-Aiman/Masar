@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Masar Auto-Sync — Microsoft Teams & WhatsApp Web",
-  "version": "4.1.0",
+  "version": "4.3.0",
   "description": "Resilient background sync for Microsoft Teams multi-channel courses, Assignments, Calendar, Shared PDFs, WhatsApp Web & chunked diff-publish to Masar Central Catalog.",
   "permissions": [
     "storage",
@@ -9,7 +9,8 @@
     "scripting",
     "tabs",
     "contextMenus",
-    "sidePanel"
+    "sidePanel",
+    "notifications"
   ],
   "host_permissions": [
     "https://teams.microsoft.com/*",
@@ -37,7 +38,12 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "مسار — المزامنة التلقائية"
+    "default_title": "مسار — المزامنة التلقائية",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
   },
   "content_scripts": [
     {
@@ -45,6 +51,7 @@
         "https://teams.microsoft.com/*",
         "https://*.teams.microsoft.com/*",
         "https://teams.cloud.microsoft/*",
+        "https://*.cloud.microsoft/*",
         "https://teams.live.com/*",
         "https://assignments.onenote.com/*"
       ],
@@ -91,5 +98,10 @@
       ],
       "run_at": "document_idle"
     }
-  ]
+  ],
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
 }

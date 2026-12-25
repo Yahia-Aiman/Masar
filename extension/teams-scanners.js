@@ -176,7 +176,7 @@ async function inlineFrameScanner(allowedGroups) {
     mainPane.querySelectorAll(postSelectorStr).forEach((node) => {
       if (node.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) return;
       if (node.parentElement && node.parentElement.closest(postSelectorStr)) return;
-      const text = (node.innerText || '').trim();
+      const text = (node.innerText || '').replace(/(?:\+|✓ في) مسار/g, '').trim();
       if (!text || text.length < 15 || text.length > 3500 || seen.has(text)) return;
       const hasFileCard = Boolean(node.querySelector(fileCardSel));
       if (!academicRe.test(text) && !hasFileCard && !node.querySelector('a[href*="sharepoint"], a[href*="onedrive"], a[href*=".pdf"], a[href*="drive.google"]')) return;

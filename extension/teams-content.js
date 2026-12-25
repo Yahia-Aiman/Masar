@@ -92,7 +92,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
 function injectTeamsClipBadges() {
   const host = location.hostname.toLowerCase();
   if (host.includes('sharepoint.com') || host.includes('sharepoint-df.com')) return;
-  const nodes = document.querySelectorAll('[data-tid="channel-pane-message"], [data-tid="post-message-container"], [data-tid*="assignment"]');
+  const nodes = document.querySelectorAll('[data-tid="channel-pane-message"], [data-tid="post-message-container"], [data-tid*="assignment-card"]');
   nodes.forEach((node) => {
     if (node.dataset.masarBound) return;
     if (node.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) return;
@@ -103,10 +103,10 @@ function injectTeamsClipBadges() {
     b.style.cssText = 'position:relative;margin:4px 6px;padding:2px 8px;border-radius:999px;border:1px solid #49549c;background:#202748;color:#d2d9ff;font-size:11px;font-weight:700;cursor:pointer;z-index:5;';
     b.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      const text = (node.innerText || '').trim();
+      const text = (node.innerText || '').replace(/(?:\+|✓ في) مسار/g, '').trim();
       if (text.length < 6) return;
       b.disabled = true;
-      b.textContent = '...';
+      b.style.opacity = '0.5';
       const activeCourse = detectActiveCourseAndPosts().activeCourse || '';
       const links = Array.from(node.querySelectorAll('a[href]')).map((a) => a.href).filter((h) => h.startsWith('https://')).slice(0, 8);
       safeSendExtMsg({
@@ -120,6 +120,7 @@ function injectTeamsClipBadges() {
         force: true,
       }, (resp) => {
         b.disabled = false;
+        b.style.opacity = '1';
         b.textContent = (resp && resp.ok) ? '✓ في مسار' : '+ مسار';
         if (resp && resp.ok) {
           b.style.background = '#112922';
@@ -164,7 +165,7 @@ function detectActiveCourseAndPosts() {
     if (mainPane) {
       mainPane.querySelectorAll('[data-tid="channel-pane-message"], [data-tid="post-message-container"], [data-tid="chat-pane-message"], [data-tid*="assignment"], [data-test*="assignment"], article').forEach((node) => {
         if (node.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) return;
-        const text = (node.innerText || '').trim();
+        const text = (node.innerText || '').replace(/(?:\+|✓ في) مسار/g, '').trim();
         const hasFileCard = Boolean(node.querySelector(fileCardSel));
         if (!text || text.length < 15 || text.length > 3500 || seen.has(text) || (!academicRe.test(text) && !hasFileCard)) return;
         seen.add(text);

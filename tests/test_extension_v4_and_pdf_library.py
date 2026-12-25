@@ -544,9 +544,10 @@ class TestExtensionV4AndReleaseBundle(unittest.TestCase):
     def test_extension_v4_manifest_and_modules(self):
         files = extension_builder.build_extension_files("http://127.0.0.1:47821", "msr_test", ["CS101"])
         manifest = json.loads(files["manifest.json"])
-        self.assertEqual(manifest["version"], "4.1.0")
+        self.assertEqual(manifest["version"], "4.3.0")
         self.assertIn("contextMenus", manifest["permissions"])
         self.assertIn("sidePanel", manifest["permissions"])
+        self.assertIn("notifications", manifest["permissions"])
 
         hook_entry = next(
             (cs for cs in manifest["content_scripts"] if "teams-net-hook.js" in (cs.get("js") or [])),
@@ -555,6 +556,12 @@ class TestExtensionV4AndReleaseBundle(unittest.TestCase):
         self.assertIsNotNone(hook_entry)
         self.assertEqual(hook_entry.get("world"), "MAIN")
         self.assertEqual(hook_entry.get("run_at"), "document_start")
+        self.assertIn("https://*.cloud.microsoft/*", hook_entry.get("matches") or [])
+
+        for icon_name in ("icon16.png", "icon48.png", "icon128.png"):
+            self.assertIn(icon_name, files)
+            self.assertIsInstance(files[icon_name], bytes)
+            self.assertTrue(files[icon_name].startswith(b"\x89PNG\r\n\x1a\n"))
 
         self.assertIn("teams-net-hook.js", files)
         self.assertIn("teams-scanners.js", files)
@@ -562,11 +569,16 @@ class TestExtensionV4AndReleaseBundle(unittest.TestCase):
         self.assertIn("chrome.contextMenus", files["background.js"])
         self.assertIn("setBadgeText", files["background.js"])
         self.assertIn("externalMessageId", files["background.js"])
+        self.assertIn("CATALOG_READ_ERROR", files["background.js"])
+        self.assertIn("pendingDiffBatch", files["background.js"])
         self.assertIn("MASAR_FETCH_PDF_BYTES", files["teams-content.js"])
         self.assertIn("+ مسار", files["teams-content.js"])
         self.assertIn("+ مسار", files["whatsapp-content.js"])
+        self.assertIn("waLastSig", files["whatsapp-content.js"])
         self.assertIn("MASAR_UPLOAD_PDF", files["whatsapp-content.js"])
         self.assertIn("مزامنة ذكية شاملة", files["popup.html"])
+        self.assertIn("diagBtn", files["popup.html"])
+        self.assertIn("exportCfgBtn", files["popup.html"])
 
     def test_release_builder_includes_pdf_library(self):
         self.assertIn("pdf_library.py", release_builder.ALLOWED_APP_PY_FILES)
