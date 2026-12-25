@@ -71,6 +71,41 @@ class TestExtensionDeepCrawlAndSafety(unittest.TestCase):
         self.assertIn("isSystemLib", scanners)
         self.assertNotIn("anyFileExtRe", scanners)
         self.assertIn("isSafeSpRelPath", scanners)
+        # v4.5.1 stale cross-course Teams iframe guard
+        self.assertIn("staleOtherCourse", scanners)
+        self.assertIn("skippedHidden", scanners)
+        self.assertIn("bounceTeamsSharedTab", scanners)
+        self.assertIn("bounceTeamsSharedTab", bg)
+        self.assertIn("getKnownCourseNames", bg)
+        self.assertIn("otherCourseNames", bg)
+        if shutil.which("node"):
+            vm_script = r"""
+const fs = require('fs');
+const assert = require('assert');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const start = src.indexOf('const stopWords = new Set(');
+const end = src.indexOf('const results = {', start);
+const snippet = src.slice(start, end) + '\nmodule.exports = { courseMatchesStrict, courseMatchesSp };';
+const m = { exports: {} };
+new Function('module', snippet)(m);
+const { courseMatchesStrict, courseMatchesSp } = m.exports;
+const target = 'Discrete fall 2026';
+const others = ['ANU-Linear Algebra-Computer and Data sciences-Fall 2026', 'Intro to Data Science Fall 26'];
+// Reproduce exact Image-2 bug: Linear Algebra SharePoint iframe stuck inside Discrete
+const spTitle = 'ANU-Linear Algebra-Computer and Data sciences';
+const spPath = '/sites/ANU-LinearAlgebra-ComputerandDatasciences';
+assert.strictEqual(courseMatchesStrict(target, spTitle, spPath, true), false);
+const hitOther = others.find((oc) => courseMatchesStrict(oc, spTitle, spPath, true));
+assert.strictEqual(hitOther, 'ANU-Linear Algebra-Computer and Data sciences-Fall 2026');
+// Unrelated site code NOT matching any other course still allowed after settle
+assert.strictEqual(courseMatchesStrict(target, 'MATH101', '/sites/MATH101', true), false);
+assert.strictEqual(others.find((oc) => courseMatchesStrict(oc, 'MATH101', '/sites/MATH101', true)), undefined);
+assert.strictEqual(courseMatchesSp(target, 'MATH101', '/sites/MATH101', true, true), true);
+console.log('STALE_GUARD_OK');
+"""
+            res = subprocess.run(["node", "-e", vm_script, str(ROOT / "extension" / "teams-scanners.js")], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, f"{res.stderr}\n{res.stdout}")
+            self.assertIn("STALE_GUARD_OK", res.stdout)
         # ignoreRowRe must NOT skip the 'General' folder row inside Documents
         import re as _re
         m_ign = _re.search(r"const ignoreRowRe = /(.+)/i;", scanners)

@@ -33,7 +33,7 @@ def build_extension_files(app_url: str, sync_token: str, allowed_groups: list) -
     manifest = {
         "manifest_version": 3,
         "name": "Masar Auto-Sync — Microsoft Teams & WhatsApp Web",
-        "version": "4.5.0",
+        "version": "4.5.1",
         "description": "Resilient background sync for Microsoft Teams multi-channel courses, Assignments, Calendar, Shared PDFs, WhatsApp Web & chunked diff-publish to Masar Central Catalog.",
         "permissions": ["storage", "activeTab", "scripting", "tabs", "contextMenus", "sidePanel", "notifications"],
         "host_permissions": list(dict.fromkeys([
@@ -1319,17 +1319,35 @@ const SweepRunner = {
     return true;
   },
 
-  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = [], allowUnseenFallback = false) {
-    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || [], Boolean(allowUnseenFallback)] });
+  async getKnownCourseNames() {
+    try {
+      const st = await chrome.storage.local.get(['confirmedCourses', 'catalogCourses', 'excludedCourses']);
+      const all = [
+        ...(Array.isArray(st.confirmedCourses) ? st.confirmedCourses : []),
+        ...(Array.isArray(st.catalogCourses) ? st.catalogCourses : []),
+        ...(Array.isArray(st.excludedCourses) ? st.excludedCourses : []),
+      ];
+      return Array.from(new Set(all.map((c) => String(c || '').trim()).filter((c) => c.length >= 3)));
+    } catch {
+      return [];
+    }
+  },
+
+  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = [], allowUnseenFallback = false, otherCourseNames = []) {
+    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || [], Boolean(allowUnseenFallback), Array.isArray(otherCourseNames) ? otherCourseNames : []] });
     const files = [], folders = new Set(), folderItemsMap = new Map(), discoveredFoldersMap = new Map();
     const seenFileKeys = new Set();
     let usedRest = false, hasClassMaterialsRest = false, activeCourse = courseFallback || '', channelUrl = '', siteUrl = '', sharePointFrameId = null;
     let circuitBroken = false, circuitStatus = 0, breadcrumbPath = [], rowSignature = '';
-    let skippedMismatchInfo = null, skippedStaleCount = 0;
+    let skippedMismatchInfo = null, skippedStaleCount = 0, staleOtherCourse = '';
     for (const fr of frameResults || []) {
       const r = fr && fr.result;
-      if (!r) continue;
-      if (r.skippedStale) { skippedStaleCount++; continue; }
+      if (!r || r.skippedHidden) continue;
+      if (r.skippedStale) {
+        skippedStaleCount++;
+        if (r.staleOtherCourse && !staleOtherCourse) staleOtherCourse = r.staleOtherCourse;
+        continue;
+      }
       if (r.skippedMismatch) {
         if (!skippedMismatchInfo && r.mismatchInfo) skippedMismatchInfo = r.mismatchInfo;
         continue;
@@ -1406,6 +1424,7 @@ const SweepRunner = {
       discoveredFolders: Array.from(discoveredFoldersMap.values()),
       skippedMismatchInfo,
       skippedStaleCount,
+      staleOtherCourse,
     };
   },
 
@@ -1540,24 +1559,31 @@ const SweepRunner = {
   },
 
   async collectSharedForCourse(tabId, courseName, progressLabel, basePct, skipSiteUrls = []) {
+    const knownAll = await this.getKnownCourseNames();
+    const otherCourseNames = knownAll.filter((c) => !courseName || c.toLowerCase() !== courseName.toLowerCase());
     let openRes = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
     if ((openRes || []).some((r) => r && r.result && r.result.switchedToGeneral)) {
       await sleep(1500);
       await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
     }
-    let base = { usedRest: false, circuitBroken: false, circuitStatus: 0, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', breadcrumbPath: [], rowSignature: '', files: [], folders: [], skippedMismatchInfo: null, skippedStaleCount: 0 };
+    let base = { usedRest: false, circuitBroken: false, circuitStatus: 0, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', breadcrumbPath: [], rowSignature: '', files: [], folders: [], skippedMismatchInfo: null, skippedStaleCount: 0, staleOtherCourse: '' };
 
     for (let attempt = 0; attempt < 13; attempt++) {
       if (this.stopRequested || TeamsSafetyBreaker.isTripped()) break;
       await sleep(1000);
-      if ((attempt === 3 || attempt === 6 || attempt === 9) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
+      if ((attempt === 2 || attempt === 6) && base.skippedStaleCount > 0 && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
+        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: bounceTeamsSharedTab });
+        await sleep(1300);
+        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
+        await sleep(1200);
+      } else if ((attempt === 3 || attempt === 6 || attempt === 9) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
         const retryOpen = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
         if ((retryOpen || []).some((r) => r && r.result && r.result.switchedToGeneral)) {
           await sleep(1400);
           await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
         }
       }
-      base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls, attempt >= 3);
+      base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls, attempt >= 3, otherCourseNames);
       if (base.circuitBroken) break;
       if (base.usedRest && (base.files.length > 0 || attempt >= 2)) break;
       if (!base.usedRest && (base.files.length > 0 || base.folders.length > 0) && attempt >= 2) break;
@@ -1654,9 +1680,11 @@ const SweepRunner = {
       }
     }
     const skipReason = (!allFiles.length && !allFolders.size)
-      ? (base.skippedMismatchInfo
-        ? ('عدم تطابق اسم موقع SharePoint: ' + (base.skippedMismatchInfo.webTitle || base.skippedMismatchInfo.sitePath || base.skippedMismatchInfo.siteUrl))
-        : (base.skippedStaleCount ? 'إطار SharePoint قديم من مادة سابقة' : 'لم يتم فتح تبويب Shared أو المجلد فارغ'))
+      ? (base.staleOtherCourse
+        ? ('إطار Teams عالق على ملفات مادة أخرى («' + base.staleOtherCourse + '») — اضغط F5 لتحديث صفحة Teams داخل هذه المادة ثم أعد المحاولة')
+        : (base.skippedMismatchInfo
+          ? ('عدم تطابق اسم موقع SharePoint: ' + (base.skippedMismatchInfo.webTitle || base.skippedMismatchInfo.sitePath || base.skippedMismatchInfo.siteUrl))
+          : (base.skippedStaleCount ? 'إطار SharePoint قديم من مادة سابقة — اضغط F5 في Teams ثم أعد المحاولة' : 'لم يتم فتح تبويب Shared أو المجلد فارغ')))
       : '';
     return {
       circuitBroken: false,
@@ -1890,7 +1918,12 @@ const SweepRunner = {
           });
         } else if (kind === 'scan_shared_open') {
           await this.updateState({ pct: 18, label: 'فتح تبويب Shared وقراءة كل المجلدات الفرعية بإيقاع بشري آمن...' });
-          const shared = await this.collectSharedForCourse(tabId, '', 'سحب ملفات القناة الحالية', 35, []);
+          let visibleCourse = '';
+          try {
+            const hdrRes = await chrome.scripting.executeScript({ target: { tabId }, func: getVisibleTeamsChannelHeader });
+            visibleCourse = (hdrRes && hdrRes[0] && hdrRes[0].result) || '';
+          } catch {}
+          const shared = await this.collectSharedForCourse(tabId, visibleCourse, 'سحب ملفات القناة الحالية', 35, []);
           const cname = shared.activeCourse || 'SharePoint';
           if (shared.circuitBroken || TeamsSafetyBreaker.isTripped()) {
             await this.updateState({
@@ -1923,7 +1956,9 @@ const SweepRunner = {
             await this.updateState({
               running: false,
               pct: 0,
-              statusText: 'لم يتم العثور على ملفات داخل Shared لهذه القناة.\n• تأكد أن تبويب Shared مفتوح وظاهر فيه قائمة الملفات.\n• لو تستخدم Brave وتظهر أيقونة Shields مفعّلة على SharePoint أو Teams، جرّب إيقافها للموقع ثم أعد المحاولة.',
+              statusText: shared.skipReason
+                ? ('تعذر سحب ملفات «' + cname + '»:\n• ' + shared.skipReason)
+                : 'لم يتم العثور على ملفات داخل Shared لهذه القناة.\n• تأكد أن تبويب Shared مفتوح وظاهر فيه قائمة الملفات.\n• لو تستخدم Brave وتظهر أيقونة Shields مفعّلة على SharePoint أو Teams، جرّب إيقافها للموقع ثم أعد المحاولة.',
               statusKind: 'err',
             });
           } else {
@@ -1972,7 +2007,12 @@ const SweepRunner = {
           }
         } else if (kind === 'publish_catalog_open') {
           await this.updateState({ pct: 25, label: 'قراءة المحاضرات والـ PDF من القناة الحالية...' });
-          const shared = await this.collectSharedForCourse(tabId, '', 'نشر للكتالوج', 55);
+          let visibleCourse = '';
+          try {
+            const hdrRes = await chrome.scripting.executeScript({ target: { tabId }, func: getVisibleTeamsChannelHeader });
+            visibleCourse = (hdrRes && hdrRes[0] && hdrRes[0].result) || '';
+          } catch {}
+          const shared = await this.collectSharedForCourse(tabId, visibleCourse, 'نشر للكتالوج', 55);
           const cname = shared.activeCourse || 'مادة Teams';
           if (shared.circuitBroken || TeamsSafetyBreaker.isTripped()) {
             await this.updateState({
@@ -2619,7 +2659,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         </svg>
       </div>
       <div>
-        <h1>مسار — المزامنة v4.5</h1>
+        <h1>مسار — المزامنة v4.5.1</h1>
         <small>Teams Multi-Channel · PDF · WhatsApp</small>
       </div>
     </div>
@@ -5562,11 +5602,13 @@ function getVisibleTeamsChannelHeader() {
     '[data-tid="team-channel-header"] [dir="auto"]',
     '[data-tid="team-header-title"]',
     '[data-tid="channel-header-title"]',
+    '[data-tid*="team-header"] [title]',
     '[data-tid*="team-name-text"]',
+    'nav h1', 'nav h2', 'aside h1', 'aside h2',
   ];
   for (const sel of sels) {
     const el = document.querySelector(sel);
-    const t = clean(el ? el.textContent : '');
+    const t = clean(el ? (el.getAttribute('title') || el.textContent) : '');
     if (t.length >= 3 && t.length <= 120 && !ignoreRe.test(t)) return t;
   }
   if (document.title) {
@@ -5643,6 +5685,20 @@ function ensurePostsTabSelectedOnly() {
   return { switchedToPosts: false };
 }
 
+function bounceTeamsSharedTab() {
+  const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"]')) {
+    const txt = norm(tabEl.textContent || tabEl.getAttribute('aria-label') || '');
+    if (txt === 'posts' || txt === 'المنشورات' || /^posts\b/.test(txt)) {
+      const rect = tabEl.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      tabEl.click();
+      return { bouncedToPosts: true };
+    }
+  }
+  return { bouncedToPosts: false };
+}
+
 function ensureSharedTabOpen(forceClick = false) {
   const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
   for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"], button, a')) {
@@ -5673,7 +5729,7 @@ function ensureSharedTabOpen(forceClick = false) {
   return { switched: false, alreadyOpen: false };
 }
 
-async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFallback = false) {
+async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFallback = false, otherCourseNames = []) {
   const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const safeDecode = (s) => { try { return decodeURIComponent(String(s || '')); } catch { return String(s || ''); } };
   const isSpHost = (h) => /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(String(h || ''));
@@ -5691,6 +5747,9 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
   };
   const host = location.hostname.toLowerCase();
   const isSp = isSpHost(host) || isOneDriveHost(host);
+  if (isSp && typeof window !== 'undefined' && window.innerWidth === 0 && window.innerHeight === 0) {
+    return { skippedHidden: true, usedRest: false, files: [], folders: [] };
+  }
   const fileExtRe = /\.(pdf|docx?|pptx?|ppsx|xlsx?|csv|zip|rar|7z|tar|gz|bz2|mp4|mkv|mov|avi|webm|mp3|m4a|wav|png|jpe?g|webp|gif|bmp|heic|svg|txt|md|rtf|odt|ods|json|xml|sql|java|py|cpp|c|h|cs|ts|tsx|jsx|ipynb|html|js|m|mat|r|rmd|pbix|apk|exe|iso)$/i;
   const ignoreRowRe = /^(name|modified|modified by|file size|type|add column|all documents|in messages|in channels|add view|share|copy link|documents|microsoft teams|الاسم|تاريخ التعديل|تم التعديل بواسطة)$/i;
   const cleanBidi = (s) => String(s || '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim();
@@ -5819,7 +5878,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
   };
   const hasArabic = (s) => /[\u0600-\u06ff]/.test(String(s || ''));
   const hasLatin = (s) => /[a-zA-Z]/.test(String(s || ''));
-  const courseMatchesSp = (targetName, spTitle, spPath, isUnseenSite = false, allowUnseen = false) => {
+  const courseMatchesStrict = (targetName, spTitle, spPath, isUnseenSite = false) => {
     if (!targetName) return true;
     const cleanPath = String(spPath || '').replace(/^\/(?:sites|teams)\//i, '');
     const tSlug = String(targetName).toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, '');
@@ -5828,7 +5887,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
     if (tSlug && ((pSlug && (tSlug.includes(pSlug) || pSlug.includes(tSlug))) || (wSlug && (tSlug.includes(wSlug) || wSlug.includes(tSlug))))) return true;
     const tToks = sigTokens(targetName);
     const sToks = new Set([...sigTokens(spTitle), ...sigTokens(cleanPath)]);
-    if (!tToks.size || !sToks.size) return true;
+    if (!tToks.size || !sToks.size) return false;
     for (const tk of tToks) {
       if (sToks.has(tk)) return true;
       if (tk.length >= 4 && ((pSlug && pSlug.includes(tk)) || (wSlug && wSlug.includes(tk)))) return true;
@@ -5840,8 +5899,18 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
       const spCombined = String(spTitle || '') + ' ' + cleanPath;
       const isCrossScript = (hasArabic(targetName) && !hasArabic(spCombined) && hasLatin(spCombined))
         || (hasLatin(targetName) && !hasLatin(spCombined) && hasArabic(spCombined));
-      if (isCrossScript || allowUnseen) return true;
+      if (isCrossScript) return true;
     }
+    return false;
+  };
+  const courseMatchesSp = (targetName, spTitle, spPath, isUnseenSite = false, allowUnseen = false) => {
+    if (!targetName) return true;
+    if (courseMatchesStrict(targetName, spTitle, spPath, isUnseenSite)) return true;
+    const cleanPath = String(spPath || '').replace(/^\/(?:sites|teams)\//i, '');
+    const tToks = sigTokens(targetName);
+    const sToks = new Set([...sigTokens(spTitle), ...sigTokens(cleanPath)]);
+    if (!tToks.size || !sToks.size) return true;
+    if (isUnseenSite && allowUnseen) return true;
     return false;
   };
 
@@ -5910,6 +5979,22 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
       const isAlreadySeen = Boolean(siteUrl && skipList.includes(siteUrl.toLowerCase()));
       if (isAlreadySeen) {
         return { skippedStale: true, siteUrl, activeCourse: webTitle, usedRest: false, files: [], folders: [] };
+      }
+      const matchesTargetStrict = courseFallback ? courseMatchesStrict(courseFallback, webTitle, sitePath, !isAlreadySeen) : true;
+      const matchedOtherCourse = (courseFallback && !matchesTargetStrict && Array.isArray(otherCourseNames))
+        ? (otherCourseNames.find((oc) => oc && oc.toLowerCase() !== courseFallback.toLowerCase() && courseMatchesStrict(oc, webTitle, sitePath, true)) || '')
+        : '';
+      if (matchedOtherCourse) {
+        return {
+          skippedStale: true,
+          staleOtherCourse: matchedOtherCourse,
+          mismatchInfo: { siteUrl, webTitle, sitePath, staleOtherCourse: matchedOtherCourse },
+          siteUrl,
+          activeCourse: webTitle,
+          usedRest: false,
+          files: [],
+          folders: [],
+        };
       }
       if (courseFallback && (webTitle || sitePath) && !courseMatchesSp(courseFallback, webTitle, sitePath, !isAlreadySeen, Boolean(allowUnseenFallback))) {
         return { skippedMismatch: true, mismatchInfo: { siteUrl, webTitle, sitePath }, siteUrl, activeCourse: webTitle, usedRest: false, files: [], folders: [] };

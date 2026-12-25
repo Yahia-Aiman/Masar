@@ -400,11 +400,13 @@ function getVisibleTeamsChannelHeader() {
     '[data-tid="team-channel-header"] [dir="auto"]',
     '[data-tid="team-header-title"]',
     '[data-tid="channel-header-title"]',
+    '[data-tid*="team-header"] [title]',
     '[data-tid*="team-name-text"]',
+    'nav h1', 'nav h2', 'aside h1', 'aside h2',
   ];
   for (const sel of sels) {
     const el = document.querySelector(sel);
-    const t = clean(el ? el.textContent : '');
+    const t = clean(el ? (el.getAttribute('title') || el.textContent) : '');
     if (t.length >= 3 && t.length <= 120 && !ignoreRe.test(t)) return t;
   }
   if (document.title) {
@@ -481,6 +483,20 @@ function ensurePostsTabSelectedOnly() {
   return { switchedToPosts: false };
 }
 
+function bounceTeamsSharedTab() {
+  const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"]')) {
+    const txt = norm(tabEl.textContent || tabEl.getAttribute('aria-label') || '');
+    if (txt === 'posts' || txt === 'المنشورات' || /^posts\b/.test(txt)) {
+      const rect = tabEl.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      tabEl.click();
+      return { bouncedToPosts: true };
+    }
+  }
+  return { bouncedToPosts: false };
+}
+
 function ensureSharedTabOpen(forceClick = false) {
   const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
   for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"], button, a')) {
@@ -511,7 +527,7 @@ function ensureSharedTabOpen(forceClick = false) {
   return { switched: false, alreadyOpen: false };
 }
 
-async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFallback = false) {
+async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFallback = false, otherCourseNames = []) {
   const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const safeDecode = (s) => { try { return decodeURIComponent(String(s || '')); } catch { return String(s || ''); } };
   const isSpHost = (h) => /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(String(h || ''));
@@ -529,6 +545,9 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
   };
   const host = location.hostname.toLowerCase();
   const isSp = isSpHost(host) || isOneDriveHost(host);
+  if (isSp && typeof window !== 'undefined' && window.innerWidth === 0 && window.innerHeight === 0) {
+    return { skippedHidden: true, usedRest: false, files: [], folders: [] };
+  }
   const fileExtRe = /\.(pdf|docx?|pptx?|ppsx|xlsx?|csv|zip|rar|7z|tar|gz|bz2|mp4|mkv|mov|avi|webm|mp3|m4a|wav|png|jpe?g|webp|gif|bmp|heic|svg|txt|md|rtf|odt|ods|json|xml|sql|java|py|cpp|c|h|cs|ts|tsx|jsx|ipynb|html|js|m|mat|r|rmd|pbix|apk|exe|iso)$/i;
   const ignoreRowRe = /^(name|modified|modified by|file size|type|add column|all documents|in messages|in channels|add view|share|copy link|documents|microsoft teams|الاسم|تاريخ التعديل|تم التعديل بواسطة)$/i;
   const cleanBidi = (s) => String(s || '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim();
@@ -657,7 +676,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
   };
   const hasArabic = (s) => /[\u0600-\u06ff]/.test(String(s || ''));
   const hasLatin = (s) => /[a-zA-Z]/.test(String(s || ''));
-  const courseMatchesSp = (targetName, spTitle, spPath, isUnseenSite = false, allowUnseen = false) => {
+  const courseMatchesStrict = (targetName, spTitle, spPath, isUnseenSite = false) => {
     if (!targetName) return true;
     const cleanPath = String(spPath || '').replace(/^\/(?:sites|teams)\//i, '');
     const tSlug = String(targetName).toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, '');
@@ -666,7 +685,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
     if (tSlug && ((pSlug && (tSlug.includes(pSlug) || pSlug.includes(tSlug))) || (wSlug && (tSlug.includes(wSlug) || wSlug.includes(tSlug))))) return true;
     const tToks = sigTokens(targetName);
     const sToks = new Set([...sigTokens(spTitle), ...sigTokens(cleanPath)]);
-    if (!tToks.size || !sToks.size) return true;
+    if (!tToks.size || !sToks.size) return false;
     for (const tk of tToks) {
       if (sToks.has(tk)) return true;
       if (tk.length >= 4 && ((pSlug && pSlug.includes(tk)) || (wSlug && wSlug.includes(tk)))) return true;
@@ -678,8 +697,18 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
       const spCombined = String(spTitle || '') + ' ' + cleanPath;
       const isCrossScript = (hasArabic(targetName) && !hasArabic(spCombined) && hasLatin(spCombined))
         || (hasLatin(targetName) && !hasLatin(spCombined) && hasArabic(spCombined));
-      if (isCrossScript || allowUnseen) return true;
+      if (isCrossScript) return true;
     }
+    return false;
+  };
+  const courseMatchesSp = (targetName, spTitle, spPath, isUnseenSite = false, allowUnseen = false) => {
+    if (!targetName) return true;
+    if (courseMatchesStrict(targetName, spTitle, spPath, isUnseenSite)) return true;
+    const cleanPath = String(spPath || '').replace(/^\/(?:sites|teams)\//i, '');
+    const tToks = sigTokens(targetName);
+    const sToks = new Set([...sigTokens(spTitle), ...sigTokens(cleanPath)]);
+    if (!tToks.size || !sToks.size) return true;
+    if (isUnseenSite && allowUnseen) return true;
     return false;
   };
 
@@ -748,6 +777,22 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
       const isAlreadySeen = Boolean(siteUrl && skipList.includes(siteUrl.toLowerCase()));
       if (isAlreadySeen) {
         return { skippedStale: true, siteUrl, activeCourse: webTitle, usedRest: false, files: [], folders: [] };
+      }
+      const matchesTargetStrict = courseFallback ? courseMatchesStrict(courseFallback, webTitle, sitePath, !isAlreadySeen) : true;
+      const matchedOtherCourse = (courseFallback && !matchesTargetStrict && Array.isArray(otherCourseNames))
+        ? (otherCourseNames.find((oc) => oc && oc.toLowerCase() !== courseFallback.toLowerCase() && courseMatchesStrict(oc, webTitle, sitePath, true)) || '')
+        : '';
+      if (matchedOtherCourse) {
+        return {
+          skippedStale: true,
+          staleOtherCourse: matchedOtherCourse,
+          mismatchInfo: { siteUrl, webTitle, sitePath, staleOtherCourse: matchedOtherCourse },
+          siteUrl,
+          activeCourse: webTitle,
+          usedRest: false,
+          files: [],
+          folders: [],
+        };
       }
       if (courseFallback && (webTitle || sitePath) && !courseMatchesSp(courseFallback, webTitle, sitePath, !isAlreadySeen, Boolean(allowUnseenFallback))) {
         return { skippedMismatch: true, mismatchInfo: { siteUrl, webTitle, sitePath }, siteUrl, activeCourse: webTitle, usedRest: false, files: [], folders: [] };

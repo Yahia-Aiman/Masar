@@ -1197,17 +1197,35 @@ const SweepRunner = {
     return true;
   },
 
-  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = [], allowUnseenFallback = false) {
-    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || [], Boolean(allowUnseenFallback)] });
+  async getKnownCourseNames() {
+    try {
+      const st = await chrome.storage.local.get(['confirmedCourses', 'catalogCourses', 'excludedCourses']);
+      const all = [
+        ...(Array.isArray(st.confirmedCourses) ? st.confirmedCourses : []),
+        ...(Array.isArray(st.catalogCourses) ? st.catalogCourses : []),
+        ...(Array.isArray(st.excludedCourses) ? st.excludedCourses : []),
+      ];
+      return Array.from(new Set(all.map((c) => String(c || '').trim()).filter((c) => c.length >= 3)));
+    } catch {
+      return [];
+    }
+  },
+
+  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = [], allowUnseenFallback = false, otherCourseNames = []) {
+    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || [], Boolean(allowUnseenFallback), Array.isArray(otherCourseNames) ? otherCourseNames : []] });
     const files = [], folders = new Set(), folderItemsMap = new Map(), discoveredFoldersMap = new Map();
     const seenFileKeys = new Set();
     let usedRest = false, hasClassMaterialsRest = false, activeCourse = courseFallback || '', channelUrl = '', siteUrl = '', sharePointFrameId = null;
     let circuitBroken = false, circuitStatus = 0, breadcrumbPath = [], rowSignature = '';
-    let skippedMismatchInfo = null, skippedStaleCount = 0;
+    let skippedMismatchInfo = null, skippedStaleCount = 0, staleOtherCourse = '';
     for (const fr of frameResults || []) {
       const r = fr && fr.result;
-      if (!r) continue;
-      if (r.skippedStale) { skippedStaleCount++; continue; }
+      if (!r || r.skippedHidden) continue;
+      if (r.skippedStale) {
+        skippedStaleCount++;
+        if (r.staleOtherCourse && !staleOtherCourse) staleOtherCourse = r.staleOtherCourse;
+        continue;
+      }
       if (r.skippedMismatch) {
         if (!skippedMismatchInfo && r.mismatchInfo) skippedMismatchInfo = r.mismatchInfo;
         continue;
@@ -1284,6 +1302,7 @@ const SweepRunner = {
       discoveredFolders: Array.from(discoveredFoldersMap.values()),
       skippedMismatchInfo,
       skippedStaleCount,
+      staleOtherCourse,
     };
   },
 
@@ -1418,24 +1437,31 @@ const SweepRunner = {
   },
 
   async collectSharedForCourse(tabId, courseName, progressLabel, basePct, skipSiteUrls = []) {
+    const knownAll = await this.getKnownCourseNames();
+    const otherCourseNames = knownAll.filter((c) => !courseName || c.toLowerCase() !== courseName.toLowerCase());
     let openRes = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
     if ((openRes || []).some((r) => r && r.result && r.result.switchedToGeneral)) {
       await sleep(1500);
       await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
     }
-    let base = { usedRest: false, circuitBroken: false, circuitStatus: 0, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', breadcrumbPath: [], rowSignature: '', files: [], folders: [], skippedMismatchInfo: null, skippedStaleCount: 0 };
+    let base = { usedRest: false, circuitBroken: false, circuitStatus: 0, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', breadcrumbPath: [], rowSignature: '', files: [], folders: [], skippedMismatchInfo: null, skippedStaleCount: 0, staleOtherCourse: '' };
 
     for (let attempt = 0; attempt < 13; attempt++) {
       if (this.stopRequested || TeamsSafetyBreaker.isTripped()) break;
       await sleep(1000);
-      if ((attempt === 3 || attempt === 6 || attempt === 9) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
+      if ((attempt === 2 || attempt === 6) && base.skippedStaleCount > 0 && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
+        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: bounceTeamsSharedTab });
+        await sleep(1300);
+        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
+        await sleep(1200);
+      } else if ((attempt === 3 || attempt === 6 || attempt === 9) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
         const retryOpen = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
         if ((retryOpen || []).some((r) => r && r.result && r.result.switchedToGeneral)) {
           await sleep(1400);
           await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
         }
       }
-      base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls, attempt >= 3);
+      base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls, attempt >= 3, otherCourseNames);
       if (base.circuitBroken) break;
       if (base.usedRest && (base.files.length > 0 || attempt >= 2)) break;
       if (!base.usedRest && (base.files.length > 0 || base.folders.length > 0) && attempt >= 2) break;
@@ -1532,9 +1558,11 @@ const SweepRunner = {
       }
     }
     const skipReason = (!allFiles.length && !allFolders.size)
-      ? (base.skippedMismatchInfo
-        ? ('عدم تطابق اسم موقع SharePoint: ' + (base.skippedMismatchInfo.webTitle || base.skippedMismatchInfo.sitePath || base.skippedMismatchInfo.siteUrl))
-        : (base.skippedStaleCount ? 'إطار SharePoint قديم من مادة سابقة' : 'لم يتم فتح تبويب Shared أو المجلد فارغ'))
+      ? (base.staleOtherCourse
+        ? ('إطار Teams عالق على ملفات مادة أخرى («' + base.staleOtherCourse + '») — اضغط F5 لتحديث صفحة Teams داخل هذه المادة ثم أعد المحاولة')
+        : (base.skippedMismatchInfo
+          ? ('عدم تطابق اسم موقع SharePoint: ' + (base.skippedMismatchInfo.webTitle || base.skippedMismatchInfo.sitePath || base.skippedMismatchInfo.siteUrl))
+          : (base.skippedStaleCount ? 'إطار SharePoint قديم من مادة سابقة — اضغط F5 في Teams ثم أعد المحاولة' : 'لم يتم فتح تبويب Shared أو المجلد فارغ')))
       : '';
     return {
       circuitBroken: false,
@@ -1768,7 +1796,12 @@ const SweepRunner = {
           });
         } else if (kind === 'scan_shared_open') {
           await this.updateState({ pct: 18, label: 'فتح تبويب Shared وقراءة كل المجلدات الفرعية بإيقاع بشري آمن...' });
-          const shared = await this.collectSharedForCourse(tabId, '', 'سحب ملفات القناة الحالية', 35, []);
+          let visibleCourse = '';
+          try {
+            const hdrRes = await chrome.scripting.executeScript({ target: { tabId }, func: getVisibleTeamsChannelHeader });
+            visibleCourse = (hdrRes && hdrRes[0] && hdrRes[0].result) || '';
+          } catch {}
+          const shared = await this.collectSharedForCourse(tabId, visibleCourse, 'سحب ملفات القناة الحالية', 35, []);
           const cname = shared.activeCourse || 'SharePoint';
           if (shared.circuitBroken || TeamsSafetyBreaker.isTripped()) {
             await this.updateState({
@@ -1801,7 +1834,9 @@ const SweepRunner = {
             await this.updateState({
               running: false,
               pct: 0,
-              statusText: 'لم يتم العثور على ملفات داخل Shared لهذه القناة.\n• تأكد أن تبويب Shared مفتوح وظاهر فيه قائمة الملفات.\n• لو تستخدم Brave وتظهر أيقونة Shields مفعّلة على SharePoint أو Teams، جرّب إيقافها للموقع ثم أعد المحاولة.',
+              statusText: shared.skipReason
+                ? ('تعذر سحب ملفات «' + cname + '»:\n• ' + shared.skipReason)
+                : 'لم يتم العثور على ملفات داخل Shared لهذه القناة.\n• تأكد أن تبويب Shared مفتوح وظاهر فيه قائمة الملفات.\n• لو تستخدم Brave وتظهر أيقونة Shields مفعّلة على SharePoint أو Teams، جرّب إيقافها للموقع ثم أعد المحاولة.',
               statusKind: 'err',
             });
           } else {
@@ -1850,7 +1885,12 @@ const SweepRunner = {
           }
         } else if (kind === 'publish_catalog_open') {
           await this.updateState({ pct: 25, label: 'قراءة المحاضرات والـ PDF من القناة الحالية...' });
-          const shared = await this.collectSharedForCourse(tabId, '', 'نشر للكتالوج', 55);
+          let visibleCourse = '';
+          try {
+            const hdrRes = await chrome.scripting.executeScript({ target: { tabId }, func: getVisibleTeamsChannelHeader });
+            visibleCourse = (hdrRes && hdrRes[0] && hdrRes[0].result) || '';
+          } catch {}
+          const shared = await this.collectSharedForCourse(tabId, visibleCourse, 'نشر للكتالوج', 55);
           const cname = shared.activeCourse || 'مادة Teams';
           if (shared.circuitBroken || TeamsSafetyBreaker.isTripped()) {
             await this.updateState({
