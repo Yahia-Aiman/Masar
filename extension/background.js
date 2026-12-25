@@ -1197,15 +1197,21 @@ const SweepRunner = {
     return true;
   },
 
-  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = []) {
-    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || []] });
+  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = [], allowUnseenFallback = false) {
+    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || [], Boolean(allowUnseenFallback)] });
     const files = [], folders = new Set(), folderItemsMap = new Map(), discoveredFoldersMap = new Map();
     const seenFileKeys = new Set();
     let usedRest = false, hasClassMaterialsRest = false, activeCourse = courseFallback || '', channelUrl = '', siteUrl = '', sharePointFrameId = null;
     let circuitBroken = false, circuitStatus = 0, breadcrumbPath = [], rowSignature = '';
+    let skippedMismatchInfo = null, skippedStaleCount = 0;
     for (const fr of frameResults || []) {
       const r = fr && fr.result;
-      if (!r || r.skippedStale || r.skippedMismatch) continue;
+      if (!r) continue;
+      if (r.skippedStale) { skippedStaleCount++; continue; }
+      if (r.skippedMismatch) {
+        if (!skippedMismatchInfo && r.mismatchInfo) skippedMismatchInfo = r.mismatchInfo;
+        continue;
+      }
       if (r.circuitBroken) {
         circuitBroken = true;
         circuitStatus = Number(r.status || 401);
@@ -1276,6 +1282,8 @@ const SweepRunner = {
       folders: Array.from(folders),
       folderItems: Array.from(folderItemsMap.values()),
       discoveredFolders: Array.from(discoveredFoldersMap.values()),
+      skippedMismatchInfo,
+      skippedStaleCount,
     };
   },
 
@@ -1410,16 +1418,24 @@ const SweepRunner = {
   },
 
   async collectSharedForCourse(tabId, courseName, progressLabel, basePct, skipSiteUrls = []) {
-    await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
-    let base = { usedRest: false, circuitBroken: false, circuitStatus: 0, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', breadcrumbPath: [], rowSignature: '', files: [], folders: [] };
+    let openRes = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
+    if ((openRes || []).some((r) => r && r.result && r.result.switchedToGeneral)) {
+      await sleep(1500);
+      await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
+    }
+    let base = { usedRest: false, circuitBroken: false, circuitStatus: 0, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', breadcrumbPath: [], rowSignature: '', files: [], folders: [], skippedMismatchInfo: null, skippedStaleCount: 0 };
 
-    for (let attempt = 0; attempt < 11; attempt++) {
+    for (let attempt = 0; attempt < 13; attempt++) {
       if (this.stopRequested || TeamsSafetyBreaker.isTripped()) break;
       await sleep(1000);
-      if ((attempt === 3 || attempt === 6) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
-        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
+      if ((attempt === 3 || attempt === 6 || attempt === 9) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
+        const retryOpen = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
+        if ((retryOpen || []).some((r) => r && r.result && r.result.switchedToGeneral)) {
+          await sleep(1400);
+          await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
+        }
       }
-      base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls);
+      base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls, attempt >= 3);
       if (base.circuitBroken) break;
       if (base.usedRest && (base.files.length > 0 || attempt >= 2)) break;
       if (!base.usedRest && (base.files.length > 0 || base.folders.length > 0) && attempt >= 2) break;
@@ -1515,6 +1531,11 @@ const SweepRunner = {
         };
       }
     }
+    const skipReason = (!allFiles.length && !allFolders.size)
+      ? (base.skippedMismatchInfo
+        ? ('عدم تطابق اسم موقع SharePoint: ' + (base.skippedMismatchInfo.webTitle || base.skippedMismatchInfo.sitePath || base.skippedMismatchInfo.siteUrl))
+        : (base.skippedStaleCount ? 'إطار SharePoint قديم من مادة سابقة' : 'لم يتم فتح تبويب Shared أو المجلد فارغ'))
+      : '';
     return {
       circuitBroken: false,
       circuitStatus: 0,
@@ -1525,6 +1546,7 @@ const SweepRunner = {
       files: allFiles,
       folders: Array.from(allFolders),
       folderEntries: Array.from(allFolderEntries.values()),
+      skipReason,
     };
   },
 
@@ -1655,7 +1677,7 @@ const SweepRunner = {
         if (fres.ok) perCourseLog.push('• ' + cname + ': تم مزامنة ' + shared.folderEntries.length + ' مجلد (بدون ملفات)');
         else { errs.push(fres.error); perCourseLog.push('✗ ' + cname + ': ' + fres.error); }
       } else {
-        perCourseLog.push('• ' + cname + ': لم تُرصد ملفات جديدة في Shared');
+        perCourseLog.push('• ' + cname + ': لم تُرصد ملفات في Shared' + (shared.skipReason ? (' (' + shared.skipReason + ')') : ''));
       }
     }
     return {

@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.22';
+const APP_BUILD = '2026.12.25.23';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   return /^https?:\/\//i.test(s) ? s : '';

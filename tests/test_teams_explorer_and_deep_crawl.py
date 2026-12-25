@@ -61,6 +61,16 @@ class TestExtensionDeepCrawlAndSafety(unittest.TestCase):
         self.assertIn("sharedFolders:", bg)
         self.assertIn("scrollHost", scanners)
         self.assertIn("const rows = document.querySelectorAll('[role=\"row\"]", scanners)
+        # v4.5 multi-course sweep hardening
+        self.assertIn("switchedToGeneral", scanners)
+        self.assertIn("switchedToGeneral", bg)
+        self.assertIn("allowUnseenFallback", scanners)
+        self.assertIn("allowUnseenFallback", bg)
+        self.assertIn("skipReason", bg)
+        self.assertIn("stripEllipsis", scanners)
+        self.assertIn("isSystemLib", scanners)
+        self.assertNotIn("anyFileExtRe", scanners)
+        self.assertIn("isSafeSpRelPath", scanners)
         # ignoreRowRe must NOT skip the 'General' folder row inside Documents
         import re as _re
         m_ign = _re.search(r"const ignoreRowRe = /(.+)/i;", scanners)
@@ -140,6 +150,33 @@ class TestBackendNestedFolderAndSourceSchema(unittest.TestCase):
         m_task = next(t for t in merged["tasks"] if t["id"] == "tsk_deep_1")
         self.assertEqual(m_task["folderPath"], ["General", "Class Materials", "Lectures _ Dr Ahmed Tayel"])
         self.assertEqual(m_task["source"], "teams")
+
+    def test_firebase_sync_unions_teams_folders_even_if_cloud_newer(self):
+        local_db = srv.default_db()
+        local_db["courses"].append({
+            "id": "crs_la_tf",
+            "semesterId": "sem_current",
+            "name": "ANU-Linear Algebra",
+            "teamsFolders": [
+                {"folder": "General / Recordings", "path": ["General", "Recordings"], "modifiedAt": "2026-12-06", "modifiedBy": "SharePoint App"},
+            ],
+            "updatedAt": "2026-12-25T00:00:00Z",
+        })
+        cloud_snap = {
+            "settings": {"updatedAt": "2026-12-25T01:00:00Z"},
+            "courses": [{
+                "id": "crs_la_tf",
+                "semesterId": "sem_current",
+                "name": "ANU-Linear Algebra",
+                "updatedAt": "2026-12-25T01:00:00Z",
+            }],
+            "tasks": [],
+        }
+        merged, _pulled, need_push = fsync.merge_cloud_into_local(local_db, cloud_snap)
+        mc = next(c for c in merged["courses"] if c["id"] == "crs_la_tf")
+        self.assertEqual(len(mc.get("teamsFolders") or []), 1)
+        self.assertEqual(mc["teamsFolders"][0]["folder"], "General / Recordings")
+        self.assertTrue(need_push)
 
 
 class TestIngestDeepFolderAndUpgrade(_IsolatedServerMixin, unittest.TestCase):
@@ -448,6 +485,8 @@ const htmlAssign = E.renderTeamsExplorer({
 });
 assert.ok(htmlAssign.includes('Linear_Algebra_Assignment_ANU.pdf'));
 assert.ok(!htmlAssign.includes('The message has an attachment.'));
+assert.ok(htmlAssign.includes('title="LA"'), 'Course rail button missing full title attribute');
+assert.ok(htmlAssign.includes('dir="auto"'), 'Course name missing dir=auto');
 
 console.log('EXPLORER_VM_OK');
 """

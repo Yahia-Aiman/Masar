@@ -848,6 +848,10 @@ $('diagBtn').addEventListener('click', async () => {
         if (!r || !(r.activeCourse || r.courses?.length || r.items?.length)) continue;
         lines.push('المادة/الجروب: ' + (r.activeCourse || 'لم تُكتشف') + ' · مواد: ' + (r.courses?.length || 0) + ' · منشورات: ' + (r.items?.length || 0));
       }
+      for (const fr of await chrome.scripting.executeScript({ target, func: () => ({ spHost: location.hostname, hasSpCtx: Boolean(window._spPageContextInfo), spTitle: (window._spPageContextInfo && window._spPageContextInfo.webTitle) || '', spPath: (window._spPageContextInfo && window._spPageContextInfo.webServerRelativeUrl) || '' }) })) {
+        const s = fr.result;
+        if (s && /sharepoint/i.test(s.spHost || '')) lines.push('SharePoint: ' + s.spHost + ' · title=' + s.spTitle + ' · path=' + s.spPath);
+      }
     } catch (e) {
       lines.push('تعذر فحص الصفحة: ' + e.message);
     }

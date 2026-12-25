@@ -22,6 +22,7 @@ from pathlib import Path
 
 import catalog_engine
 import grades_engine
+import sync_engine
 
 SECURE_TOKEN_URL = "https://securetoken.googleapis.com/v1/token"
 FIRESTORE_BASE = "https://firestore.googleapis.com/v1"
@@ -598,6 +599,59 @@ def _merge_collection_by_id(local_list: list, cloud_list: list, deleted_ids: dic
     return merged, pulled, local_newer
 
 
+def _merge_course_teams_folders(local_tfs, cloud_tfs) -> tuple:
+    """Unions teamsFolders lists by normalized lowercase path so cloud sync never wipes them."""
+    merged = {}
+    order = []
+    iso_re = re.compile(r"^\d{4}-\d{2}-\d{2}")
+    def _ingest_list(src_list, is_cloud: bool):
+        nonlocal pulled, local_newer
+        if not isinstance(src_list, list):
+            return
+        for tf in src_list[:200]:
+            if not isinstance(tf, dict):
+                continue
+            raw_path = tf.get("path") if isinstance(tf.get("path"), list) else tf.get("folderPath")
+            tf_str, tf_path = sync_engine.normalize_folder_path(str(tf.get("folder") or ""), raw_path)
+            if not tf_path:
+                continue
+            if tf_path[0].lower() in ("class materials", "مواد الفئة"):
+                tf_path = ["General", *tf_path][:8]
+                tf_str = " / ".join(tf_path)[:300]
+            key = "/".join(tf_path).lower()
+            mod_at = str(tf.get("modifiedAt") or "").strip()[:80]
+            mod_by = str(tf.get("modifiedBy") or "").strip()[:120]
+            if key not in merged:
+                if len(order) >= 200:
+                    continue
+                order.append(key)
+                merged[key] = {"folder": tf_str, "path": tf_path, "modifiedAt": mod_at, "modifiedBy": mod_by}
+                if is_cloud:
+                    pulled = True
+                else:
+                    local_newer = True
+            else:
+                ex = merged[key]
+                ex_at = str(ex.get("modifiedAt") or "")
+                if mod_at and mod_at != ex_at and (not ex_at or (bool(iso_re.match(mod_at)) and not bool(iso_re.match(ex_at)))):
+                    ex["modifiedAt"] = mod_at
+                    if is_cloud:
+                        pulled = True
+                    else:
+                        local_newer = True
+                if mod_by and not ex.get("modifiedBy"):
+                    ex["modifiedBy"] = mod_by
+                    if is_cloud:
+                        pulled = True
+                    else:
+                        local_newer = True
+    pulled = False
+    local_newer = False
+    _ingest_list(local_tfs, False)
+    _ingest_list(cloud_tfs, True)
+    return [merged[k] for k in order], pulled, local_newer
+
+
 def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     """
     Bidirectionally merges cloud_snap into local_db (in memory, returns new merged db).
@@ -619,6 +673,20 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
 
     sems, p1, n1 = _merge_collection_by_id(local_db.get("semesters") or [], cloud_snap.get("semesters") or [], merged_del)
     courses, p2, n2 = _merge_collection_by_id(local_db.get("courses") or [], cloud_snap.get("courses") or [], merged_del)
+    loc_c_map = {str(c.get("id")): c for c in (local_db.get("courses") or []) if isinstance(c, dict) and c.get("id")}
+    cld_c_map = {str(c.get("id")): c for c in (cloud_snap.get("courses") or []) if isinstance(c, dict) and c.get("id")}
+    for c_obj in courses:
+        cid_k = str(c_obj.get("id") or "")
+        ltfs = (loc_c_map.get(cid_k) or {}).get("teamsFolders")
+        ctfs = (cld_c_map.get(cid_k) or {}).get("teamsFolders")
+        if (isinstance(ltfs, list) and ltfs) or (isinstance(ctfs, list) and ctfs):
+            merged_tfs, tf_p, tf_n = _merge_course_teams_folders(ltfs, ctfs)
+            old_tfs = c_obj.get("teamsFolders") if isinstance(c_obj.get("teamsFolders"), list) else []
+            c_obj["teamsFolders"] = merged_tfs
+            if tf_p and merged_tfs != old_tfs and not (isinstance(ctfs, list) and merged_tfs == ctfs):
+                p2 += 1
+            if tf_n and merged_tfs != (ctfs if isinstance(ctfs, list) else []):
+                n2 = True
     tasks, p3, n3 = _merge_collection_by_id(local_db.get("tasks") or [], cloud_snap.get("tasks") or [], merged_del)
     course_grades, p4, n4 = _merge_collection_by_id(local_db.get("courseGrades") or [], cloud_snap.get("courseGrades") or [], merged_del)
     wa_chats, p5, n5 = _merge_whatsapp_chats(local_db.get("whatsappChats") or {}, cloud_snap.get("whatsappChats") or {})

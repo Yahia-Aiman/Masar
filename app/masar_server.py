@@ -2971,6 +2971,8 @@ def ingest_synced_payload(payload: dict) -> dict:
                     if clean_mod_by and not ex.get("modifiedBy"):
                         ex["modifiedBy"] = clean_mod_by
                         ch = True
+                    if ch:
+                        course_obj["updatedAt"] = now
                     return ch
             if len(tfs) >= 200:
                 return False
@@ -2980,6 +2982,7 @@ def ingest_synced_payload(payload: dict) -> dict:
                 "modifiedAt": clean_mod_at,
                 "modifiedBy": clean_mod_by,
             })
+            course_obj["updatedAt"] = now
             return True
 
         teams_folders_changed = False

@@ -475,9 +475,9 @@
       courseEntries.map((ce) => {
         const isOn = ce.id === activeCourseId;
         return '<button type="button" class="te-course-btn' + (isOn ? ' active' : '') +
-          '" data-act="teamsCourse" data-v="' + esc(ce.id) + '" aria-pressed="' + isOn + '">' +
+          '" data-act="teamsCourse" data-v="' + esc(ce.id) + '" title="' + esc(ce.name) + '" aria-pressed="' + isOn + '">' +
           '<span class="te-course-dot" style="background:' + esc(safeHexColor(ce.color)) + '"></span>' +
-          '<span class="te-course-name"><bdi>' + esc(ce.name) + '</bdi></span>' +
+          '<span class="te-course-name" dir="auto"><bdi>' + esc(ce.name) + '</bdi></span>' +
           '<span class="te-course-cnt">' + (Number(ce.count) || 0) + '</span>' +
           '</button>';
       }).join('') +

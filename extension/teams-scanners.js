@@ -266,15 +266,31 @@ function clickCourseInTeams(targetCourseName) {
     'nav [role="treeitem"] [dir="auto"]',
     'aside [role="treeitem"] [dir="auto"]',
   ];
+  const stripEllipsis = (s) => norm(String(s || '').replace(/(\.\.\.|…)+$/g, ''));
+  const cStop = new Set(['fall', 'spring', 'summer', 'winter', '2024', '2025', '2026', '2027', '24', '25', '26', '27', 'anu', 'fcds', 'intro', 'introduction', 'to', 'and', 'of', 'the', 'in', 'for', 'level', 'course']);
+  const cToks = (s) => stripEllipsis(s).split(/[^a-z0-9\u0600-\u06ff]+/).filter((t) => t.length >= 3 && !cStop.has(t));
+  const targetClean = stripEllipsis(targetCourseName);
+  const targetToks = cToks(targetCourseName);
   const leafCandidates = Array.from(document.querySelectorAll(navScopeSelectors.join(',')));
   for (const el of leafCandidates) {
-    if (!el || el.children.length > 2) continue;
+    if (!el) continue;
+    const isCard = Boolean(el.matches && el.matches('[data-tid*="team-card"], [data-tid*="class-card"]'));
+    if (!isCard && el.children.length > 3) continue;
     if (el.closest('[data-tid*="channel-header"], [data-tid="message-pane-list-viewport"], [role="main"] article')) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) continue;
-    const txt = norm(el.getAttribute('title') || el.getAttribute('aria-label') || el.textContent);
+    const rawTxt = el.getAttribute('title') || el.getAttribute('aria-label') || el.textContent;
+    const txt = stripEllipsis(rawTxt);
     if (!txt) continue;
-    if (txt === target || (txt.includes(target) && txt.length <= target.length + 14) || (target.includes(txt) && txt.length >= 6 && txt.length >= target.length * 0.65)) {
+    const elToks = cToks(rawTxt);
+    const tokMatches = targetToks.length > 0 && elToks.length > 0 && (
+      (targetToks.length === 1 && elToks.includes(targetToks[0]))
+      || targetToks.filter((tk) => elToks.includes(tk)).length >= Math.min(2, targetToks.length)
+    );
+    const directMatch = txt === targetClean
+      || (txt.includes(targetClean) && txt.length <= targetClean.length + 18)
+      || (targetClean.includes(txt) && txt.length >= 5 && txt.length >= targetClean.length * 0.45);
+    if (directMatch || (tokMatches && txt.length <= 120)) {
       const treeItem = el.closest('[role="treeitem"]');
       if (treeItem && treeItem.getAttribute('aria-level') === '1') {
         treeItem.scrollIntoView({ block: 'center', behavior: 'instant' });
@@ -426,10 +442,27 @@ function ensurePostsStreamOpen(targetCourseName) {
       if (item.getAttribute('aria-level') === '1') break;
     }
   }
+  let hasChannelTabs = false;
   for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"], button, a')) {
     const txt = norm(tabEl.textContent);
-    if (txt === 'posts' || txt === 'المنشورات') {
-      if (tabEl.getAttribute('aria-selected') !== 'true') { tabEl.click(); return { switchedToPosts: true }; }
+    if (txt === 'posts' || txt === 'المنشورات' || txt === 'shared' || txt === 'files' || txt === 'المشتركة' || txt === 'الملفات') {
+      hasChannelTabs = true;
+      if (txt === 'posts' || txt === 'المنشورات') {
+        if (tabEl.getAttribute('aria-selected') !== 'true') { tabEl.click(); return { switchedToPosts: true }; }
+      }
+    }
+  }
+  if (!foundTeam && !hasChannelTabs) {
+    for (const el of document.querySelectorAll('[role="treeitem"], nav a, nav button, aside a, aside button, [data-tid*="channel-list"] [role="button"], [data-tid*="channel-list"] a')) {
+      if (el.closest('[data-automationid*="breadcrumb" i], [role="row"], [role="tablist"], [role="main"]')) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      const t = norm(el.textContent);
+      if (t === 'general' || t === 'عامة') {
+        el.scrollIntoView({ block: 'center', behavior: 'instant' });
+        el.click();
+        return { switchedToPosts: true, clickedGeneralFallback: true };
+      }
     }
   }
   return { switchedToPosts: false };
@@ -463,10 +496,22 @@ function ensureSharedTabOpen(forceClick = false) {
       return { switched: false, alreadyOpen: true };
     }
   }
+  // Single-team sidebar (teams.cloud.microsoft): course may open on Home page/Classwork where Shared tab is hidden until General is clicked
+  for (const el of document.querySelectorAll('[role="treeitem"], nav a, nav button, aside a, aside button, [data-tid*="channel-list"] [role="button"], [data-tid*="channel-list"] a')) {
+    if (el.closest('[data-automationid*="breadcrumb" i], [role="row"], [role="tablist"], [role="main"]')) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) continue;
+    const t = norm(el.textContent);
+    if (t === 'general' || t === 'عامة') {
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      el.click();
+      return { switched: false, switchedToGeneral: true, alreadyOpen: false };
+    }
+  }
   return { switched: false, alreadyOpen: false };
 }
 
-async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
+async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFallback = false) {
   const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const safeDecode = (s) => { try { return decodeURIComponent(String(s || '')); } catch { return String(s || ''); } };
   const isSpHost = (h) => /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(String(h || ''));
@@ -560,6 +605,8 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
       parseSpCandidate(v);
     }
 
+    const skipUrlSet = new Set((Array.isArray(skipSiteUrls) ? skipSiteUrls : []).map((s) => String(s || '').toLowerCase().replace(/\/+$/, '')));
+    const isSkippedSite = (u) => skipUrlSet.has(String(u || '').toLowerCase().replace(/\/+$/, ''));
     if (!siteUrl && typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
       try {
         const resEntries = performance.getEntriesByType('resource') || [];
@@ -569,8 +616,10 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
           const name = String((resEntries[i] && resEntries[i].name) || '');
           const mr = name.match(spResRe);
           if (!mr) continue;
+          const candSite = mr[1] + mr[2];
+          if (isSkippedSite(candSite)) continue;
           if (/\/_api\/|\/Shared(?:%20|\s)Documents/i.test(name)) {
-            setSitePair(mr[1] + mr[2], mr[2]);
+            setSitePair(candSite, mr[2]);
             break;
           }
           if (!fallbackMatch) fallbackMatch = mr;
@@ -582,8 +631,14 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
     }
 
     if (!siteUrl) {
-      const el = document.querySelector('a[href*=".sharepoint.com/sites/"], a[href*=".sharepoint.com/teams/"], link[href*=".sharepoint.com/sites/"], link[href*=".sharepoint.com/teams/"]');
-      if (el) parseSpCandidate(el.getAttribute('href') || '');
+      const els = document.querySelectorAll('a[href*=".sharepoint.com/sites/"], a[href*=".sharepoint.com/teams/"], link[href*=".sharepoint.com/sites/"], link[href*=".sharepoint.com/teams/"]');
+      for (const el of els) {
+        const href = el.getAttribute('href') || '';
+        const hm = href.match(/^(https:\/\/(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com\/(?:sites|teams)\/[^/?#]+)/i);
+        if (hm && isSkippedSite(hm[1])) continue;
+        parseSpCandidate(href);
+        if (siteUrl) break;
+      }
     }
 
     let origin = '';
@@ -602,7 +657,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
   };
   const hasArabic = (s) => /[\u0600-\u06ff]/.test(String(s || ''));
   const hasLatin = (s) => /[a-zA-Z]/.test(String(s || ''));
-  const courseMatchesSp = (targetName, spTitle, spPath, isUnseenSite = false) => {
+  const courseMatchesSp = (targetName, spTitle, spPath, isUnseenSite = false, allowUnseen = false) => {
     if (!targetName) return true;
     const cleanPath = String(spPath || '').replace(/^\/(?:sites|teams)\//i, '');
     const tSlug = String(targetName).toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, '');
@@ -612,11 +667,19 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
     const tToks = sigTokens(targetName);
     const sToks = new Set([...sigTokens(spTitle), ...sigTokens(cleanPath)]);
     if (!tToks.size || !sToks.size) return true;
-    for (const tk of tToks) if (sToks.has(tk)) return true;
-    const spCombined = String(spTitle || '') + ' ' + cleanPath;
-    const isCrossScript = (hasArabic(targetName) && !hasArabic(spCombined) && hasLatin(spCombined))
-      || (hasLatin(targetName) && !hasLatin(spCombined) && hasArabic(spCombined));
-    if (isCrossScript && isUnseenSite) return true;
+    for (const tk of tToks) {
+      if (sToks.has(tk)) return true;
+      if (tk.length >= 4 && ((pSlug && pSlug.includes(tk)) || (wSlug && wSlug.includes(tk)))) return true;
+    }
+    if (isUnseenSite) {
+      const ordered = String(targetName).replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().replace(/[^a-z0-9]+/g, ' ').split(/\s+/).filter((t) => t.length >= 2 && !stopWords.has(t));
+      const acr = ordered.map((t) => t[0]).join('');
+      if (acr.length >= 2 && ((pSlug && pSlug.includes(acr)) || sToks.has(acr) || (wSlug && wSlug.startsWith(acr)))) return true;
+      const spCombined = String(spTitle || '') + ' ' + cleanPath;
+      const isCrossScript = (hasArabic(targetName) && !hasArabic(spCombined) && hasLatin(spCombined))
+        || (hasLatin(targetName) && !hasLatin(spCombined) && hasArabic(spCombined));
+      if (isCrossScript || allowUnseen) return true;
+    }
     return false;
   };
 
@@ -686,8 +749,8 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
       if (isAlreadySeen) {
         return { skippedStale: true, siteUrl, activeCourse: webTitle, usedRest: false, files: [], folders: [] };
       }
-      if (courseFallback && (webTitle || sitePath) && !courseMatchesSp(courseFallback, webTitle, sitePath, !isAlreadySeen)) {
-        return { skippedMismatch: true, siteUrl, activeCourse: webTitle, usedRest: false, files: [], folders: [] };
+      if (courseFallback && (webTitle || sitePath) && !courseMatchesSp(courseFallback, webTitle, sitePath, !isAlreadySeen, Boolean(allowUnseenFallback))) {
+        return { skippedMismatch: true, mismatchInfo: { siteUrl, webTitle, sitePath }, siteUrl, activeCourse: webTitle, usedRest: false, files: [], folders: [] };
       }
       if (!results.activeCourse && webTitle) results.activeCourse = webTitle;
 
@@ -870,12 +933,19 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
               const lTitle = cleanBidi(String((lst && lst.Title) || ''));
               const lRoot = (lst && lst.RootFolder && lst.RootFolder.ServerRelativeUrl) ? String(lst.RootFolder.ServerRelativeUrl).replace(/\/+$/, '') : '';
               if (!lRoot) continue;
+              const isSystemLib = /^(documents|shared documents|المستندات|site assets|style library|form templates|site pages|preservation hold library|drop off library|microfeed|content and structure reports)$/i.test(lTitle)
+                || /\/(shared documents|siteassets|style library|formservertemplates|sitepages|preservationholdlibrary)$/i.test(lRoot);
+              if (isSystemLib) continue;
               const isClassMaterials = /^(class materials|مواد الفئة)$/i.test(lTitle) || /\/class materials$/i.test(lRoot);
-              if (!isClassMaterials) continue;
               if (!sitePath || !isSafeSpRelPath(lRoot, sitePath)) continue;
+              if (visitedFolders.has(lRoot.toLowerCase())) continue;
               await new Promise((r) => setTimeout(r, 600 + Math.floor(Math.random() * 400)));
-              const okCm = await fetchSpFolder(lRoot, 'General / Class Materials', 1, lRoot);
-              if (okCm) { cmLibCrawled = true; ok = true; }
+              const targetLabel = isClassMaterials ? 'General / Class Materials' : ('General / ' + (lTitle || lRoot.split('/').pop()));
+              const okCm = await fetchSpFolder(lRoot, targetLabel, 1, lRoot);
+              if (okCm) {
+                if (isClassMaterials) cmLibCrawled = true;
+                ok = true;
+              }
             }
           }
         } catch {}
@@ -971,8 +1041,8 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
     } catch {}
   }
 
-  if (courseFallback && results.activeCourse && !courseMatchesSp(courseFallback, results.activeCourse, '', true)) {
-    return { skippedMismatch: true, siteUrl: results.siteUrl, activeCourse: results.activeCourse, usedRest: false, files: [], folders: [] };
+  if (courseFallback && results.activeCourse && !courseMatchesSp(courseFallback, results.activeCourse, '', true, Boolean(allowUnseenFallback))) {
+    return { skippedMismatch: true, mismatchInfo: { siteUrl: results.siteUrl, webTitle: results.activeCourse, sitePath: '' }, siteUrl: results.siteUrl, activeCourse: results.activeCourse, usedRest: false, files: [], folders: [] };
   }
   const bcNodes = Array.from(document.querySelectorAll('[data-automationid="breadcrumb-item"], [data-automationid*="breadcrumb" i] button, [class*="Breadcrumb"] button, [class*="breadcrumb"] a, nav[aria-label*="breadcrumb" i] button'));
   const bcParts = bcNodes.map((n) => clean(n.textContent)).filter((t) => t && t.length <= 60 && !/^(documents|المستندات)$/i.test(t));
