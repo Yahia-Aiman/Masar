@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.30';
+const APP_BUILD = '2026.12.25.31';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -829,6 +829,16 @@ async function pushStateToCloud() {
   if (!currentUser || !fbDb || !fbModules) return { ok: false, reason: 'غير مسجل الدخول بحساب جوجل' };
   if (!navigator.onLine) return { ok: false, reason: 'أنت أوفلاين حالياً — سيتم الرفع فور عودة الإنترنت' };
   try {
+    try {
+      const diskRaw = JSON.parse(localStorage.getItem(LS_STATE) || 'null');
+      if (diskRaw && typeof diskRaw === 'object') {
+        const diskEnrTs = parseTs(diskRaw.enrolledUpdatedAt || '');
+        const memEnrTs = parseTs(dbState.enrolledUpdatedAt || '');
+        if (diskEnrTs > memEnrTs) {
+          dbState = loadLocalState();
+        }
+      }
+    } catch {}
     updateSyncPill('idle', 'جاري المزامنة...');
     const ref = fbModules.doc(fbDb, 'users', currentUser.uid, 'masar', 'state');
     const cloudSettings = {
@@ -976,10 +986,17 @@ async function pullStudentGradesFromCloud(universityId, { forceServer = true } =
   }
 }
 
+function syncFromLocalStorageAndPush() {
+  dbState = loadLocalState();
+  try { localStorage.setItem(LS_PENDING, '1'); } catch {}
+  render();
+  if (currentUser) scheduleCloudPush();
+}
+
 window.MasarMobileCloud = {
   pullPublicCatalog: pullPublicCatalogFromCloud,
   pullStudentGrades: pullStudentGradesFromCloud,
-  schedulePush: scheduleCloudPush
+  schedulePush: syncFromLocalStorageAndPush
 };
 
 let activePullPromise = null;
@@ -4216,9 +4233,7 @@ function openTaskFromHash() {
 }
 window.addEventListener('hashchange', openTaskFromHash);
 window.addEventListener('masar:catalog-synced', () => {
-  dbState = loadLocalState();
-  render();
-  if (currentUser) scheduleCloudPush();
+  syncFromLocalStorageAndPush();
 });
 
 window.addEventListener('masar:open-courses', () => {
@@ -4257,6 +4272,7 @@ window.MasarPersonalGrades?.bindEvents(() => ({
     }
   },
 }));
+if (!localStorage.getItem(LS_STATE)) saveLocalState(false);
 render();
 void syncAlertsCacheForSW();
 void initFirebase();

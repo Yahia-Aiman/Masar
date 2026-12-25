@@ -260,15 +260,79 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
             self.assertIn('data-act="allDue" data-v="undated"', txt, rel)
             self.assertIn("const datedActive = all.filter((t) => !isDone(t) && taskLocalParts(t).hasDate);", txt, rel)
 
-    def test_pwa_v30_and_catalog_parity(self):
-        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.30")
+    def test_pwa_v31_and_catalog_parity(self):
+        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.31")
         ver = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(ver["build"], "2026.12.25.30")
-        self.assertIn("masar-pwa-v30", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(ver["build"], "2026.12.25.31")
+        self.assertIn("masar-pwa-v31", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
         self.assertEqual(
             (ROOT / "app" / "ui" / "masar-catalog.js").read_bytes(),
             (ROOT / "mobile" / "masar-catalog.js").read_bytes(),
         )
+
+    def test_mobile_enrollment_save_initializes_empty_state_and_avoids_race(self):
+        cat_txt = (ROOT / "mobile" / "masar-catalog.js").read_text(encoding="utf-8")
+        mob_txt = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
+
+        # Mobile saveEnrollmentAndSync must dispatch masar:catalog-synced immediately and skip /api/catalog/enroll + auto PDF caching
+        save_start = cat_txt.index("async function saveEnrollmentAndSync()")
+        save_end = cat_txt.index("function fileToBase64(", save_start)
+        save_body = cat_txt[save_start:save_end]
+        mob_branch = save_body.split("let serverStats = null;", 1)[0]
+        self.assertNotIn("MasarMobileCloud?.schedulePush", mob_branch)
+        self.assertIn("masar:catalog-synced", mob_branch)
+        self.assertNotIn("/api/catalog/enroll", mob_branch)
+        self.assertNotIn("cacheCoursePdfsOffline", mob_branch)
+        self.assertIn("dlg.close()", mob_branch)
+
+        # loadCatalog skips /api/catalog on Mobile
+        load_start = cat_txt.index("async function loadCatalog(forceRemote = false)")
+        load_end = cat_txt.index("function decodeFirestoreValue(", load_start)
+        load_body = cat_txt[load_start:load_end]
+        self.assertIn("if (isMobileApp()) {", load_body)
+        self.assertLess(load_body.index("if (isMobileApp()) {"), load_body.index("fetch('/api/catalog'"))
+
+        # cacheCoursePdfsOffline skips external Drive/SharePoint CORS hosts and uses AbortController timeout
+        cache_start = cat_txt.index("async function cacheCoursePdfsOffline(")
+        cache_end = cat_txt.index("async function saveEnrollmentAndSync()", cache_start)
+        cache_body = cat_txt[cache_start:cache_end]
+        self.assertIn("AbortController", cache_body)
+        self.assertIn("drive\\.google\\.com", cache_body)
+        self.assertIn("sharepoint\\.com", cache_body)
+
+        # mobile-app.js reloads fresh localStorage before scheduling push and guards pushStateToCloud
+        self.assertIn("function syncFromLocalStorageAndPush()", mob_txt)
+        self.assertIn("schedulePush: syncFromLocalStorageAndPush", mob_txt)
+        self.assertIn("window.addEventListener('masar:catalog-synced', () => {\n  syncFromLocalStorageAndPush();\n});", mob_txt)
+        self.assertIn("if (diskEnrTs > memEnrTs) {", mob_txt)
+        self.assertIn("if (!localStorage.getItem(LS_STATE)) saveLocalState(false);", mob_txt)
+
+        # Run mergeCatalogIntoMobileLocalStorage via node starting from empty (null) localStorage
+        fn_start = cat_txt.index("function mergeCatalogIntoMobileLocalStorage(")
+        fn_end = cat_txt.index("async function refreshOfflineFiles()", fn_start)
+        fn_code = cat_txt[fn_start:fn_end]
+        node_script = (
+            "const store = new Map();\n"
+            "const localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) };\n"
+            "const LS_MOBILE_STATE = 'masar.pwa.state.v3';\n"
+            "const isMobileApp = () => true;\n"
+            "const state = { catalog: { version: 5, updatedAt: '2026-12-25T10:00:00Z', courses: [] } };\n"
+            + fn_code +
+            "\nconst courses = [1,2,3,4,5,6].map((n) => ({ id: 'c'+n, code: 'CS'+n, name: 'Course '+n, version: 1, lectures: [], schedule: [] }));\n"
+            "const ids = courses.map((c) => c.id);\n"
+            "const res = mergeCatalogIntoMobileLocalStorage(courses, ids, { explicitEdit: true });\n"
+            "const saved = JSON.parse(store.get(LS_MOBILE_STATE) || 'null');\n"
+            "if (!res.ok) throw new Error('Expected ok=true');\n"
+            "if (!saved || saved.courses.length !== 6) throw new Error('Expected 6 saved courses, got ' + (saved && saved.courses && saved.courses.length));\n"
+            "if (saved.enrolledCourseIds.length !== 6) throw new Error('Expected 6 enrolledCourseIds');\n"
+            "if (!saved.enrolledUpdatedAt) throw new Error('Expected enrolledUpdatedAt');\n"
+            "if (store.get('masar.pwa.pendingPush') !== '1') throw new Error('Expected pendingPush=1');\n"
+            "console.log('OK_6_COURSES');\n"
+        )
+        import subprocess
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("OK_6_COURSES", proc.stdout)
 
 
 class TestB1ChunkedLargeZipAndResumableDrive(_IsolatedServerMixin, unittest.TestCase):

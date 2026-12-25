@@ -543,12 +543,42 @@
 
   // Non-destructive client-side merge into Mobile PWA localStorage state (also removes unenrolled catalog courses/items)
   function mergeCatalogIntoMobileLocalStorage(courses, enrolledIds, opts) {
-    if (!isMobileApp()) return { added: 0, removedCourses: 0, removedItems: 0 };
+    if (!isMobileApp()) return { ok: true, added: 0, removedCourses: 0, removedItems: 0 };
     const explicitEdit = Boolean(opts && opts.explicitEdit);
     const allowRemovals = Boolean(explicitEdit || (opts && opts.reconcileRemovals));
     try {
-      const raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null');
-      if (!raw || typeof raw !== 'object') return { added: 0, removedCourses: 0, removedItems: 0 };
+      let raw = null;
+      try { raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null'); } catch { raw = null; }
+      const initNow = new Date().toISOString();
+      if (!raw || typeof raw !== 'object') {
+        raw = {
+          schemaVersion: 3,
+          updatedAt: initNow,
+          settings: { activeSemesterId: 'sem_current', updatedAt: initNow },
+          semesters: [{ id: 'sem_current', name: 'الفصل الدراسي الحالي', status: 'active', createdAt: initNow, updatedAt: initNow }],
+          courses: [],
+          tasks: [],
+          courseGrades: [],
+          whatsappChats: {},
+          studyNotes: {},
+          catalog: state.catalog && Array.isArray(state.catalog.courses) && state.catalog.courses.length
+            ? state.catalog
+            : { version: 1, updatedAt: initNow, courses: Array.isArray(courses) ? courses : [] },
+          enrolledCourseIds: [],
+          enrolledUpdatedAt: '',
+          deletedIds: {},
+        };
+      }
+      if (!Array.isArray(raw.semesters) || !raw.semesters.length) {
+        raw.semesters = [{ id: 'sem_current', name: 'الفصل الدراسي الحالي', status: 'active', createdAt: initNow, updatedAt: initNow }];
+      }
+      if ((!raw.catalog || !Array.isArray(raw.catalog.courses) || !raw.catalog.courses.length) && Array.isArray(courses) && courses.length) {
+        raw.catalog = {
+          version: Number(state.catalog?.version) || 1,
+          updatedAt: String(state.catalog?.updatedAt || initNow),
+          courses,
+        };
+      }
       raw.courses = Array.isArray(raw.courses) ? raw.courses : [];
       raw.tasks = Array.isArray(raw.tasks) ? raw.tasks : [];
       raw.deletedIds = (raw.deletedIds && typeof raw.deletedIds === 'object') ? raw.deletedIds : {};
@@ -918,10 +948,14 @@
           }
         }
       }
+      raw.updatedAt = now;
       localStorage.setItem(LS_MOBILE_STATE, JSON.stringify(raw));
-      return { added, removedCourses, removedItems };
-    } catch {
-      return { added: 0, removedCourses: 0, removedItems: 0 };
+      if (explicitEdit) {
+        try { localStorage.setItem('masar.pwa.pendingPush', '1'); } catch {}
+      }
+      return { ok: true, added, removedCourses, removedItems };
+    } catch (err) {
+      return { ok: false, error: String(err?.message || err || 'save_failed'), added: 0, removedCourses: 0, removedItems: 0 };
     }
   }
 
@@ -954,6 +988,13 @@
 
     // 2. Fetch fresh catalog from backend when online
     if (!navigator.onLine && !forceRemote) return;
+    if (isMobileApp()) {
+      if (forceRemote && navigator.onLine && window.MasarMobileCloud && typeof window.MasarMobileCloud.pullPublicCatalog === 'function') {
+        try { await window.MasarMobileCloud.pullPublicCatalog({ forceServer: true }); } catch {}
+      }
+      try { await loadMobileFallbackCatalog(IDB); } catch {}
+      return;
+    }
     try {
       const resp = await fetch('/api/catalog', { cache: 'no-cache', headers: apiHeaders() });
       if (!resp.ok) {
@@ -1166,10 +1207,20 @@
         for (const f of lec.files || []) {
           const safeUrl = sanitizeSafeUrl(f.url);
           if (!safeUrl) continue;
+          const isLocalFile = SAFE_LOCAL_FILE_RE.test(safeUrl);
+          if (!isLocalFile) {
+            let host = '';
+            try { host = new URL(safeUrl).hostname.toLowerCase(); } catch { continue; }
+            if (/(^|\.)(drive\.google\.com|docs\.google\.com|sharepoint\.com|teams\.cloud\.microsoft|teams\.microsoft\.com|onedrive\.live\.com)$/i.test(host)) {
+              continue;
+            }
+          }
+          const ac = typeof AbortController === 'function' ? new AbortController() : null;
+          const timer = ac ? setTimeout(() => { try { ac.abort(); } catch {} }, 8000) : null;
           try {
             const sessTok = getSessionToken();
-            const isLocalFile = SAFE_LOCAL_FILE_RE.test(safeUrl);
-            const fetchOpts = isLocalFile && sessTok ? { headers: { 'X-Masar-Session': sessTok } } : undefined;
+            const fetchOpts = isLocalFile && sessTok ? { headers: { 'X-Masar-Session': sessTok } } : {};
+            if (ac) fetchOpts.signal = ac.signal;
             const resp = await fetch(safeUrl, fetchOpts);
             if (!resp.ok) {
               failed += 1;
@@ -1195,6 +1246,8 @@
             saved += 1;
           } catch {
             failed += 1;
+          } finally {
+            if (timer) clearTimeout(timer);
           }
         }
       }
@@ -1223,10 +1276,40 @@
         await IDB.setKV('catalog_course_versions', nextVersions);
       }
 
-      let mobMergeRes = { added: 0, removedCourses: 0, removedItems: 0 };
+      let mobMergeRes = { ok: true, added: 0, removedCourses: 0, removedItems: 0 };
       if (isMobileApp()) {
         mobMergeRes = mergeCatalogIntoMobileLocalStorage(state.catalog.courses, enrolledArr, { explicitEdit: true });
-        try { window.MasarMobileCloud?.schedulePush?.(); } catch {}
+        if (mobMergeRes && mobMergeRes.ok === false) {
+          showToast('تعذر حفظ المواد محلياً — مساحة التخزين ممتلئة أو محظورة');
+          return;
+        }
+        // Immediately notify Mobile PWA so it reloads fresh localStorage before scheduling cloud push.
+        window.dispatchEvent(new CustomEvent('masar:catalog-synced', { detail: { enrolledIds: enrolledArr, explicitEdit: true } }));
+
+        // Remove cached catalog PDFs belonging to unenrolled courses without blocking enrollment save.
+        if (IDB && typeof IDB.listFiles === 'function' && typeof IDB.deleteFile === 'function') {
+          try {
+            const allCached = await IDB.listFiles();
+            for (const cf of allCached) {
+              if (cf && cf.source === 'catalog' && cf.courseId && !enrolledArr.includes(cf.courseId)) {
+                await IDB.deleteFile(cf.id);
+              }
+            }
+            await refreshOfflineFiles();
+          } catch {}
+        }
+
+        const removedCourses = mobMergeRes.removedCourses || 0;
+        const removedSuffix = removedCourses > 0 ? ` — أُزيلت ${removedCourses} مادة غير مسجّلة` : '';
+        const msg = `تم حفظ ومزامنة ${enrolledArr.length} مواد بنجاح ✓${mobMergeRes.added ? ` (+${mobMergeRes.added} عناصر جديدة)` : ''}${removedSuffix}`;
+        state.lastSyncMsg = msg;
+        showToast(msg);
+
+        const dlg = document.getElementById('masarCatalogDialog');
+        if (dlg && dlg.open && enrolledArr.length > 0) {
+          dlg.close();
+        }
+        return;
       }
 
       let serverStats = null;
@@ -1240,7 +1323,7 @@
           if (resp.ok) {
             const data = await resp.json();
             serverStats = data.stats;
-          } else if (resp.status !== 404 && !isMobileApp() && IDB) {
+          } else if (resp.status !== 404 && IDB) {
             await IDB.enqueueOutbox({
               url: '/api/catalog/enroll',
               method: 'POST',
@@ -1248,7 +1331,7 @@
             });
           }
         } catch {
-          if (!isMobileApp() && IDB) {
+          if (IDB) {
             await IDB.enqueueOutbox({
               url: '/api/catalog/enroll',
               method: 'POST',
@@ -1256,7 +1339,7 @@
             });
           }
         }
-      } else if (IDB && !isMobileApp()) {
+      } else if (IDB) {
         await IDB.enqueueOutbox({
           url: '/api/catalog/enroll',
           method: 'POST',
