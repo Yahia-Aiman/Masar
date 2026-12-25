@@ -239,9 +239,11 @@ class TestPersistentStorageServerAndParity(_IsolatedServerMixin, unittest.TestCa
         self.addCleanup(self.stop_isolated_server)
         auth_manager.clear_drive_token()
 
-    def _req(self, method, path, body=None):
+    def _req(self, method, path, body=None, extra_headers=None):
         url = f"http://127.0.0.1:{self._port}{path}"
         hdrs = {"Origin": f"http://127.0.0.1:{self._port}", "X-Masar-Session": srv.SESSION_TOKEN}
+        if extra_headers:
+            hdrs.update(extra_headers)
         data = json.dumps(body).encode("utf-8") if body is not None else None
         if data is not None:
             hdrs["Content-Type"] = "application/json"
@@ -257,6 +259,122 @@ class TestPersistentStorageServerAndParity(_IsolatedServerMixin, unittest.TestCa
                 return e.code, json.loads(raw.decode("utf-8"))
             except Exception:
                 return e.code, raw
+
+    def _setup_admin(self):
+        st, data = self._req("POST", "/api/catalog/admin/setup", {"passcode": "admin1234"})
+        self.assertEqual(st, 200, data)
+        return {"X-Masar-Admin-Token": data["token"]}
+
+    def test_cloud_status_and_health_accept_studio_items_list(self):
+        adm = self._setup_admin()
+        with srv.DB_LOCK:
+            srv.DB["studio"] = {
+                "items": [
+                    {"id": "st_1", "kind": "content", "status": "draft", "trash": False, "title": "Draft 1"},
+                    {"id": "st_2", "kind": "content", "status": "draft", "trash": True, "title": "Trashed Draft"},
+                    {"id": "st_3", "kind": "content", "status": "published", "trash": False, "title": "Live 1"},
+                ],
+                "versions": [],
+                "schedules": [],
+                "activityLog": [],
+                "autosave": {},
+            }
+        st, cs = self._req("GET", "/api/admin/studio/cloud-status", extra_headers=adm)
+        self.assertEqual(st, 200, cs)
+        self.assertTrue(cs["ok"])
+        self.assertEqual(cs["publishReadiness"]["pendingDrafts"], 1)
+
+        st_h, hr = self._req("GET", "/api/health/full", extra_headers=adm)
+        self.assertEqual(st_h, 200, hr)
+        pub_chk = next(c for c in hr["checks"] if c["id"] == "catalog_publication")
+        self.assertIn("1 مسودة", pub_chk["summary"])
+
+    def test_import_general_catalog_auto_merges_only_enrolled_courses(self):
+        adm = self._setup_admin()
+        with srv.DB_LOCK:
+            srv.DB["catalog"] = {
+                "version": 1,
+                "updatedAt": "2026-12-25T10:00:00Z",
+                "courses": [
+                    {"id": "cat_enr1", "name": "Intro DS", "code": "DS101", "published": True, "version": 1, "lectures": [], "schedule": [], "teamsFolders": []},
+                    {"id": "cat_other", "name": "Other Course", "code": "OTH1", "published": True, "version": 1, "lectures": [], "schedule": [], "teamsFolders": []},
+                ],
+            }
+            srv.DB["enrolledCourseIds"] = ["cat_enr1"]
+            srv.DB["courses"] = [
+                {"id": "crs_enr1", "semesterId": "sem_current", "name": "Intro DS", "code": "DS101", "catalogCourseId": "cat_enr1", "teamsFolders": []}
+            ]
+            srv.DB["tasks"] = []
+
+        import base64
+        b64_pdf = base64.b64encode(b"%PDF-1.4\nEnrolledLecture").decode("ascii")
+        st1, r1 = self._req(
+            "POST",
+            "/api/admin/import-general-folder",
+            {
+                "courseId": "cat_enr1",
+                "scope": "catalog",
+                "published": True,
+                "files": [{"relPath": "General/Labs/Lab1.pdf", "base64Data": b64_pdf, "mimeType": "application/pdf"}],
+            },
+            extra_headers=adm,
+        )
+        self.assertEqual(st1, 200, r1)
+        with srv.DB_LOCK:
+            enr_tasks = [t for t in srv.DB["tasks"] if t.get("courseId") == "crs_enr1" and t.get("type") == "material"]
+            self.assertEqual(len(enr_tasks), 1)
+            self.assertEqual(enr_tasks[0].get("folder"), "General / Labs")
+            c_enr = next(c for c in srv.DB["courses"] if c["id"] == "crs_enr1")
+            self.assertTrue(any(tf.get("folder") == "General / Labs" for tf in (c_enr.get("teamsFolders") or [])))
+
+        b64_pdf2 = base64.b64encode(b"%PDF-1.4\nOtherCourseLecture").decode("ascii")
+        st2, r2 = self._req(
+            "POST",
+            "/api/admin/import-general-folder",
+            {
+                "courseId": "cat_other",
+                "scope": "catalog",
+                "published": True,
+                "files": [{"relPath": "General/Week1/Other.pdf", "base64Data": b64_pdf2, "mimeType": "application/pdf"}],
+            },
+            extra_headers=adm,
+        )
+        self.assertEqual(st2, 200, r2)
+        with srv.DB_LOCK:
+            self.assertEqual(srv.DB["enrolledCourseIds"], ["cat_enr1"])
+            self.assertEqual(len([t for t in srv.DB["tasks"] if t.get("catalogCourseId") == "cat_other"]), 0)
+
+    def test_studio_publish_merges_into_enrolled_courses(self):
+        adm = self._setup_admin()
+        with srv.DB_LOCK:
+            srv.DB["catalog"] = {
+                "version": 1,
+                "updatedAt": "2026-12-25T10:00:00Z",
+                "courses": [
+                    {"id": "cat_p1", "name": "Linear Alg", "code": "LA101", "published": True, "version": 1, "lectures": [], "schedule": [], "teamsFolders": []},
+                ],
+            }
+            srv.DB["enrolledCourseIds"] = ["cat_p1"]
+            srv.DB["courses"] = [
+                {"id": "crs_p1", "semesterId": "sem_current", "name": "Linear Alg", "code": "LA101", "catalogCourseId": "cat_p1", "teamsFolders": []}
+            ]
+            srv.DB["tasks"] = []
+            srv.DB["studio"] = None
+
+        st_c, created = self._req(
+            "POST",
+            "/api/admin/studio/items",
+            {"kind": "content", "courseId": "cat_p1", "draft": {"title": "Lecture 5 Published", "type": "lecture"}},
+            extra_headers=adm,
+        )
+        self.assertEqual(st_c, 200, created)
+        item_id = created["item"]["id"]
+
+        st_p, pub = self._req("POST", "/api/admin/studio/publish", {"ids": [item_id]}, extra_headers=adm)
+        self.assertEqual(st_p, 200, pub)
+        with srv.DB_LOCK:
+            titles = [t.get("title") for t in srv.DB["tasks"] if t.get("courseId") == "crs_p1"]
+            self.assertIn("Lecture 5 Published", titles)
 
     def test_get_file_falls_back_to_google_drive_after_local_delete(self):
         fid = "f_998877665544"

@@ -4988,8 +4988,21 @@ async function action(a, v) {
     case 'appAlertAction':
       if (v === 'grant_drive_permission') {
         try {
-          const r = await api('/api/auth/open-browser', 'POST', { mode: 'drive' });
-          toast(r.openedInSystemBrowser ? 'فُتحت نافذة Google في المتصفح — وافق على الصلاحية لاستكمال الرفع ✓' : 'أكمل منح الصلاحية في المتصفح...');
+          const qRes = await api('/api/sync/queue/start-drive', 'POST', {});
+          const authUrl = (qRes && qRes.authUrl) ? String(qRes.authUrl) : '';
+          let opened = false;
+          if (authUrl) {
+            try {
+              const w = window.open(authUrl, '_blank', 'width=540,height=680,noopener,noreferrer');
+              opened = Boolean(w);
+            } catch {}
+          }
+          if (!opened) {
+            const r = await api('/api/auth/open-browser', 'POST', { mode: 'drive', jobId: (qRes && qRes.jobId) || '' });
+            toast(r.openedInSystemBrowser ? 'فُتحت نافذة Google في المتصفح — وافق على الصلاحية لاستكمال الرفع ✓' : 'أكمل منح الصلاحية في المتصفح...');
+          } else {
+            toast('أكمل موافقة Google Drive في النافذة المفتوحة لاستكمال الرفع ✓');
+          }
         } catch (err) { toast(err.message); }
       } else if (v === 'reconnect_account' || v === 'switch_account') {
         await action('switchGoogleAccount');
@@ -6512,6 +6525,13 @@ function applyHashRoute() {
 }
 window.addEventListener('hashchange', () => {
   if (loadState === 'ready' && applyHashRoute()) { close(); render(true); }
+});
+window.addEventListener('masar:studio-closed', () => {
+  if (loadState !== 'ready') return;
+  syncFromServer().then(() => {
+    if (typeof refreshFileStorageMap === 'function') refreshFileStorageMap();
+    render();
+  }).catch(() => {});
 });
 setInterval(async () => {
   if (document.hidden || loadState !== 'ready') return;

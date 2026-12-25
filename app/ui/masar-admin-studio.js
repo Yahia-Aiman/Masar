@@ -81,6 +81,8 @@
   let toastTimer = null;
   let autosaveTimer = null;
   let queuePollTimer = null;
+  let authPollTimer = null;
+  let driveActionBusy = false;
 
   function esc(v) {
     return String(v == null ? '' : v).replace(/[&<>"']/g, (ch) => (
@@ -196,10 +198,13 @@
     document.addEventListener('keydown', onGlobalKeydown);
   }
 
-  async function refreshState() {
-    state.loading = true;
-    state.error = '';
-    render();
+  async function refreshState(opts) {
+    const silent = Boolean(opts && opts.silent);
+    if (!silent) {
+      state.loading = true;
+      state.error = '';
+      render();
+    }
     try {
       const st = await apiReq('GET', '/api/catalog/admin/status');
       if (!st.ok) {
@@ -268,15 +273,22 @@
 
   function close() {
     if (!rootEl) return;
+    clearInterval(authPollTimer);
+    authPollTimer = null;
+    clearTimeout(queuePollTimer);
+    queuePollTimer = null;
     closeDrawer();
     state.open = false;
     state.sidebarOpen = false;
     rootEl.hidden = true;
     document.body.style.overflow = '';
     try { global.scrollTo({ top: state.savedScrollY || 0 }); } catch {}
+    try { global.dispatchEvent(new CustomEvent('masar:studio-closed')); } catch {}
   }
 
   function closeDrawer() {
+    clearInterval(authPollTimer);
+    authPollTimer = null;
     state.drawer = null;
     state.pasteResult = null;
     if (drawerBackdrop) {
@@ -984,6 +996,56 @@
     drawerBackdrop.hidden = false;
   }
 
+  function startDriveAuthPolling(statusEl) {
+    clearInterval(authPollTimer);
+    let tries = 0;
+    authPollTimer = setInterval(async () => {
+      if (!state.open || !state.drawer || state.drawer.kind !== 'driveAuth') {
+        clearInterval(authPollTimer);
+        authPollTimer = null;
+        return;
+      }
+      tries += 1;
+      if (tries > 40) {
+        clearInterval(authPollTimer);
+        authPollTimer = null;
+        if (statusEl) statusEl.textContent = 'انتهت مهلة المتابعة التلقائية — اضغط «تحقّقت بالفعل — استكمال الرفع» بعد الموافقة.';
+        return;
+      }
+      const r = await apiReq('GET', '/api/auth/status');
+      if (r.ok && r.data && r.data.hasDriveToken) {
+        clearInterval(authPollTimer);
+        authPollTimer = null;
+        closeDrawer();
+        showToast('تم تفعيل صلاحية Google Drive وجاري رفع الملفات تلقائياً ✓');
+        await refreshState({ silent: true });
+        syncQueuePolling();
+      }
+    }, 3000);
+  }
+
+  function openDriveAuthDrawer(gAuth, pendingCount, jobId) {
+    const safeUrl = safeGoogleAuthUrl(gAuth);
+    state.drawer = { kind: 'driveAuth', authUrl: safeUrl, jobId: jobId || '' };
+    const countLabel = Number(pendingCount || 0) > 0
+      ? ('يوجد <strong>' + Number(pendingCount) + '</strong> ملف جاهز بانتظار الرفع.')
+      : 'فعّل صلاحية Google Drive (drive.file) لرفع الملفات للطلاب.';
+    drawerBackdrop.innerHTML = '<div class="mas-drawer" role="dialog" aria-modal="true">' +
+      '<div class="mas-drawer-head"><h2>منح صلاحية Google Drive</h2><button type="button" class="ico" data-mas-d="close" aria-label="إغلاق">×</button></div>' +
+      '<div class="mas-drawer-body">' +
+      '<p style="margin:0;line-height:1.7">' + countLabel + ' يستخدم مسار صلاحية <strong>drive.file</strong> فقط (لا يلمس ملفاتك الشخصية).</p>' +
+      '<div id="masDriveAuthStatus" class="panel pad" style="font-size:13px;color:var(--sub)">بانتظار إتمام الموافقة في نافذة Google...</div>' +
+      '<div class="row tight wrap" style="gap:8px">' +
+      (safeUrl ? '<a class="primary" style="display:inline-flex;align-items:center;justify-content:center;padding:0 16px;height:40px;border-radius:10px;text-decoration:none" href="' + esc(safeUrl) + '" target="_blank" rel="noopener noreferrer" data-mas-d="openDrivePopup">منح الصلاحيات وفتح نافذة Google</a>' : '') +
+      '<button type="button" class="outline" data-mas-d="openDriveSysBrowser">فتح في المتصفح الافتراضي</button>' +
+      '<button type="button" class="outline" data-mas-d="copyDriveAuthUrl">نسخ رابط التأكيد</button>' +
+      '<button type="button" class="soft" data-mas-d="checkDriveAuthNow">تحقّقت بالفعل — استكمال الرفع</button>' +
+      '</div></div>' +
+      '<div class="mas-drawer-foot"><button type="button" class="outline" data-mas-d="close">إغلاق</button></div></div>';
+    drawerBackdrop.hidden = false;
+    startDriveAuthPolling(drawerBackdrop.querySelector('#masDriveAuthStatus'));
+  }
+
   function openImportGeneralDrawer(preselectCourseId) {
     state.drawer = { kind: 'importGeneral', courseId: preselectCourseId || '' };
     const catCourses = (state.cloudStatus && state.cloudStatus.drive && Array.isArray(state.cloudStatus.drive.courses))
@@ -1000,9 +1062,9 @@
       '<div class="mas-drawer-body">' +
       '<small class="muted">ارفع ملف <strong>General.zip</strong> اللي نزلته من Teams، أو اختر المجلد المفكوك من جهازك، أو الصق مسار المجلد المحلي — مع تحديد صريح هل يُحفظ للجميع في الكتالوج أم لنفسك فقط محلياً.</small>' +
       '<label class="field">نطاق الحفظ<select id="masImpScope">' +
-      '<option value="catalog" selected>للجميع — الكتالوج المشترك و Google Drive (لا يغيّر وضع الطالب)</option>' +
+      '<option value="both" selected>للجميع + وضع الطالب عندي (موصى به)</option>' +
+      '<option value="catalog">للكتالوج المشترك فقط — دون تسجيل المادة عندي</option>' +
       '<option value="personal">لنفسي فقط — محلي في وضع الطالب (لا يظهر لأصحابك)</option>' +
-      '<option value="both">لنفسي وللجميع معاً (الكتالوج + وضع الطالب)</option>' +
       '</select></label>' +
       '<label class="field">المادة الهدف<select id="masImpCourseSel">' + opts + '</select></label>' +
       '<label class="field">اسم مادة جديدة (إذا اخترت «مادة جديدة»)<input id="masImpCourseName" placeholder="مثال: Discrete fall 2026"></label>' +
@@ -1124,31 +1186,39 @@
     }
     else if (act === 'openLegacyCatalog') { close(); if (global.MasarCatalog && global.MasarCatalog.open) global.MasarCatalog.open('admin'); }
     else if (act === 'mirrorDrive') {
-      const qRes = await apiReq('POST', '/api/sync/queue/start-drive', {});
-      if (qRes.ok && qRes.data) {
-        state.queue = qRes.data.queueSummary || state.queue;
-        if (qRes.data.needsAuth) {
-          const openRes = await apiReq('POST', '/api/auth/open-browser', { mode: 'drive', jobId: qRes.data.jobId || '' });
-          const gAuth = openRes.data && openRes.data.authUrl ? safeGoogleAuthUrl(openRes.data.authUrl) : safeGoogleAuthUrl(qRes.data.authUrl);
-          if (openRes.ok && openRes.data && openRes.data.openedInSystemBrowser) {
-            showToast('فُتحت نافذة Google في المتصفح — وافق على الصلاحية وسيبدأ رفع الملفات تلقائياً ✓');
-            [8000, 18000].forEach((ms) => setTimeout(() => { if (state.open) refreshState(); }, ms));
-          } else if (gAuth) {
-            openAuthPopup(gAuth, 'Google Drive', true);
+      if (driveActionBusy) return;
+      driveActionBusy = true;
+      try {
+        const qRes = await apiReq('POST', '/api/sync/queue/start-drive', {});
+        if (qRes.ok && qRes.data) {
+          state.queue = qRes.data.queueSummary || state.queue;
+          if (qRes.data.needsAuth) {
+            const gAuth = safeGoogleAuthUrl(qRes.data.authUrl);
+            const pendingCnt = Number(
+              (state.queue && (state.queue.waitingPermissionCount || state.queue.pendingCount))
+              || qRes.data.enqueuedCount || 0
+            );
+            if (gAuth) {
+              try {
+                const win = global.open(gAuth, '_blank', 'width=540,height=680,noopener,noreferrer');
+                if (win) showToast('أكمل موافقة Google Drive في النافذة المفتوحة...');
+              } catch {}
+            }
+            openDriveAuthDrawer(gAuth, pendingCnt, qRes.data.jobId || '');
+            refreshState({ silent: true });
+          } else if (Number(qRes.data.enqueuedCount || 0) > 0) {
+            showToast('بدأ رفع ' + qRes.data.enqueuedCount + ' ملف في الخلفية ✓');
+            syncQueuePolling();
+            render();
           } else {
-            showToast('يحتاج مسار إلى صلاحية Google Drive (drive.file) لاستكمال الرفع.');
+            showToast('لا توجد ملفات محلية جاهزة بانتظار الرفع حالياً ✓');
+            await refreshState({ silent: true });
           }
-          await refreshState();
-        } else if (Number(qRes.data.enqueuedCount || 0) > 0) {
-          showToast('بدأ رفع ' + qRes.data.enqueuedCount + ' ملف في الخلفية ✓');
-          syncQueuePolling();
-          render();
         } else {
-          showToast('لا توجد ملفات محلية جاهزة بانتظار الرفع حالياً ✓');
-          await refreshState();
+          showToast((qRes.data && qRes.data.error) || 'تعذر تجهيز طابور الرفع');
         }
-      } else {
-        showToast((qRes.data && qRes.data.error) || 'تعذر تجهيز طابور الرفع');
+      } finally {
+        driveActionBusy = false;
       }
     }
     else if (act === 'qPause') { await apiReq('POST', '/api/sync/queue/pause', {}); refreshState(); }
@@ -1350,6 +1420,45 @@
     if (!b) return;
     const act = b.dataset.masD;
     if (act === 'close') closeDrawer();
+    else if (act === 'openDrivePopup') {
+      const gAuth = safeGoogleAuthUrl((state.drawer && state.drawer.authUrl) || b.getAttribute('href') || '');
+      if (gAuth) {
+        e.preventDefault();
+        const win = global.open(gAuth, '_blank', 'width=540,height=680,noopener,noreferrer');
+        if (!win) showToast('المتصفح منع النافذة المنبثقة — اضغط «فتح في المتصفح الافتراضي» أو انسخ الرابط.');
+      }
+    }
+    else if (act === 'openDriveSysBrowser') {
+      const jobId = (state.drawer && state.drawer.jobId) || '';
+      const openRes = await apiReq('POST', '/api/auth/open-browser', { mode: 'drive', jobId });
+      if (openRes.ok && openRes.data && openRes.data.authUrl && state.drawer) {
+        state.drawer.authUrl = safeGoogleAuthUrl(openRes.data.authUrl) || state.drawer.authUrl;
+      }
+      showToast((openRes.ok && openRes.data && openRes.data.openedInSystemBrowser) ? 'فُتحت الصفحة في المتصفح الافتراضي — راجع شريط المهام إن كانت خلف النافذة.' : 'تعذر الفتح التلقائي — استخدم «نسخ رابط التأكيد».');
+    }
+    else if (act === 'copyDriveAuthUrl') {
+      const gAuth = safeGoogleAuthUrl((state.drawer && state.drawer.authUrl) || '');
+      if (!gAuth) { showToast('لا يوجد رابط تأكيد متاح حالياً.'); return; }
+      try {
+        await global.navigator.clipboard.writeText(gAuth);
+        showToast('تم نسخ رابط التأكيد ✓ الصقه في متصفحك.');
+      } catch {
+        showToast('انسخ الرابط: ' + gAuth);
+      }
+    }
+    else if (act === 'checkDriveAuthNow') {
+      const r = await apiReq('GET', '/api/auth/status');
+      if (r.ok && r.data && r.data.hasDriveToken) {
+        closeDrawer();
+        showToast('تم التحقق من صلاحية Google Drive ✓ جاري استكمال الرفع.');
+        await refreshState({ silent: true });
+        syncQueuePolling();
+      } else {
+        const stEl = drawerBackdrop.querySelector('#masDriveAuthStatus');
+        if (stEl) stEl.textContent = 'لم يتم استلام موافقة Google Drive بعد — أكمل الموافقة في نافذة Google أولاً.';
+        showToast('لم تصل موافقة Google Drive بعد.');
+      }
+    }
     else if (act === 'mirrorDrive') {
       b.disabled = true;
       try {

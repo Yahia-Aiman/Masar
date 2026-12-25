@@ -248,8 +248,9 @@ def run_health_checks(
 
     # 11. Catalog publication status
     cat = db.get("catalog") if isinstance(db.get("catalog"), dict) else {}
-    studio_items = ((db.get("studio") or {}).get("items") or {}) if isinstance(db.get("studio"), dict) else {}
-    draft_cnt = sum(1 for it in studio_items.values() if isinstance(it, dict) and not it.get("deleted") and it.get("status") == "draft")
+    raw_studio_items = (db.get("studio") or {}).get("items") if isinstance(db.get("studio"), dict) else []
+    studio_iter = raw_studio_items.values() if isinstance(raw_studio_items, dict) else (raw_studio_items if isinstance(raw_studio_items, list) else [])
+    draft_cnt = sum(1 for it in studio_iter if isinstance(it, dict) and not it.get("trash") and not it.get("deleted") and it.get("status") == "draft")
     checks.append(_chk(
         "catalog_publication",
         "حالة نشر الكتالوج",

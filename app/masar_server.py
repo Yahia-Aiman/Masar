@@ -5209,8 +5209,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 integrations = auth_manager.compute_integrations_summary(
                     DB, queue_summary=q_summary, web_version_check=LAST_WEB_VERSION_CHECK or {}, teams_stats=teams_stats
                 )
-                studio_items = ((DB.get("studio") or {}).get("items") or {}) if isinstance(DB.get("studio"), dict) else {}
-                draft_cnt = sum(1 for it in studio_items.values() if isinstance(it, dict) and not it.get("deleted") and it.get("status") == "draft")
+                raw_studio_items = (DB.get("studio") or {}).get("items") if isinstance(DB.get("studio"), dict) else []
+                studio_iter = raw_studio_items.values() if isinstance(raw_studio_items, dict) else (raw_studio_items if isinstance(raw_studio_items, list) else [])
+                draft_cnt = sum(1 for it in studio_iter if isinstance(it, dict) and not it.get("trash") and not it.get("deleted") and it.get("status") == "draft")
                 cloud_info = {
                     "signedIn": bool(fb_cfg.get("apiKey") and fb_cfg.get("projectId") and uid_str and s.get("firebaseRefreshToken")),
                     "sessionState": auth_st["sessionState"],
@@ -5706,18 +5707,13 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         res = catalog_engine.import_general_files_to_catalog(
                             DB, course_key, entries, FILES_DIR, published=pub_flag, extra_folders=extra_folders
                         )
-                        if res.get("ok") and scope == "both" and res.get("courseId"):
-                            if not pub_flag:
+                        if res.get("ok") and scope != "personal" and res.get("courseId"):
+                            if scope == "both" and not pub_flag:
                                 catalog_engine.import_general_files_to_personal_workspace(
                                     DB, str(res.get("courseName") or course_key), entries, FILES_DIR, extra_folders=extra_folders
                                 )
-                            else:
-                                cat_cid = str(res["courseId"])
-                                enr = list(DB.get("enrolledCourseIds") or [])
-                                if cat_cid not in enr:
-                                    enr.append(cat_cid)
-                                DB["enrolledCourseIds"] = enr
-                                catalog_engine.merge_catalog_into_user_state(DB, DB.get("catalog"), enr)
+                            elif pub_flag:
+                                _merge_enrolled_catalog_if_needed(DB, str(res["courseId"]), force_enroll=(scope == "both"))
                     if res.get("ok"):
                         res["scope"] = scope
                         res["skippedOversized"] = int(res.get("skippedOversized") or 0) + skipped_oversized
@@ -5901,13 +5897,13 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     res = catalog_engine.import_general_files_to_catalog(
                         DB, course_key, entries, FILES_DIR, published=pub_flag, extra_folders=extra_folders
                     )
-                    if res.get("ok") and scope == "both" and res.get("courseId"):
-                        cat_cid = str(res["courseId"])
-                        enr = list(DB.get("enrolledCourseIds") or [])
-                        if cat_cid not in enr:
-                            enr.append(cat_cid)
-                        DB["enrolledCourseIds"] = enr
-                        catalog_engine.merge_catalog_into_user_state(DB, DB.get("catalog"), enr)
+                    if res.get("ok") and scope != "personal" and res.get("courseId"):
+                        if scope == "both" and not pub_flag:
+                            catalog_engine.import_general_files_to_personal_workspace(
+                                DB, str(res.get("courseName") or course_key), entries, FILES_DIR, extra_folders=extra_folders
+                            )
+                        elif pub_flag:
+                            _merge_enrolled_catalog_if_needed(DB, str(res["courseId"]), force_enroll=(scope == "both"))
                 if res.get("ok"):
                     res["scope"] = scope
                     res["skippedOversized"] = int(res.get("skippedOversized") or 0) + skipped_oversized
@@ -6438,6 +6434,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 else:
                     self._send_json({"error": "Not found"}, 404)
                     return
+                if res.get("ok") and p == "/api/admin/studio/publish" and not str(body.get("scheduledAt") or "").strip():
+                    _merge_enrolled_catalog_if_needed(DB)
                 if res.get("ok") and p not in ("/api/admin/studio/paste", "/api/admin/studio/preview-student"):
                     SYNC_VERSION += 1
                     save_db(DB)
@@ -8772,6 +8770,23 @@ ONEDRIVE_WATCHER = onedrive_watcher.OneDriveAutoWatcher(
 )
 
 
+def _merge_enrolled_catalog_if_needed(db: dict, target_course_id: str = "", force_enroll: bool = False):
+    """Merges published catalog updates into already-enrolled student courses without enrolling unrelated courses."""
+    enr = list(db.get("enrolledCourseIds") or [])
+    cid = str(target_course_id or "").strip()
+    if force_enroll and cid and cid not in enr:
+        enr.append(cid)
+        db["enrolledCourseIds"] = enr
+    if not enr:
+        return None
+    if cid and cid not in enr:
+        return None
+    cat = db.get("catalog")
+    if not isinstance(cat, dict) or not (cat.get("courses") or []):
+        return None
+    return catalog_engine.merge_catalog_into_user_state(db, cat, enr)
+
+
 def _trigger_public_catalog_push_async() -> None:
     """Best-effort background push of published-only catalog to Firestore public/catalog."""
     if is_friend_distribution():
@@ -8943,6 +8958,7 @@ def studio_scheduler_loop():
                 ):
                     fired = admin_studio_engine.process_due_schedules(DB)
                     if fired > 0:
+                        _merge_enrolled_catalog_if_needed(DB)
                         global SYNC_VERSION
                         SYNC_VERSION += 1
                         save_db(DB)
@@ -8953,9 +8969,14 @@ def studio_scheduler_loop():
 
 
 def main():
-    global SERVER_INSTANCE
+    global SERVER_INSTANCE, SYNC_VERSION
     ensure_sync_token_and_extension()
     with DB_LOCK:
+        if DB.get("enrolledCourseIds") and ((DB.get("catalog") or {}).get("courses") or []):
+            rec_stats = _merge_enrolled_catalog_if_needed(DB)
+            if rec_stats and (int(rec_stats.get("coursesAdded") or 0) + int(rec_stats.get("itemsAdded") or 0) > 0):
+                SYNC_VERSION += 1
+                save_db(DB, trigger_cloud=False)
         od_auto = bool(DB["settings"].get("oneDriveAutoSync"))
         od_path = str(DB["settings"].get("oneDriveWatchPath") or "").strip()
     if od_path:
