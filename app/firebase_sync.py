@@ -565,6 +565,150 @@ def fetch_user_presence_list(db: dict, latest_build: str = "") -> dict:
     }
 
 
+def _extract_admin_firebase_creds(db: dict) -> tuple:
+    settings = (db or {}).get("settings") or {}
+    cfg = settings.get("firebaseConfig") or {}
+    return (
+        str(cfg.get("apiKey") or "").strip(),
+        str(cfg.get("projectId") or "").strip(),
+        str(settings.get("firebaseUid") or "").strip(),
+        str(settings.get("firebaseRefreshToken") or "").strip(),
+    )
+
+
+def inspect_student_grade_claim(db: dict, student_id: str) -> dict:
+    """
+    Admin-only lookup of which Google account claimed `student_grades/{studentId}`.
+    Privacy-first: NEVER decodes or returns `payloadJson` or any scores.
+    """
+    sid = grades_engine.normalize_university_id(student_id)
+    if not sid or not STUDENT_ID_DOC_RE.match(sid):
+        return {"ok": False, "error": "الرقم الجامعي غير صالح (4 إلى 15 خانة)."}
+    api_key, project_id, uid, refresh_token = _extract_admin_firebase_creds(db)
+    if not (api_key and project_id and uid and refresh_token):
+        return {"ok": False, "error": "الحساب السحابي غير متصل حالياً."}
+
+    try:
+        id_token = exchange_refresh_token(api_key, refresh_token, force=False)
+        try:
+            doc = firestore_get_doc(project_id, f"{STUDENT_GRADES_COLLECTION}/{sid}", id_token)
+        except Exception as exc:
+            if "401" in str(exc) or "UNAUTHENTICATED" in str(exc).upper():
+                id_token = exchange_refresh_token(api_key, refresh_token, force=True)
+                doc = firestore_get_doc(project_id, f"{STUDENT_GRADES_COLLECTION}/{sid}", id_token)
+            else:
+                raise
+    except Exception as exc:
+        return {"ok": False, "error": f"تعذر فحص حالة الربط: {str(exc)[:200]}"}
+
+    if not doc:
+        return {
+            "ok": True,
+            "exists": False,
+            "studentId": sid,
+            "claimed": False,
+            "claimedUid": "",
+            "claimedEmail": "",
+            "claimedName": "",
+            "syncedAt": "",
+        }
+
+    fields = doc.get("fields") if isinstance(doc.get("fields"), dict) else {}
+    claimed_uid = str(_decode_firestore_value(fields.get("claimedUid")) or "").strip()
+    synced_at = str(_decode_firestore_value(fields.get("syncedAt")) or "").strip()
+    claimed_email = ""
+    claimed_name = ""
+
+    if claimed_uid:
+        try:
+            p_doc = firestore_get_doc(project_id, f"{USER_PRESENCE_COLLECTION}/{claimed_uid}", id_token)
+            if isinstance(p_doc, dict) and isinstance(p_doc.get("fields"), dict):
+                pf = p_doc["fields"]
+                claimed_email = str(_decode_firestore_value(pf.get("email")) or "").strip()
+                claimed_name = str(_decode_firestore_value(pf.get("displayName")) or "").strip()
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "exists": True,
+        "studentId": sid,
+        "claimed": bool(claimed_uid),
+        "claimedUid": claimed_uid,
+        "claimedEmail": claimed_email,
+        "claimedName": claimed_name,
+        "syncedAt": synced_at,
+    }
+
+
+def reset_student_grade_claim(db: dict, student_id: str) -> dict:
+    """
+    Admin-only unbind: clears `claimedUid` on `student_grades/{studentId}` so the
+    real student can sign in and claim their University ID again.
+    """
+    sid = grades_engine.normalize_university_id(student_id)
+    if not sid or not STUDENT_ID_DOC_RE.match(sid):
+        return {"ok": False, "error": "الرقم الجامعي غير صالح (4 إلى 15 خانة)."}
+    api_key, project_id, uid, refresh_token = _extract_admin_firebase_creds(db)
+    if not (api_key and project_id and uid and refresh_token):
+        return {"ok": False, "error": "الحساب السحابي غير متصل حالياً."}
+
+    try:
+        id_token = exchange_refresh_token(api_key, refresh_token, force=False)
+        try:
+            doc = firestore_get_doc(project_id, f"{STUDENT_GRADES_COLLECTION}/{sid}", id_token)
+        except Exception as exc:
+            if "401" in str(exc) or "UNAUTHENTICATED" in str(exc).upper():
+                id_token = exchange_refresh_token(api_key, refresh_token, force=True)
+                doc = firestore_get_doc(project_id, f"{STUDENT_GRADES_COLLECTION}/{sid}", id_token)
+            else:
+                raise
+        if not doc:
+            return {
+                "ok": False,
+                "notFound": True,
+                "error": f"لا توجد درجات منشورة على السحابة للرقم الجامعي {sid} بعد — انشر الدرجات أولاً.",
+            }
+        fields = doc.get("fields") if isinstance(doc.get("fields"), dict) else {}
+        prev_claimed_uid = str(_decode_firestore_value(fields.get("claimedUid")) or "").strip()
+        doc_owner_uid = str(_decode_firestore_value(fields.get("ownerUid")) or "").strip()
+        if doc_owner_uid and doc_owner_uid != uid:
+            return {"ok": False, "error": "هذا السجل مملوك لحساب أدمن آخر."}
+
+        patch_fields = {"claimedUid": {"stringValue": ""}}
+        try:
+            firestore_patch_doc(
+                project_id,
+                f"{STUDENT_GRADES_COLLECTION}/{sid}",
+                id_token,
+                patch_fields,
+                update_mask=["claimedUid"],
+            )
+        except Exception as exc:
+            if "401" in str(exc) or "UNAUTHENTICATED" in str(exc).upper():
+                id_token = exchange_refresh_token(api_key, refresh_token, force=True)
+                firestore_patch_doc(
+                    project_id,
+                    f"{STUDENT_GRADES_COLLECTION}/{sid}",
+                    id_token,
+                    patch_fields,
+                    update_mask=["claimedUid"],
+                )
+            else:
+                raise
+    except Exception as exc:
+        return {"ok": False, "error": f"تعذر فك ربط الرقم الجامعي: {str(exc)[:200]}"}
+
+    return {
+        "ok": True,
+        "studentId": sid,
+        "previousClaimedUid": prev_claimed_uid,
+        "claimed": False,
+        "claimedUid": "",
+        "wasClaimed": bool(prev_claimed_uid),
+    }
+
+
 _WA_FORBIDDEN_KEYS = frozenset(("__proto__", "constructor", "prototype"))
 _WA_CLOUD_BYTE_BUDGET = 220_000
 
@@ -1315,14 +1459,37 @@ def build_per_student_grade_payloads(db: dict, target_student_ids=None) -> dict:
     grade_sheets = (db or {}).get("gradeSheets") or []
     combined_courses = []
     seen_cids = set()
-    for src_list in ((db or {}).get("courses") or [], (((db or {}).get("catalog") or {}).get("courses") or [])):
-        for c in src_list:
-            if not isinstance(c, dict):
-                continue
-            cid = str(c.get("id") or "").strip()
-            if cid and cid not in seen_cids:
-                seen_cids.add(cid)
-                combined_courses.append(c)
+    seen_cat_ids = set()
+    seen_names = set()
+
+    def _add_course(c: dict) -> None:
+        if not isinstance(c, dict):
+            return
+        cid = str(c.get("id") or "").strip()
+        cat_id = str(c.get("catalogCourseId") or "").strip()
+        cname = grades_engine.normalize_course_key(c.get("name") or "")
+        if (
+            (cid and (cid in seen_cids or cid in seen_cat_ids))
+            or (cat_id and (cat_id in seen_cids or cat_id in seen_cat_ids))
+            or (cname and cname in seen_names)
+        ):
+            return
+        if not (cid or cname):
+            return
+        combined_courses.append(c)
+        if cid:
+            seen_cids.add(cid)
+        if cat_id:
+            seen_cat_ids.add(cat_id)
+        if cname:
+            seen_names.add(cname)
+
+    for c in ((db or {}).get("courses") or []):
+        _add_course(c)
+    for c in (((db or {}).get("catalog") or {}).get("courses") or []):
+        if isinstance(c, dict) and not c.get("published", True):
+            continue
+        _add_course(c)
     courses = combined_courses
     if target_student_ids is not None:
         raw_ids = target_student_ids

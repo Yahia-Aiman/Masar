@@ -380,6 +380,206 @@ class TestGradesEngineParsing(unittest.TestCase):
         self.assertNotIn("2505065", nan_sheet["records"])
         self.assertIn("2505099", nan_sheet["records"])
 
+    def test_stale_sheet_course_id_merges_with_recreated_course_no_duplicate(self):
+        sheets = [
+            ge.normalize_grade_sheet({
+                "courseId": "crs_old_deleted",
+                "courseName": "Discrete fall 2026",
+                "courseCode": "",
+                "assessmentName": "Quiz 1",
+                "maxScore": 10,
+                "records": [{"studentId": "2605560", "studentName": "Student", "score": 8.0, "absent": False}],
+            }),
+            ge.normalize_grade_sheet({
+                "courseId": "crs_old_deleted",
+                "courseName": "Discrete fall 2026",
+                "courseCode": "",
+                "assessmentName": "Quiz 2",
+                "maxScore": 10,
+                "records": [{"studentId": "2605560", "studentName": "Student", "score": 10.0, "absent": False}],
+            }),
+        ]
+        courses = [
+            {"id": "crs_new_1", "catalogCourseId": "cat_743d", "name": "Discrete fall 2026", "code": "CRS102", "color": "#59daba"},
+        ]
+        res = ge.build_student_personal_grades(sheets, {"fullName": "Student", "universityId": "2605560"}, courses)
+        self.assertEqual(len(res["courses"]), 1)
+        card = res["courses"][0]
+        self.assertTrue(card["hasPublishedGrades"])
+        self.assertEqual(card["courseId"], "crs_new_1")
+        self.assertEqual(card["courseCode"], "CRS102")
+        self.assertEqual(len(card["assessments"]), 2)
+
+    def test_sheet_with_catalog_id_merges_with_enrolled_course_and_dedups_pending(self):
+        sheets = [
+            ge.normalize_grade_sheet({
+                "courseId": "cat_1",
+                "courseName": "Discrete",
+                "assessmentName": "Midterm",
+                "maxScore": 20,
+                "records": [{"studentId": "2605560", "studentName": "Student", "score": 18.0, "absent": False}],
+            }),
+        ]
+        courses = [
+            {"id": "crs_1", "catalogCourseId": "cat_1", "name": "Discrete", "code": "CRS102", "color": "#59daba"},
+            {"id": "cat_1", "name": "Discrete", "code": "CRS102", "color": "#59daba"},
+            {"id": "crs_2", "catalogCourseId": "cat_2", "name": "Linear Algebra", "code": "CRS101", "color": "#86adff"},
+            {"id": "cat_2", "name": "Linear Algebra", "code": "CRS101", "color": "#86adff"},
+        ]
+        res = ge.build_student_personal_grades(sheets, {"fullName": "Student", "universityId": "2605560"}, courses)
+        self.assertEqual(len(res["courses"]), 2)
+        by_name = {c["courseName"]: c for c in res["courses"]}
+        self.assertTrue(by_name["Discrete"]["hasPublishedGrades"])
+        self.assertEqual(by_name["Discrete"]["courseId"], "crs_1")
+        self.assertFalse(by_name["Linear Algebra"]["hasPublishedGrades"])
+
+    def test_sanitize_personal_grades_cache_deduplicates_legacy_cards(self):
+        raw_cache = {
+            "ok": True,
+            "profile": {"fullName": "Student", "universityId": "2605560"},
+            "courses": [
+                {
+                    "courseId": "crs_new_1",
+                    "courseName": "Discrete fall 2026",
+                    "courseCode": "CRS102",
+                    "color": "#59daba",
+                    "hasPublishedGrades": False,
+                    "assessments": [],
+                    "earnedTotal": 0,
+                    "gradedMaxTotal": 0,
+                    "percentage": 0,
+                },
+                {
+                    "courseId": "crs_old_1",
+                    "courseName": "Discrete fall 2026",
+                    "courseCode": "CRS102",
+                    "color": "#59daba",
+                    "hasPublishedGrades": True,
+                    "assessments": [{"sheetId": "gs_1", "name": "Quiz 1", "score": 8.0, "maxScore": 10.0, "absent": False, "percentage": 80.0}],
+                    "earnedTotal": 8.0,
+                    "gradedMaxTotal": 10.0,
+                    "percentage": 80.0,
+                },
+                {
+                    "courseId": "crs_2",
+                    "courseName": "Programming I",
+                    "courseCode": "CRS100",
+                    "color": "#c099ff",
+                    "hasPublishedGrades": False,
+                    "assessments": [],
+                    "earnedTotal": 0,
+                    "gradedMaxTotal": 0,
+                    "percentage": 0,
+                },
+            ],
+            "summary": {"totalEarned": 8.0, "totalGradedMax": 10.0, "percentage": 80.0, "assessmentCount": 1, "courseCount": 1},
+        }
+        cleaned = ge.sanitize_personal_grades_cache(raw_cache)
+        self.assertEqual(len(cleaned["courses"]), 2)
+        discrete = next(c for c in cleaned["courses"] if c["courseName"] == "Discrete fall 2026")
+        self.assertTrue(discrete["hasPublishedGrades"])
+        self.assertEqual(len(discrete["assessments"]), 1)
+
+    def test_sanitize_cache_merges_distinct_assessments_and_recomputes_summary(self):
+        raw_cache = {
+            "ok": True,
+            "profile": {"fullName": "Student", "universityId": "2605560"},
+            "courses": [
+                {
+                    "courseId": "crs_old",
+                    "courseName": "Discrete fall 2026",
+                    "courseCode": "",
+                    "color": "#59daba",
+                    "hasPublishedGrades": True,
+                    "assessments": [{"sheetId": "gs_1", "name": "Quiz 1", "score": 8.0, "maxScore": 10.0, "absent": False, "percentage": 80.0}],
+                    "earnedTotal": 8.0,
+                    "gradedMaxTotal": 10.0,
+                    "percentage": 80.0,
+                },
+                {
+                    "courseId": "crs_new",
+                    "courseName": "Discrete fall 2026",
+                    "courseCode": "CRS102",
+                    "color": "#59daba",
+                    "hasPublishedGrades": True,
+                    "assessments": [
+                        {"sheetId": "gs_1", "name": "Quiz 1", "score": 8.0, "maxScore": 10.0, "absent": False, "percentage": 80.0},
+                        {"sheetId": "gs_2", "name": "Quiz 2", "score": 9.0, "maxScore": 10.0, "absent": False, "percentage": 90.0},
+                    ],
+                    "earnedTotal": 17.0,
+                    "gradedMaxTotal": 20.0,
+                    "percentage": 85.0,
+                },
+                {
+                    "courseId": "crs_math",
+                    "courseName": "",
+                    "courseCode": "",
+                    "color": "#86adff",
+                    "hasPublishedGrades": True,
+                    "assessments": [{"sheetId": "gs_m", "name": "Mid", "score": 15.0, "maxScore": 20.0, "absent": False, "percentage": 75.0}],
+                    "earnedTotal": 15.0,
+                    "gradedMaxTotal": 20.0,
+                    "percentage": 75.0,
+                },
+                {
+                    "courseId": "crs_phys",
+                    "courseName": "   ",
+                    "courseCode": "",
+                    "color": "#c099ff",
+                    "hasPublishedGrades": True,
+                    "assessments": [{"sheetId": "gs_p", "name": "Mid", "score": 14.0, "maxScore": 20.0, "absent": False, "percentage": 70.0}],
+                    "earnedTotal": 14.0,
+                    "gradedMaxTotal": 20.0,
+                    "percentage": 70.0,
+                },
+            ],
+            "summary": {"totalEarned": 999.0, "totalGradedMax": 999.0, "percentage": 100.0, "assessmentCount": 99, "courseCount": 99},
+        }
+        cleaned = ge.sanitize_personal_grades_cache(raw_cache)
+        self.assertEqual(len(cleaned["courses"]), 3)
+        disc = next(c for c in cleaned["courses"] if c["courseName"] == "Discrete fall 2026")
+        self.assertEqual(len(disc["assessments"]), 2)
+        self.assertEqual(disc["courseCode"], "CRS102")
+        self.assertEqual(disc["earnedTotal"], 17.0)
+        self.assertEqual(disc["gradedMaxTotal"], 20.0)
+        self.assertEqual(cleaned["summary"]["totalEarned"], 46.0)
+        self.assertEqual(cleaned["summary"]["totalGradedMax"], 60.0)
+        self.assertEqual(cleaned["summary"]["assessmentCount"], 4)
+        self.assertEqual(cleaned["summary"]["courseCount"], 3)
+
+    def test_reversed_sheet_order_still_merges_and_promotes_course_metadata(self):
+        sheets = [
+            {
+                "id": "gs_a",
+                "courseId": "crs_stale",
+                "courseName": "Discrete",
+                "courseCode": "",
+                "assessmentName": "Quiz 1",
+                "maxScore": 10.0,
+                "records": {"2605560": {"studentId": "2605560", "studentName": "Student", "score": 7.0, "absent": False, "status": "graded"}},
+            },
+            {
+                "id": "gs_b",
+                "courseId": "crs_new",
+                "courseName": "Discrete",
+                "courseCode": "",
+                "assessmentName": "Quiz 2",
+                "maxScore": 10.0,
+                "records": {"2605560": {"studentId": "2605560", "studentName": "Student", "score": 9.0, "absent": False, "status": "graded"}},
+            },
+        ]
+        courses = [
+            {"id": "crs_new", "catalogCourseId": "cat_1", "name": "Discrete Math", "code": "CRS102", "color": "#59daba"},
+        ]
+        res = ge.build_student_personal_grades(sheets, {"fullName": "Student", "universityId": "2605560"}, courses)
+        self.assertEqual(len(res["courses"]), 1)
+        card = res["courses"][0]
+        self.assertEqual(card["courseId"], "crs_new")
+        self.assertEqual(card["courseName"], "Discrete Math")
+        self.assertEqual(card["courseCode"], "CRS102")
+        self.assertEqual(len(card["assessments"]), 2)
+        self.assertEqual(card["earnedTotal"], 16.0)
+
 
 class TestPersonalGradesApiAndPrivacy(unittest.TestCase, _IsolatedServerMixin):
     def setUp(self):
@@ -602,6 +802,42 @@ class TestFirebaseSyncGradesPrivacy(unittest.TestCase):
         self.assertNotIn("Secret", json.dumps(snap, ensure_ascii=False))
         self.assertEqual(snap["settings"]["studentProfile"]["universityId"], "2505065")
         self.assertEqual(snap["myGradesCache"]["summary"]["totalEarned"], 8.5)
+
+    def test_per_student_grade_payloads_dedups_courses_catalog_and_skips_unpublished(self):
+        db = {
+            "courses": [
+                {"id": "crs_new_1", "catalogCourseId": "cat_1", "name": "Discrete fall 2026", "code": "CRS102", "color": "#59daba"},
+                {"id": "crs_new_2", "catalogCourseId": "cat_2", "name": "Programming I", "code": "CRS100", "color": "#c099ff"},
+            ],
+            "catalog": {
+                "courses": [
+                    {"id": "cat_1", "name": "Discrete fall 2026", "code": "CRS102", "published": True},
+                    {"id": "cat_2", "name": "Programming I", "code": "CRS100", "published": True},
+                    {"id": "cat_pub_3", "name": "Extra Published", "code": "CRS109", "published": True},
+                    {"id": "cat_draft_4", "name": "Hidden Draft", "code": "CRS199", "published": False},
+                ]
+            },
+            "gradeSheets": [
+                ge.normalize_grade_sheet({
+                    "courseId": "crs_old_deleted",
+                    "courseName": "Discrete fall 2026",
+                    "assessmentName": "Quiz 1",
+                    "maxScore": 10,
+                    "records": [{"studentId": "2605560", "studentName": "Student", "score": 9.0, "absent": False}],
+                }),
+            ],
+        }
+        payloads = fsync.build_per_student_grade_payloads(db)
+        self.assertIn("2605560", payloads)
+        courses = payloads["2605560"]["courses"]
+        names = [c["courseName"] for c in courses]
+        self.assertEqual(len(courses), 3, names)
+        self.assertEqual(len(set(names)), 3, names)
+        self.assertNotIn("Hidden Draft", names)
+        by_name = {c["courseName"]: c for c in courses}
+        self.assertTrue(by_name["Discrete fall 2026"]["hasPublishedGrades"])
+        self.assertFalse(by_name["Programming I"]["hasPublishedGrades"])
+        self.assertFalse(by_name["Extra Published"]["hasPublishedGrades"])
 
 
 class TestPersonalGradesModuleNodeVM(unittest.TestCase):

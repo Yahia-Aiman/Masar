@@ -850,6 +850,11 @@ def summarize_grade_sheet_meta(sheet: dict) -> dict:
     }
 
 
+def normalize_course_key(raw) -> str:
+    """Returns a normalized lowercase course name key, or empty string if blank."""
+    return _clean_text(raw).lower()
+
+
 def build_student_personal_grades(grade_sheets: list, student_profile: dict, courses: list = None) -> dict:
     """
     Privacy-strict matcher: returns ONLY assessments matching student_profile['universityId'].
@@ -870,23 +875,30 @@ def build_student_personal_grades(grade_sheets: list, student_profile: dict, cou
         }
 
     course_by_id = {}
+    course_by_cat = {}
     course_by_norm = {}
     for c in (courses or []):
         if not isinstance(c, dict):
             continue
-        cid = str(c.get("id") or "")
-        cname = _clean_text(c.get("name") or "")
-        if cid:
+        cid = str(c.get("id") or "").strip()
+        cat_id = str(c.get("catalogCourseId") or "").strip()
+        cname_key = normalize_course_key(c.get("name") or "")
+        if cid and cid not in course_by_id:
             course_by_id[cid] = c
-        if cname:
-            course_by_norm[cname.lower()] = c
+        if cat_id and cat_id not in course_by_cat:
+            course_by_cat[cat_id] = c
+        if cname_key and cname_key not in course_by_norm:
+            course_by_norm[cname_key] = c
 
     grouped = {}
+    group_matched_course = {}
+    key_by_id = {}
+    key_by_norm_name = {}
     total_earned = 0.0
     total_graded_max = 0.0
     total_assessments = 0
 
-    for sheet in (grade_sheets or []):
+    for sheet_idx, sheet in enumerate(grade_sheets or []):
         if not isinstance(sheet, dict):
             continue
         recs = sheet.get("records") if isinstance(sheet.get("records"), dict) else {}
@@ -894,14 +906,33 @@ def build_student_personal_grades(grade_sheets: list, student_profile: dict, cou
         if not isinstance(rec, dict):
             continue
 
-        cid = str(sheet.get("courseId") or "")
-        cname = str(sheet.get("courseName") or "مادة")
-        cobj = course_by_id.get(cid) or course_by_norm.get(cname.lower())
-        group_key = cid if cid else f"name:{cname.lower()}"
+        raw_cid = str(sheet.get("courseId") or "").strip()
+        raw_cname_clean = _clean_text(sheet.get("courseName") or "")
+        raw_cname_key = raw_cname_clean.lower()
+        raw_cname = raw_cname_clean or "مادة"
+        cobj = (
+            course_by_cat.get(raw_cid)
+            or course_by_id.get(raw_cid)
+            or (course_by_norm.get(raw_cname_key) if raw_cname_key else None)
+        )
+        canonical_id = str(cobj.get("id") or "").strip() if cobj else raw_cid
+        canonical_cat_id = str(cobj.get("catalogCourseId") or "").strip() if cobj else ""
+        canonical_name_clean = _clean_text(cobj.get("name") or "") if cobj else raw_cname_clean
+        norm_name = canonical_name_clean.lower()
+        canonical_name = canonical_name_clean or "مادة"
+
+        group_key = (
+            (key_by_id.get(canonical_id) if canonical_id else None)
+            or (key_by_id.get(canonical_cat_id) if canonical_cat_id else None)
+            or (key_by_id.get(raw_cid) if raw_cid else None)
+            or (key_by_norm_name.get(norm_name) if norm_name else None)
+            or (key_by_norm_name.get(raw_cname_key) if raw_cname_key else None)
+            or (canonical_id if canonical_id else (f"name:{norm_name}" if norm_name else f"unnamed:{sheet_idx}"))
+        )
         if group_key not in grouped:
             grouped[group_key] = {
-                "courseId": cid or (cobj.get("id", "") if cobj else ""),
-                "courseName": (cobj.get("name") if cobj else cname) or cname,
+                "courseId": canonical_id,
+                "courseName": canonical_name,
                 "courseCode": sheet.get("courseCode") or (cobj.get("code", "") if cobj else ""),
                 "color": (cobj.get("color") if cobj else "") or "#6874ee",
                 "assessments": [],
@@ -910,6 +941,21 @@ def build_student_personal_grades(grade_sheets: list, student_profile: dict, cou
                 "percentage": 0.0,
                 "hasPublishedGrades": True,
             }
+            group_matched_course[group_key] = bool(cobj)
+        elif cobj and not group_matched_course.get(group_key):
+            grouped[group_key]["courseId"] = canonical_id
+            grouped[group_key]["courseName"] = canonical_name
+            if not grouped[group_key]["courseCode"]:
+                grouped[group_key]["courseCode"] = sheet.get("courseCode") or cobj.get("code", "")
+            grouped[group_key]["color"] = cobj.get("color") or grouped[group_key]["color"]
+            group_matched_course[group_key] = True
+        if norm_name:
+            key_by_norm_name[norm_name] = group_key
+        if raw_cname_key:
+            key_by_norm_name.setdefault(raw_cname_key, group_key)
+        for alias_id in (canonical_id, raw_cid, canonical_cat_id):
+            if alias_id:
+                key_by_id[alias_id] = group_key
 
         try:
             max_s = float(sheet.get("maxScore") or 10.0)
@@ -964,13 +1010,22 @@ def build_student_personal_grades(grade_sheets: list, student_profile: dict, cou
     for c in (courses or []):
         if not isinstance(c, dict):
             continue
-        cid = str(c.get("id") or "")
+        cid = str(c.get("id") or "").strip()
+        cat_id = str(c.get("catalogCourseId") or "").strip()
         cname = _clean_text(c.get("name") or "")
         if not cname:
             continue
-        if cid in grouped or f"name:{cname.lower()}" in grouped:
+        norm_name = cname.lower()
+        if (
+            (cid and cid in key_by_id)
+            or (cat_id and cat_id in key_by_id)
+            or norm_name in key_by_norm_name
+            or (cid and cid in grouped)
+            or f"name:{norm_name}" in grouped
+        ):
             continue
-        grouped[cid or f"name:{cname.lower()}"] = {
+        pending_key = cid or f"name:{norm_name}"
+        grouped[pending_key] = {
             "courseId": cid,
             "courseName": cname,
             "courseCode": str(c.get("code") or ""),
@@ -981,6 +1036,11 @@ def build_student_personal_grades(grade_sheets: list, student_profile: dict, cou
             "percentage": 0.0,
             "hasPublishedGrades": False,
         }
+        key_by_norm_name[norm_name] = pending_key
+        if cid:
+            key_by_id[cid] = pending_key
+        if cat_id:
+            key_by_id[cat_id] = pending_key
 
     course_cards = []
     for card in grouped.values():
@@ -1020,8 +1080,9 @@ def sanitize_personal_grades_cache(raw):
     if not isinstance(raw, dict):
         return None
     profile = normalize_student_profile(raw.get("profile"))
-    clean_courses = []
-    for c in (raw.get("courses") if isinstance(raw.get("courses"), list) else [])[:40]:
+    deduped_courses = {}
+    dedup_merged = False
+    for idx, c in enumerate((raw.get("courses") if isinstance(raw.get("courses"), list) else [])[:40]):
         if not isinstance(c, dict):
             continue
         color_raw = str(c.get("color") or "#6874ee").strip()
@@ -1043,9 +1104,12 @@ def sanitize_personal_grades_cache(raw):
                 "percentage": pct,
                 "updatedAt": str(a.get("updatedAt") or "").strip()[:60],
             })
-        clean_courses.append({
-            "courseId": _clean_text(c.get("courseId") or "")[:80],
-            "courseName": _clean_text(c.get("courseName") or "مادة")[:160],
+        raw_cname_clean = _clean_text(c.get("courseName") or "")
+        raw_cname_key = raw_cname_clean.lower()
+        clean_cid = _clean_text(c.get("courseId") or "")[:80]
+        card = {
+            "courseId": clean_cid,
+            "courseName": (raw_cname_clean or "مادة")[:160],
             "courseCode": _clean_text(c.get("courseCode") or "")[:32],
             "color": color,
             "assessments": clean_assess,
@@ -1053,19 +1117,65 @@ def sanitize_personal_grades_cache(raw):
             "gradedMaxTotal": max(0.0, _finite_float(c.get("gradedMaxTotal"), 0.0)),
             "percentage": max(0.0, min(1000.0, _finite_float(c.get("percentage"), 0.0))),
             "hasPublishedGrades": bool(c.get("hasPublishedGrades") and clean_assess),
-        })
+        }
+        dedup_key = f"name:{raw_cname_key}" if raw_cname_key else (f"id:{clean_cid}" if clean_cid else f"idx:{idx}")
+        if dedup_key not in deduped_courses:
+            deduped_courses[dedup_key] = card
+        else:
+            dedup_merged = True
+            existing = deduped_courses[dedup_key]
+            seen_a = {}
+            merged_assess = []
+            for a_item in existing["assessments"] + card["assessments"]:
+                a_key = a_item["sheetId"] or f"{a_item['name'].lower()}|{a_item['updatedAt']}"
+                if a_key in seen_a:
+                    continue
+                seen_a[a_key] = True
+                merged_assess.append(a_item)
+            merged_assess = merged_assess[:50]
+            if not existing["hasPublishedGrades"] and card["hasPublishedGrades"]:
+                winner = dict(card)
+            else:
+                winner = dict(existing)
+                if not winner["courseCode"] and card["courseCode"]:
+                    winner["courseCode"] = card["courseCode"]
+            winner["assessments"] = merged_assess
+            earned = 0.0
+            graded_max = 0.0
+            for a_item in merged_assess:
+                if not a_item["absent"] and a_item["score"] is not None:
+                    earned = round(earned + a_item["score"], 2)
+                    graded_max = round(graded_max + a_item["maxScore"], 2)
+            winner["earnedTotal"] = max(0.0, earned)
+            winner["gradedMaxTotal"] = max(0.0, graded_max)
+            winner["percentage"] = round((earned / graded_max) * 100.0, 1) if graded_max > 0 else 0.0
+            winner["hasPublishedGrades"] = bool(merged_assess and (existing["hasPublishedGrades"] or card["hasPublishedGrades"]))
+            deduped_courses[dedup_key] = winner
+    clean_courses = list(deduped_courses.values())
     s_raw = raw.get("summary") if isinstance(raw.get("summary"), dict) else {}
-    return {
-        "ok": True,
-        "needsOnboarding": bool(raw.get("needsOnboarding") or not profile["universityId"]),
-        "profile": profile,
-        "courses": clean_courses,
-        "summary": {
+    if dedup_merged:
+        tot_earned = round(sum(c["earnedTotal"] for c in clean_courses if c["hasPublishedGrades"]), 2)
+        tot_max = round(sum(c["gradedMaxTotal"] for c in clean_courses if c["hasPublishedGrades"]), 2)
+        summary = {
+            "totalEarned": max(0.0, tot_earned),
+            "totalGradedMax": max(0.0, tot_max),
+            "percentage": round((tot_earned / tot_max) * 100.0, 1) if tot_max > 0 else 0.0,
+            "assessmentCount": sum(len(c["assessments"]) for c in clean_courses),
+            "courseCount": sum(1 for c in clean_courses if c["hasPublishedGrades"]),
+        }
+    else:
+        summary = {
             "totalEarned": max(0.0, _finite_float(s_raw.get("totalEarned"), 0.0)),
             "totalGradedMax": max(0.0, _finite_float(s_raw.get("totalGradedMax"), 0.0)),
             "percentage": max(0.0, min(1000.0, _finite_float(s_raw.get("percentage"), 0.0))),
             "assessmentCount": max(0, int(_finite_float(s_raw.get("assessmentCount"), 0))),
             "courseCount": max(0, int(_finite_float(s_raw.get("courseCount"), 0))),
-        },
+        }
+    return {
+        "ok": True,
+        "needsOnboarding": bool(raw.get("needsOnboarding") or not profile["universityId"]),
+        "profile": profile,
+        "courses": clean_courses,
+        "summary": summary,
         "syncedAt": str(raw.get("syncedAt") or _iso_now()).strip()[:60],
     }

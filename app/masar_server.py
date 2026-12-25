@@ -5337,6 +5337,25 @@ if (!cfg.apiKey || !cfg.projectId) {{
             self._send_json(res, 200)
             return
 
+        if p == "/api/admin/studio/grade-claim":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            qs = parse_qs(parsed.query)
+            student_id = str((qs.get("studentId") or [""])[0]).strip()
+            with DB_LOCK:
+                db_copy = {"settings": dict(DB.get("settings") or {})}
+            res = firebase_sync.inspect_student_grade_claim(db_copy, student_id)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
         if p == "/api/admin/studio/cloud-status":
             if is_friend_distribution():
                 self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
@@ -6794,6 +6813,28 @@ if (!cfg.apiKey || !cfg.projectId) {{
             adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
             if not adm_ok:
                 self._send_json(adm_err, adm_status)
+                return
+            if p == "/api/admin/studio/grade-claim/reset":
+                if is_friend_distribution():
+                    self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                    return
+                student_id = str(body.get("studentId") or "").strip()
+                with DB_LOCK:
+                    db_copy = {"settings": dict(DB.get("settings") or {})}
+                res = firebase_sync.reset_student_grade_claim(db_copy, student_id)
+                if res.get("ok"):
+                    with DB_LOCK:
+                        activity_engine.record_event(
+                            DB,
+                            "admin",
+                            "firebase",
+                            "grade_claim_reset",
+                            f"تم فك ربط الرقم الجامعي {res['studentId']} من الحساب السابق ✓",
+                            severity="info",
+                            actor="admin",
+                        )
+                        save_db(DB, trigger_cloud=False)
+                self._send_json(res, 200 if res.get("ok") else (404 if res.get("notFound") else 400))
                 return
             with DB_LOCK:
                 if p == "/api/admin/studio/items":

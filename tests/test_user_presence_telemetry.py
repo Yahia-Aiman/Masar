@@ -478,6 +478,118 @@ class TestAdminStudioUsersEndpoint(_IsolatedServerMixin, unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertEqual(data["summary"]["totalUsers"], 1)
 
+    def test_grade_claim_endpoints_auth_friend_guard_and_flow(self):
+        st_unauth_get, _ = self._req("GET", "/api/admin/studio/grade-claim?studentId=2605560")
+        self.assertIn(st_unauth_get, (401, 403))
+        st_unauth_post, _ = self._req("POST", "/api/admin/studio/grade-claim/reset", {"studentId": "2605560"})
+        self.assertIn(st_unauth_post, (401, 403))
+
+        st_set, setup_res = self._req("POST", "/api/catalog/admin/setup", {"passcode": "TestPass123!"})
+        self.assertEqual(st_set, 200, setup_res)
+        adm = {"X-Masar-Admin-Token": setup_res["token"]}
+
+        with mock.patch.object(srv, "is_friend_distribution", return_value=True):
+            st_fg, _ = self._req("GET", "/api/admin/studio/grade-claim?studentId=2605560", extra_headers=adm)
+            self.assertEqual(st_fg, 403)
+            st_fp, _ = self._req("POST", "/api/admin/studio/grade-claim/reset", {"studentId": "2605560"}, extra_headers=adm)
+            self.assertEqual(st_fp, 403)
+
+        inspect_fake = {
+            "ok": True, "exists": True, "studentId": "2605560",
+            "claimed": True, "claimedUid": "u_test", "claimedEmail": "test@example.com",
+            "claimedName": "Test User", "syncedAt": "2026-12-25T20:00:00Z",
+        }
+        with mock.patch.object(srv.firebase_sync, "inspect_student_grade_claim", return_value=inspect_fake):
+            st_i, res_i = self._req("GET", "/api/admin/studio/grade-claim?studentId=2605560", extra_headers=adm)
+        self.assertEqual(st_i, 200, res_i)
+        self.assertTrue(res_i["claimed"])
+        self.assertNotIn("payloadJson", res_i)
+
+        reset_fake = {
+            "ok": True, "studentId": "2605560",
+            "previousClaimedUid": "u_test", "claimed": False, "claimedUid": "", "wasClaimed": True,
+        }
+        with mock.patch.object(srv.firebase_sync, "reset_student_grade_claim", return_value=reset_fake):
+            st_r, res_r = self._req("POST", "/api/admin/studio/grade-claim/reset", {"studentId": "2605560"}, extra_headers=adm)
+        self.assertEqual(st_r, 200, res_r)
+        self.assertFalse(res_r["claimed"])
+        self.assertEqual(res_r["claimedUid"], "")
+
+    def test_firebase_grade_claim_helpers_and_admin_studio_ui(self):
+        fake_db = {
+            "settings": {
+                "firebaseConfig": {"apiKey": "key", "projectId": "proj"},
+                "firebaseUid": "owner_1",
+                "firebaseRefreshToken": "rtok",
+            }
+        }
+        # Invalid ID rejected
+        self.assertFalse(firebase_sync.inspect_student_grade_claim(fake_db, "12")["ok"])
+        self.assertFalse(firebase_sync.reset_student_grade_claim(fake_db, "12")["ok"])
+
+        # Missing doc
+        with mock.patch.object(firebase_sync, "exchange_refresh_token", return_value="tok"), \
+             mock.patch.object(firebase_sync, "firestore_get_doc", return_value=None):
+            r_miss = firebase_sync.inspect_student_grade_claim(fake_db, "2605560")
+            self.assertTrue(r_miss["ok"])
+            self.assertFalse(r_miss["exists"])
+            r_rmiss = firebase_sync.reset_student_grade_claim(fake_db, "2605560")
+            self.assertFalse(r_rmiss["ok"])
+            self.assertTrue(r_rmiss["notFound"])
+
+        # Claimed doc lookup resolves user_presence email/name & NEVER leaks payloadJson
+        def _fake_get(proj, path, tok):
+            if path == "student_grades/2605560":
+                return {
+                    "fields": {
+                        "universityId": {"stringValue": "2605560"},
+                        "ownerUid": {"stringValue": "owner_1"},
+                        "claimedUid": {"stringValue": "friend_test_uid"},
+                        "syncedAt": {"stringValue": "2026-12-25T20:00:00Z"},
+                        "payloadJson": {"stringValue": '{"secret":"100"}'},
+                    }
+                }
+            if path == "user_presence/friend_test_uid":
+                return {
+                    "fields": {
+                        "email": {"stringValue": "tester@example.com"},
+                        "displayName": {"stringValue": "Tester"},
+                    }
+                }
+            return None
+
+        with mock.patch.object(firebase_sync, "exchange_refresh_token", return_value="tok"), \
+             mock.patch.object(firebase_sync, "firestore_get_doc", side_effect=_fake_get), \
+             mock.patch.object(firebase_sync, "firestore_patch_doc", return_value={}) as m_patch:
+            info = firebase_sync.inspect_student_grade_claim(fake_db, "٢٦٠٥٥٦٠")
+            self.assertTrue(info["ok"])
+            self.assertTrue(info["claimed"])
+            self.assertEqual(info["claimedEmail"], "tester@example.com")
+            self.assertEqual(info["claimedName"], "Tester")
+            self.assertNotIn("secret", json.dumps(info))
+            self.assertNotIn("payloadJson", info)
+
+            rst = firebase_sync.reset_student_grade_claim(fake_db, "2605560")
+            self.assertTrue(rst["ok"])
+            self.assertTrue(rst["wasClaimed"])
+            self.assertEqual(rst["previousClaimedUid"], "friend_test_uid")
+            self.assertFalse(rst["claimed"])
+            m_patch.assert_called_once()
+            _, kwargs = m_patch.call_args
+            self.assertEqual(kwargs.get("update_mask"), ["claimedUid"])
+
+        # Non-owner doc rejected
+        other_doc = {"fields": {"ownerUid": {"stringValue": "other_owner"}, "claimedUid": {"stringValue": "u2"}}}
+        with mock.patch.object(firebase_sync, "exchange_refresh_token", return_value="tok"), \
+             mock.patch.object(firebase_sync, "firestore_get_doc", return_value=other_doc):
+            r_other = firebase_sync.reset_student_grade_claim(fake_db, "2605560")
+            self.assertFalse(r_other["ok"])
+
+        # Admin Studio UI contains claim unbind controls with zero inline handlers
+        studio_js = (ROOT / "app" / "ui" / "masar-admin-studio.js").read_text(encoding="utf-8")
+        for token in ('data-mas-claim-id="1"', 'data-mas="checkGradeClaim"', 'data-mas="resetGradeClaim"'):
+            self.assertIn(token, studio_js)
+
 
 if __name__ == "__main__":
     unittest.main()

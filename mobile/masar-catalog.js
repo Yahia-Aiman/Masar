@@ -549,6 +549,7 @@
     try {
       let raw = null;
       try { raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null'); } catch { raw = null; }
+      const rawExisted = Boolean(raw && typeof raw === 'object');
       const initNow = new Date().toISOString();
       if (!raw || typeof raw !== 'object') {
         raw = {
@@ -592,6 +593,7 @@
       let added = 0;
       let removedCourses = 0;
       let removedItems = 0;
+      let anyChanged = false;
 
       // Deduplicate courses sharing the same catalogCourseId (prefer non-crs_cat_ canonical ID)
       {
@@ -631,6 +633,7 @@
           raw.tasks.forEach((t) => {
             if (t && remap.has(String(t.courseId || ''))) t.courseId = remap.get(String(t.courseId));
           });
+          anyChanged = true;
         }
       }
 
@@ -754,14 +757,33 @@
           raw.courses.push(crs);
           added += 1;
         } else {
+          const prevCatId = crs.catalogCourseId;
+          const prevCatVer = crs.catalogVersion;
+          const prevFoldersJson = JSON.stringify(crs.teamsFolders || []);
+          const nextCatVer = cat.version || 1;
+          let crsChanged = (prevCatId !== cat.id || prevCatVer !== nextCatVer);
           crs.catalogCourseId = cat.id;
-          crs.catalogVersion = cat.version || 1;
+          crs.catalogVersion = nextCatVer;
           if (Array.isArray(cat.teamsFolders) && cat.teamsFolders.length) {
-            crs.teamsFolders = mergeTeamsFolders(crs.teamsFolders, cat.teamsFolders);
+            const nextFolders = mergeTeamsFolders(crs.teamsFolders, cat.teamsFolders);
+            if (JSON.stringify(nextFolders) !== prevFoldersJson) {
+              crs.teamsFolders = nextFolders;
+              crsChanged = true;
+            }
           }
-          crs.updatedAt = now;
+          if (crs.id && raw.deletedIds[crs.id]) {
+            delete raw.deletedIds[crs.id];
+            crsChanged = true;
+          }
+          if (crsChanged) {
+            crs.updatedAt = now;
+            anyChanged = true;
+          }
         }
-        if (crs.id) delete raw.deletedIds[crs.id];
+        if (crs.id && raw.deletedIds[crs.id]) {
+          delete raw.deletedIds[crs.id];
+          anyChanged = true;
+        }
 
         for (const lec of cat.lectures || []) {
           const lecFolderPath = Array.isArray(lec.folderPath) && lec.folderPath.length
@@ -823,7 +845,20 @@
             : `كتالوج ${cat.code || cat.name}`;
           const ex = raw.tasks.find((t) => t.catalogItemId === lec.id);
           if (ex) {
-            if (ex.id) delete raw.deletedIds[ex.id];
+            const hadDeleted = Boolean(ex.id && raw.deletedIds[ex.id]);
+            if (ex.id && raw.deletedIds[ex.id]) delete raw.deletedIds[ex.id];
+            const prevSnap = JSON.stringify({
+              title: ex.title,
+              notes: ex.notes,
+              source: ex.source,
+              sourceType: ex.sourceType,
+              folder: ex.folder,
+              folderPath: ex.folderPath,
+              modifiedAt: ex.modifiedAt,
+              modifiedBy: ex.modifiedBy,
+              fileType: ex.fileType,
+              attachments: ex.attachments,
+            });
             ex.title = lec.title;
             if (lec.notes && !ex.notes) ex.notes = lec.notes;
             if (lecSource && (!ex.source || ex.source === 'manual' || lecSource === 'teams')) ex.source = lecSource;
@@ -853,7 +888,22 @@
                 if (k) byName.set(k, ex.attachments.length - 1);
               }
             }
-            ex.updatedAt = now;
+            const nextSnap = JSON.stringify({
+              title: ex.title,
+              notes: ex.notes,
+              source: ex.source,
+              sourceType: ex.sourceType,
+              folder: ex.folder,
+              folderPath: ex.folderPath,
+              modifiedAt: ex.modifiedAt,
+              modifiedBy: ex.modifiedBy,
+              fileType: ex.fileType,
+              attachments: ex.attachments,
+            });
+            if (hadDeleted || nextSnap !== prevSnap) {
+              ex.updatedAt = now;
+              anyChanged = true;
+            }
           } else {
             const newTid = `tsk_cat_${lec.id}`;
             delete raw.deletedIds[newTid];
@@ -902,14 +952,34 @@
         for (const item of cat.schedule || []) {
           const ex = raw.tasks.find((t) => t.catalogItemId === item.id);
           if (ex) {
-            if (ex.id) delete raw.deletedIds[ex.id];
+            const hadDeleted = Boolean(ex.id && raw.deletedIds[ex.id]);
+            if (ex.id && raw.deletedIds[ex.id]) delete raw.deletedIds[ex.id];
+            const prevSnap = JSON.stringify({
+              courseId: ex.courseId,
+              catalogCourseId: ex.catalogCourseId,
+              type: ex.type,
+              title: ex.title,
+              dueAt: ex.dueAt,
+              location: ex.location,
+            });
             ex.courseId = crs.id;
             ex.catalogCourseId = cat.id;
             if (item.type) ex.type = item.type;
             ex.title = item.title;
             if (item.dueAt) ex.dueAt = item.dueAt;
             if (item.location) ex.location = item.location;
-            ex.updatedAt = now;
+            const nextSnap = JSON.stringify({
+              courseId: ex.courseId,
+              catalogCourseId: ex.catalogCourseId,
+              type: ex.type,
+              title: ex.title,
+              dueAt: ex.dueAt,
+              location: ex.location,
+            });
+            if (hadDeleted || nextSnap !== prevSnap) {
+              ex.updatedAt = now;
+              anyChanged = true;
+            }
           } else {
             const dueMs = item.dueAt ? Date.parse(item.dueAt) : NaN;
             if (Number.isFinite(dueMs) && dueMs < Date.now()) continue;
@@ -973,10 +1043,15 @@
             }
           }
         }
+        if (dedupedTasks.length !== raw.tasks.length) {
+          anyChanged = true;
+        }
         raw.tasks = dedupedTasks;
       }
-      raw.updatedAt = now;
-      localStorage.setItem(LS_MOBILE_STATE, JSON.stringify(raw));
+      if (explicitEdit || added > 0 || removedCourses > 0 || removedItems > 0 || anyChanged || !rawExisted) {
+        raw.updatedAt = now;
+        localStorage.setItem(LS_MOBILE_STATE, JSON.stringify(raw));
+      }
       if (explicitEdit) {
         try { localStorage.setItem('masar.pwa.pendingPush', '1'); } catch {}
       }

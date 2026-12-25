@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.34';
+const APP_BUILD = '2026.12.25.35';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -412,6 +412,7 @@ let fbAuth = null;
 let fbDb = null;
 let currentUser = null;
 let unsubSnapshot = null;
+let initialCloudExtrasUid = '';
 let swReg = null;
 let deferredInstallPrompt = null;
 let lastDialogKind = '';
@@ -978,13 +979,14 @@ async function pullPublicCatalogFromCloud({ forceServer = true } = {}) {
         courses: pubCourses
       };
       dbState.settings = { ...(dbState.settings || {}), lastCatalogSyncAt: isoNow() };
-      saveLocalState();
+      saveLocalState(false);
       pulled = true;
     } else {
       dbState.settings = { ...(dbState.settings || {}), lastCatalogSyncAt: isoNow() };
       saveLocalState(false);
     }
-    if ((pulled || forceServer) && Array.isArray(dbState.enrolledCourseIds) && dbState.enrolledCourseIds.length > 0 && window.MasarCatalog?.syncEnrolledFromCatalog) {
+    const missingEnrolledCourse = Array.isArray(dbState.enrolledCourseIds) && dbState.enrolledCourseIds.some((cid) => !dbState.courses.some((c) => c && (c.catalogCourseId === cid || c.id === cid || c.id === 'crs_cat_' + cid)));
+    if ((pulled || missingEnrolledCourse) && Array.isArray(dbState.enrolledCourseIds) && dbState.enrolledCourseIds.length > 0 && window.MasarCatalog?.syncEnrolledFromCatalog) {
       try {
         window.MasarCatalog.syncEnrolledFromCatalog({ reconcileRemovals: false });
         dbState = loadLocalState();
@@ -1035,7 +1037,7 @@ async function pullStudentGradesFromCloud(universityId, { forceServer = true } =
         syncedAt: parsed.syncedAt || isoNow()
       };
       dbState.myGradesCache = merged;
-      saveLocalState();
+      saveLocalState(false);
       window.MasarPersonalGrades?.setSyncedData?.(merged, false);
       return { ok: true, data: merged };
     }
@@ -1172,6 +1174,7 @@ async function initFirebase() {
       currentUser = user || null;
       if (unsubSnapshot) { unsubSnapshot(); unsubSnapshot = null; }
       if (!user) {
+        initialCloudExtrasUid = '';
         updateSyncPill('offline', 'سجّل بجوجل');
         render();
         return;
@@ -1179,22 +1182,25 @@ async function initFirebase() {
       const ref = fsMod.doc(fbDb, 'users', user.uid, 'masar', 'state');
       unsubSnapshot = fsMod.onSnapshot(ref, (snap) => {
         let parseFailed = false;
+        let needPush = false;
+        const isLocalPendingEcho = Boolean(snap.metadata && snap.metadata.hasPendingWrites);
         if (snap.exists()) {
           const pj = snap.data()?.payloadJson;
           if (pj) {
             try {
               const cloudObj = JSON.parse(pj);
-              const { needPush, newlyArrived } = mergeCloudSnapshot(cloudObj);
-              if (newlyArrived.length > 0) notifyNewSyncedItems(newlyArrived);
-              if (needPush) scheduleCloudPush();
+              const mergeRes = mergeCloudSnapshot(cloudObj);
+              needPush = Boolean(mergeRes.needPush);
+              if (mergeRes.newlyArrived.length > 0) notifyNewSyncedItems(mergeRes.newlyArrived);
             } catch (err) {
               parseFailed = true;
               syncStatus.error = err?.message || 'خطأ قراءة بيانات السحابة';
             }
           }
         } else if (dbState.tasks.length > 0 || dbState.courses.length > 0) {
-          scheduleCloudPush();
+          needPush = true;
         }
+        if (needPush && !isLocalPendingEcho) scheduleCloudPush();
         firstSnapshotDone = true;
         checkUpcomingDeadlinesForMobileAlerts();
         syncStatus.lastAt = isoNow();
@@ -1204,8 +1210,9 @@ async function initFirebase() {
           updateSyncPill(navigator.onLine ? 'live' : 'offline', navigator.onLine ? 'متزامن ✓' : 'أوفلاين ✓');
         }
         render();
-        // Auto-pull Shared Public Catalog & Student Grades immediately on Google sign-in
-        if (navigator.onLine) {
+        // Auto-pull Shared Public Catalog & Student Grades once per Google sign-in session
+        if (navigator.onLine && initialCloudExtrasUid !== user.uid) {
+          initialCloudExtrasUid = user.uid;
           void (async () => {
             const pc = await pullPublicCatalogFromCloud({ forceServer: true });
             const pg = dbState.settings?.studentProfile?.universityId
@@ -1681,16 +1688,12 @@ function nav() {
   const leftSec = focusSession ? remaining() : timerPresetMins * 60;
   const timerActive = Boolean(focusSession && (focusSession.end || leftSec !== focusSession.total));
   const actErr = syncStatus.kind === 'err' && Boolean(syncStatus.error || syncStatus.label);
-  const actBusy = syncStatus.kind === 'idle' && /جاري/.test(String(syncStatus.label || ''));
-  const showIsland = timerActive || actBusy || actErr;
+  const showIsland = timerActive || actErr;
   let islandCls = 'island';
   let islandInner = '';
   if (actErr) {
     islandCls += ' is-error';
     islandInner = icon('alert', '', 15) + '<span>' + esc(syncStatus.label || 'خطأ مزامنة') + '</span>';
-  } else if (actBusy) {
-    islandCls += ' is-sync';
-    islandInner = icon('sync', '', 15) + '<span>' + esc(syncStatus.label || 'جاري المزامنة') + '</span>';
   } else if (timerActive) {
     islandInner = (focusSession?.end
       ? '<span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>'

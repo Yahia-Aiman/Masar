@@ -10,6 +10,8 @@ Focused P0 regression tests for:
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -260,15 +262,141 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
             self.assertIn('data-act="allDue" data-v="undated"', txt, rel)
             self.assertIn("const datedActive = all.filter((t) => !isDone(t) && taskLocalParts(t).hasDate);", txt, rel)
 
-    def test_pwa_v34_and_catalog_parity(self):
-        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.34")
+    def test_pwa_v35_and_catalog_parity(self):
+        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.35")
         ver = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(ver["build"], "2026.12.25.34")
-        self.assertIn("masar-pwa-v34", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(ver["build"], "2026.12.25.35")
+        self.assertIn("masar-pwa-v35", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
         self.assertEqual(
             (ROOT / "app" / "ui" / "masar-catalog.js").read_bytes(),
             (ROOT / "mobile" / "masar-catalog.js").read_bytes(),
         )
+
+    def test_no_sync_loop_and_no_nav_layout_shift_on_routine_sync(self):
+        mob_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
+        desk_js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
+
+        # 1. pullPublicCatalogFromCloud and pullStudentGradesFromCloud must use saveLocalState(false)
+        pc_start = mob_js.index("async function pullPublicCatalogFromCloud(")
+        pc_end = mob_js.index("async function pullStudentGradesFromCloud(", pc_start)
+        pc_body = mob_js[pc_start:pc_end]
+        self.assertNotIn("saveLocalState();", pc_body)
+        self.assertIn("saveLocalState(false);", pc_body)
+
+        pg_start = pc_end
+        pg_end = mob_js.index("function syncFromLocalStorageAndPush()", pg_start)
+        pg_body = mob_js[pg_start:pg_end]
+        self.assertNotIn("saveLocalState();", pg_body)
+        self.assertIn("saveLocalState(false);", pg_body)
+
+        # 2. onSnapshot runs catalog/grades auto-pull once per signed-in user session & guards local pending echo
+        self.assertIn("let initialCloudExtrasUid = '';", mob_js)
+        self.assertIn("if (navigator.onLine && initialCloudExtrasUid !== user.uid)", mob_js)
+        self.assertIn("hasPendingWrites", mob_js)
+
+        # 3. Routine background sync (actBusy / actDone) must NOT shift nav buttons
+        self.assertIn("const showIsland = timerActive || actErr;", mob_js)
+        self.assertIn("const showIsland = timerActive || actErr;", desk_js)
+
+    def test_catalog_sync_enrolled_is_idempotent_node_vm(self):
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        cat_path = str((ROOT / "mobile" / "masar-catalog.js").resolve()).replace("\\", "/")
+        script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync('{cat_path}', 'utf8');
+const store = {{}};
+const sampleCatalog = {{
+  version: 5,
+  updatedAt: '2026-12-25T20:00:00.000Z',
+  courses: [{{
+    id: 'cat_1',
+    name: 'Discrete',
+    code: 'CRS102',
+    color: '#59daba',
+    version: 2,
+    published: true,
+    teamsFolders: [{{ folder: 'General', path: ['General'], modifiedAt: '2026-12-25', modifiedBy: '' }}],
+    lectures: [{{
+      id: 'lec_1',
+      title: 'Lecture 1',
+      folder: 'General',
+      folderPath: ['General'],
+      source: 'teams',
+      modifiedAt: '2026-12-25',
+      modifiedBy: 'Doc',
+      fileType: 'pdf',
+      files: [{{ id: 'f_1', name: 'Lec1.pdf', url: 'https://drive.google.com/file/d/AbCd1234/view', driveFileId: 'AbCd1234' }}],
+    }}],
+    schedule: [{{
+      id: 'sch_1',
+      title: 'Final Exam',
+      type: 'exam',
+      dueAt: '2030-01-15T10:00:00Z',
+      location: 'Hall A',
+    }}],
+  }}],
+}};
+store['masar.pwa.state.v3'] = JSON.stringify({{
+  schemaVersion: 3,
+  updatedAt: '2026-12-25T20:00:00.000Z',
+  settings: {{ activeSemesterId: 'sem_current', updatedAt: '2026-12-25T20:00:00.000Z' }},
+  semesters: [{{ id: 'sem_current', name: 'Current', status: 'active' }}],
+  courses: [],
+  tasks: [],
+  catalog: sampleCatalog,
+  enrolledCourseIds: ['cat_1'],
+  enrolledUpdatedAt: '2026-12-25T20:00:00.000Z',
+  deletedIds: {{}},
+}});
+const ctx = {{
+  window: null,
+  globalThis: null,
+  location: {{ hostname: 'masar-c074a.web.app', pathname: '/' }},
+  localStorage: {{
+    getItem: (k) => Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null,
+    setItem: (k, v) => {{ store[k] = String(v); }},
+    removeItem: (k) => {{ delete store[k]; }},
+  }},
+  document: {{
+    readyState: 'loading',
+    head: {{ appendChild: () => {{}} }},
+    createElement: () => ({{ id: '', textContent: '', setAttribute: () => {{}} }}),
+    querySelector: (s) => (s && s.includes('mobile-app.js') ? {{}} : null),
+    getElementById: () => null,
+    addEventListener: () => {{}},
+  }},
+  dispatchEvent: () => {{}},
+  addEventListener: () => {{}},
+  CustomEvent: class CustomEvent {{ constructor(t, o) {{ this.type = t; this.detail = o && o.detail; }} }},
+  navigator: {{ onLine: true }},
+  URL, Date, Math, Number, String, Array, Object, JSON, RegExp, Boolean, Set, Map, Promise, parseInt, setTimeout, clearTimeout,
+}};
+ctx.window = ctx;
+ctx.globalThis = ctx;
+vm.runInNewContext(code, ctx);
+const r1 = ctx.MasarCatalog.syncEnrolledFromCatalog({{ reconcileRemovals: false }});
+const after1 = JSON.parse(store['masar.pwa.state.v3']);
+const raw1 = store['masar.pwa.state.v3'];
+const crsTs1 = after1.courses[0].updatedAt;
+const lecTs1 = after1.tasks.find((t) => t.catalogItemId === 'lec_1').updatedAt;
+const schTs1 = after1.tasks.find((t) => t.catalogItemId === 'sch_1').updatedAt;
+const waitUntil = Date.now() + 25;
+while (Date.now() < waitUntil) {{}}
+const r2 = ctx.MasarCatalog.syncEnrolledFromCatalog({{ reconcileRemovals: false }});
+const after2 = JSON.parse(store['masar.pwa.state.v3']);
+const raw2 = store['masar.pwa.state.v3'];
+if (!r1.ok || !r2.ok) throw new Error('sync failed');
+if (after2.courses[0].updatedAt !== crsTs1) throw new Error('course.updatedAt mutated on no-op sync');
+if (after2.tasks.find((t) => t.catalogItemId === 'lec_1').updatedAt !== lecTs1) throw new Error('lec updatedAt mutated on no-op sync');
+if (after2.tasks.find((t) => t.catalogItemId === 'sch_1').updatedAt !== schTs1) throw new Error('sch updatedAt mutated on no-op sync');
+if (raw2 !== raw1) throw new Error('localStorage rewritten on no-op sync');
+console.log('IDEMPOTENT_SYNC_PASS');
+"""
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False, encoding="utf-8")
+        self.assertEqual(res.returncode, 0, f"Idempotent sync VM test failed:\\n{res.stdout}\\n{res.stderr}")
+        self.assertIn("IDEMPOTENT_SYNC_PASS", res.stdout)
 
     def test_mobile_enrollment_save_initializes_empty_state_and_avoids_race(self):
         cat_txt = (ROOT / "mobile" / "masar-catalog.js").read_text(encoding="utf-8")

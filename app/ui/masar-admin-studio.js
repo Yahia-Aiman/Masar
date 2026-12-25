@@ -72,6 +72,9 @@
     usersLoading: false,
     usersFilter: '',
     usersOnlyErrors: false,
+    claimStudentId: '',
+    claimBusy: false,
+    claimResult: null,
     importBusy: false,
     importMsg: '',
     savedScrollY: 0,
@@ -826,6 +829,34 @@
         : (ud && ud.ok === false && ud.error
           ? '<div class="panel pad" style="border:1px solid var(--warn);margin-bottom:14px"><small style="color:var(--warn)">' + esc(ud.error) + '</small></div>'
           : '');
+      const cr = state.claimResult;
+      let claimResultHtml = '';
+      if (cr) {
+        if (!cr.ok) {
+          claimResultHtml = '<div style="font-size:12px;color:var(--bad);background:rgba(244,63,94,.08);padding:8px 10px;border-radius:8px">' + esc(cr.error || 'تعذر فحص حالة الربط.') + '</div>';
+        } else if (cr.resetDone) {
+          claimResultHtml = '<div style="font-size:12px;color:var(--good);background:rgba(89,218,186,.10);padding:8px 10px;border-radius:8px">تم فك ربط الرقم الجامعي <bdi dir="ltr"><strong>' + esc(cr.studentId) + '</strong></bdi> بنجاح ✓ — يقدر الطالب دلوقتي يفتح «الدرجات» ويضغط «تحديث» من حسابه.</div>';
+        } else if (cr.exists === false) {
+          claimResultHtml = '<div style="font-size:12px;color:var(--warn);background:rgba(251,191,36,.10);padding:8px 10px;border-radius:8px">لا توجد درجات منشورة على السحابة للرقم <bdi dir="ltr"><strong>' + esc(cr.studentId) + '</strong></bdi> بعد — اضغط «نشر الكتالوج والدرجات للسحابة» أولاً.</div>';
+        } else if (cr.claimed) {
+          const who = cr.claimedName || cr.claimedEmail
+            ? (esc(cr.claimedName || 'مستخدم مسار') + (cr.claimedEmail ? ' (<bdi dir="ltr">' + esc(cr.claimedEmail) + '</bdi>)' : ''))
+            : ('UID: <bdi dir="ltr">' + esc(cr.claimedUid) + '</bdi>');
+          claimResultHtml = '<div style="font-size:12px;color:var(--warn);background:rgba(251,191,36,.10);padding:8px 10px;border-radius:8px">الرقم <bdi dir="ltr"><strong>' + esc(cr.studentId) + '</strong></bdi> مرتبط حالياً بحساب: ' + who + ' — اضغط «فك الربط الآن» لإتاحته لصاحبه الحقيقي.</div>';
+        } else {
+          claimResultHtml = '<div style="font-size:12px;color:var(--good);background:rgba(89,218,186,.10);padding:8px 10px;border-radius:8px">الرقم <bdi dir="ltr"><strong>' + esc(cr.studentId) + '</strong></bdi> متاح للربط ✓ — غير مقفول على أي حساب Google حالياً.</div>';
+        }
+      }
+      const claimCardHtml = '<div class="panel pad" style="display:grid;gap:10px;margin-bottom:14px">' +
+        '<div><strong style="font-size:14px">فك ربط الرقم الجامعي (درجات الطلاب)</strong>' +
+        '<div class="muted" style="font-size:12px;margin-top:2px">لو طالب جرب رقمه على حساب تاني أو ظهرت له رسالة «هذا الرقم الجامعي مرتبط بحساب جوجل آخر»، افحصه أو فك ربطه من هنا مباشرة.</div></div>' +
+        '<div class="row tight wrap">' +
+        '<input class="mas-filter-input" style="flex:1;min-width:190px" dir="ltr" data-mas-claim-id="1" placeholder="اكتب الرقم الجامعي (مثال: 2605560)" value="' + esc(state.claimStudentId) + '">' +
+        '<button type="button" class="outline" style="height:38px;padding:0 14px" data-mas="checkGradeClaim"' + (state.claimBusy ? ' disabled' : '') + '>' + (state.claimBusy ? 'جاري التنفيذ...' : 'فحص الربط') + '</button>' +
+        '<button type="button" class="primary" style="height:38px;padding:0 14px" data-mas="resetGradeClaim"' + (state.claimBusy ? ' disabled' : '') + '>فك الربط الآن</button>' +
+        '</div>' +
+        claimResultHtml +
+        '</div>';
       const coursePills = Array.isArray(sum.courseCounts) && sum.courseCounts.length
         ? '<div class="panel pad" style="display:grid;gap:8px;margin-bottom:14px"><strong style="font-size:13px">توزيع المواد المسجّلة بين المستخدمين</strong>' +
           '<div class="row tight wrap">' + sum.courseCounts.map((c) => (
@@ -870,6 +901,7 @@
         '<div class="panel pad"><small class="muted">على نسخة قديمة</small><div style="font-size:24px;font-weight:700;color:' + (Number(sum.outdatedUsers || 0) > 0 ? 'var(--warn)' : 'var(--good)') + '">' + Number(sum.outdatedUsers || 0) + '</div></div>' +
         '<div class="panel pad"><small class="muted">أخطاء مزامنة</small><div style="font-size:24px;font-weight:700;color:' + (Number(sum.errorUsers || 0) > 0 ? 'var(--bad)' : 'var(--good)') + '">' + Number(sum.errorUsers || 0) + '</div></div>' +
         '</div>' +
+        claimCardHtml +
         coursePills +
         '<div class="mas-log-filters" style="margin-bottom:12px">' +
         '<input class="mas-filter-input" data-mas-users-q="1" placeholder="ابحث بالاسم، الإيميل، المادة، النسخة، أو الخطأ..." value="' + esc(state.usersFilter) + '">' +
@@ -1268,6 +1300,43 @@
     }
     else if (act === 'refreshUsers') { void loadUsersPresence(); }
     else if (act === 'toggleUsersErrors') { state.usersOnlyErrors = !state.usersOnlyErrors; render(); }
+    else if (act === 'checkGradeClaim') {
+      const sid = String(state.claimStudentId || '').trim();
+      if (!sid) { showToast('اكتب الرقم الجامعي أولاً.'); return; }
+      state.claimBusy = true;
+      render();
+      try {
+        const r = await apiReq('GET', '/api/admin/studio/grade-claim?studentId=' + encodeURIComponent(sid));
+        state.claimResult = (r && r.data && typeof r.data === 'object') ? r.data : { ok: false, error: 'تعذر فحص حالة الربط.' };
+      } catch {
+        state.claimResult = { ok: false, error: 'تعذر الاتصال بخادم مسار المحلي.' };
+      } finally {
+        state.claimBusy = false;
+        render();
+      }
+    }
+    else if (act === 'resetGradeClaim') {
+      const sid = String(state.claimStudentId || '').trim();
+      if (!sid) { showToast('اكتب الرقم الجامعي أولاً.'); return; }
+      if (!global.confirm('هل تريد فك ربط الرقم الجامعي ' + sid + ' من حساب Google المرتبط به حالياً ليتمكن صاحبه الحقيقي من الدخول به؟')) return;
+      state.claimBusy = true;
+      render();
+      try {
+        const r = await apiReq('POST', '/api/admin/studio/grade-claim/reset', { studentId: sid });
+        if (r && r.ok && r.data && r.data.ok) {
+          state.claimResult = { ...r.data, exists: true, resetDone: true };
+          showToast('تم فك ربط الرقم الجامعي ' + r.data.studentId + ' بنجاح ✓');
+        } else {
+          state.claimResult = (r && r.data && typeof r.data === 'object') ? r.data : { ok: false, error: 'تعذر فك ربط الرقم الجامعي.' };
+          showToast((state.claimResult && state.claimResult.error) || 'تعذر فك ربط الرقم الجامعي.');
+        }
+      } catch {
+        state.claimResult = { ok: false, error: 'تعذر الاتصال بخادم مسار المحلي.' };
+      } finally {
+        state.claimBusy = false;
+        render();
+      }
+    }
     else if (act === 'copyRulesFromStudio') {
       global.dispatchEvent(new CustomEvent('masar:copy-firestore-rules'));
       showToast('تم إرسال أمر نسخ قواعد Firestore المحدثة ✓');
@@ -1494,6 +1563,8 @@
       render();
       const next = rootEl.querySelector('[data-mas-users-q="1"]');
       if (next) { next.focus(); try { next.setSelectionRange(cur, cur); } catch {} }
+    } else if (e.target.dataset.masClaimId === '1') {
+      state.claimStudentId = e.target.value || '';
     }
   }
 

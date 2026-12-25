@@ -746,25 +746,17 @@ function nav() {
   ];
   const leftSec = focusSession ? remaining() : timerPresetMins * 60;
   const timerActive = Boolean(focusSession && (focusSession.end || leftSec !== focusSession.total));
-  const actBusy = Boolean(activityState && activityState.busy);
   const actErr = Boolean(activityState && activityState.kind === 'error' && activityState.error);
-  const actDone = Boolean(activityState && activityState.kind === 'sync_done' && activityState.label);
-  const showIsland = timerActive || actBusy || actErr || actDone;
+  const showIsland = timerActive || actErr;
   let islandInner = '';
   let islandCls = 'island';
   if (actErr) {
     islandCls += ' is-error';
     islandInner = icon('alert', '', 15) + '<span>' + esc(activityState.label || 'خطأ مزامنة') + '</span>';
-  } else if (actBusy) {
-    islandCls += ' is-sync';
-    islandInner = icon('sync', '', 15) + '<span>' + esc(activityState.label || 'جاري المزامنة') + '</span>';
   } else if (timerActive) {
     islandInner = (focusSession?.end
       ? '<span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>'
       : icon('pause', '', 14)) + '<bdi class="clock">' + fmt(leftSec) + '</bdi>';
-  } else if (actDone) {
-    islandCls += ' is-sync';
-    islandInner = icon('check', '', 15) + '<span>' + esc(activityState.label) + '</span>';
   }
 
   const rawDisplay = String(dbState.settings?.displayName || '').trim();
