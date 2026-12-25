@@ -1992,6 +1992,7 @@
       <div class="mc-status-bar">
         <span>وضع الأدمن مفعّل (v${state.catalog.version || 1}) — تحكّم كامل فيما يظهر «عندي» وما يظهر «لأصحابي».</span>
         <div class="mc-row-actions">
+          ${!isMobileApp() ? `<button type="button" class="mc-btn success" data-action="mirror-drive" ${state.busyAction ? 'disabled' : ''}>رفع ملفات PDF إلى Google Drive (للموبايل)</button>` : ''}
           ${window.MasarAdminStudio ? '<button type="button" class="mc-btn primary" data-action="open-admin-studio">لوحة الإدارة المتكاملة</button>' : ''}
           <button type="button" class="mc-btn" data-action="admin-lock">قفل الأدمن</button>
         </div>
@@ -2171,6 +2172,41 @@
       closeModal();
       if (window.MasarAdminStudio && typeof window.MasarAdminStudio.open === 'function') {
         window.MasarAdminStudio.open({ adminToken: tok });
+      }
+    });
+    dlg.querySelector('[data-action="mirror-drive"]')?.addEventListener('click', async () => {
+      state.busyAction = true;
+      renderDialog();
+      try {
+        const resp = await fetch('/api/catalog/mirror-drive', { method: 'POST', headers: apiHeaders(), body: '{}' });
+        const data = await resp.json().catch(() => ({}));
+        if (data.needsAuth && data.authUrl) {
+          window.open(data.authUrl, '_blank', 'width=520,height=660,noopener,noreferrer');
+          showToast('أكمل تأكيد صلاحية Google Drive في النافذة المفتوحة لرفع ملفات PDF...');
+          return;
+        }
+        if (data.driveApiDisabled) {
+          showToast(data.error || 'فعّل Google Drive API في Google Cloud Console أولاً');
+          return;
+        }
+        await loadCatalog(true);
+        const up = Number(data.uploaded || 0);
+        const re = Number(data.reused || 0);
+        const fl = Number(data.failed || 0);
+        if (up || re) {
+          showToast(`تم رفع ${up} ملف وربط ${re} ملف موجود على Google Drive${fl ? ` (فشل ${fl})` : ''} ✓`);
+        } else if (fl) {
+          showToast((data.errors && data.errors[0]) || `تعذر رفع ${fl} ملف`);
+        } else if (!resp.ok) {
+          showToast(data.error || 'تعذر رفع الملفات إلى Google Drive');
+        } else {
+          showToast('كل ملفات الكتالوج المنشورة جاهزة بالفعل بروابط سحابية ✓');
+        }
+      } catch {
+        showToast('تعذر الاتصال بالخادم');
+      } finally {
+        state.busyAction = false;
+        renderDialog();
       }
     });
     dlg.querySelector('[data-action="admin-lock"]')?.addEventListener('click', () => {

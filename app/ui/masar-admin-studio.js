@@ -483,6 +483,7 @@
         '<p class="muted">الربط الفعلي مع إضافة المتصفح و OneDrive متاح من نافذة الكتالوج والإعدادات الحالية بدون فقدان أي إعداد.</p>' +
         '<div class="row tight wrap">' +
         '<button type="button" class="primary" data-mas="openLegacyCatalog">فتح إعدادات الكتالوج و OneDrive</button>' +
+        '<button type="button" class="soft" data-mas="mirrorDrive">رفع ملفات الكتالوج إلى Google Drive</button>' +
         '<button type="button" class="outline" data-mas="openLegacyGrades">فتح مدير شيتات الدرجات</button>' +
         '</div></div>';
     }
@@ -712,6 +713,22 @@
     else if (act === 'previewStudent') openStudentPreviewDrawer();
     else if (act === 'openSearch') openSearchDrawer();
     else if (act === 'openLegacyCatalog') { close(); if (global.MasarCatalog && global.MasarCatalog.openModal) global.MasarCatalog.openModal('admin'); }
+    else if (act === 'mirrorDrive') {
+      const r = await apiReq('POST', '/api/catalog/mirror-drive', {});
+      if (r.data && r.data.needsAuth && r.data.authUrl) {
+        global.open(r.data.authUrl, '_blank', 'width=520,height=660,noopener,noreferrer');
+        showToast('أكمل تأكيد صلاحية Google Drive في النافذة المفتوحة...');
+      } else if (r.data && r.data.driveApiDisabled) {
+        showToast(r.data.error || 'فعّل Google Drive API في Google Cloud Console أولاً');
+      } else if (r.ok) {
+        const up = Number(r.data.uploaded || 0);
+        const re = Number(r.data.reused || 0);
+        showToast(up || re ? ('تم رفع ' + up + ' ملف وربط ' + re + ' على Google Drive ✓') : 'كل الملفات المنشورة جاهزة بروابط سحابية ✓');
+        refreshState();
+      } else {
+        showToast((r.data && r.data.error) || 'تعذر رفع الملفات إلى Google Drive');
+      }
+    }
     else if (act === 'openLegacyGrades') { close(); if (global.MasarPersonalGrades && global.MasarPersonalGrades.openAdminModal) global.MasarPersonalGrades.openAdminModal(); else if (global.MasarCatalog && global.MasarCatalog.openModal) global.MasarCatalog.openModal('admin'); }
     else if (act === 'pubOne' || act === 'pubSelected' || act === 'pubAllDrafts') {
       const ids = act === 'pubOne' ? [v] : act === 'pubSelected' ? Array.from(state.selected) : getItems('', false).filter((it) => it.status === 'draft').map((it) => it.id);

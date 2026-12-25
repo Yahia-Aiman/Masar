@@ -41,6 +41,7 @@ ALLOWED_APP_PY_FILES = (
     "extension_builder.py",
     "firebase_sync.py",
     "firebase_hosting_deploy.py",
+    "gdrive_catalog_mirror.py",
     "pdf_library.py",
     "pdf_schedule_parser.py",
     "sync_engine.py",

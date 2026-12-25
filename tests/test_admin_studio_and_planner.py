@@ -475,6 +475,82 @@ class TestAdminStudioEngine(unittest.TestCase):
         self.assertIn("markAllOverdueDone", app_js)
         self.assertIn("markAllOverdueDone", mob_js)
 
+    def test_gdrive_catalog_mirror_published_only_dedup_and_traversal_guard(self):
+        import tempfile
+        from unittest import mock
+        import gdrive_catalog_mirror  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            fdir = Path(td)
+            pub_fid = "f_0123456789abcdef"
+            hid_fid = "f_fedcba9876543210"
+            (fdir / f"{pub_fid}.pdf").write_bytes(b"%PDF-1.4 lecture")
+            (fdir / f"{hid_fid}.pdf").write_bytes(b"%PDF-1.4 secret")
+            db = {
+                "settings": {},
+                "filesMeta": {
+                    pub_fid: {"storedFileName": f"{pub_fid}.pdf"},
+                    hid_fid: {"storedFileName": f"{hid_fid}.pdf"},
+                },
+                "catalog": {
+                    "version": 1,
+                    "updatedAt": "2026-12-25T00:00:00Z",
+                    "courses": [
+                        {
+                            "id": "c1",
+                            "name": "Published Course",
+                            "published": True,
+                            "version": 1,
+                            "lectures": [
+                                {
+                                    "id": "l1",
+                                    "title": "Pub Lec",
+                                    "published": True,
+                                    "files": [{"id": "file1", "name": "Lec1.pdf", "url": f"/api/files/{pub_fid}"}],
+                                },
+                                {
+                                    "id": "l2",
+                                    "title": "Draft Lec",
+                                    "published": False,
+                                    "files": [{"id": "file2", "name": "Secret.pdf", "url": f"/api/files/{hid_fid}"}],
+                                },
+                            ],
+                        }
+                    ],
+                },
+                "gradeSheets": [{"id": "gs1", "records": {"2501001": {"score": 10}}}],
+            }
+
+            # Traversal guard rejects escaping filename
+            bad_db = {"filesMeta": {pub_fid: {"storedFileName": "../secret.pdf"}}}
+            self.assertIsNone(gdrive_catalog_mirror.resolve_local_file_path(pub_fid, bad_db, fdir))
+
+            up_calls = []
+
+            def fake_upload(tok, fp, name, folder_id, mime):
+                up_calls.append(name)
+                return {"driveFileId": "drv123", "url": "https://drive.google.com/file/d/drv123/view?usp=sharing", "sizeBytes": 16}
+
+            with mock.patch.object(gdrive_catalog_mirror, "ensure_masar_folder", return_value="folder_abc"), \
+                 mock.patch.object(gdrive_catalog_mirror, "upload_file_to_drive", side_effect=fake_upload):
+                r1 = gdrive_catalog_mirror.mirror_local_catalog_files_to_drive(db, "tok_drv", fdir)
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["uploaded"], 1)
+            self.assertEqual(up_calls, ["Lec1.pdf"])
+            self.assertTrue(db["catalog"]["courses"][0]["lectures"][0]["files"][0]["url"].startswith("https://drive.google.com/file/d/drv123/"))
+            # Draft lecture URL untouched!
+            self.assertEqual(db["catalog"]["courses"][0]["lectures"][1]["files"][0]["url"], f"/api/files/{hid_fid}")
+
+            # Reset URL back to local to verify dedup reuses cached Drive URL without re-uploading
+            db["catalog"]["courses"][0]["lectures"][0]["files"][0]["url"] = f"/api/files/{pub_fid}"
+            with mock.patch.object(gdrive_catalog_mirror, "upload_file_to_drive", side_effect=AssertionError("Should reuse cache!")):
+                r2 = gdrive_catalog_mirror.mirror_local_catalog_files_to_drive(db, "tok_drv", fdir)
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["uploaded"], 0)
+            self.assertEqual(r2["reused"], 1)
+
+        self.assertIn("gdrive_catalog_mirror.py", release_builder.ALLOWED_APP_PY_FILES)
+
     def test_paired_assets_csp_and_registration(self):
         paired = (
             "masar-timeline-planner.js",

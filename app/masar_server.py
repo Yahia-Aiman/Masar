@@ -40,6 +40,7 @@ import catalog_engine  # noqa: E402
 import extension_builder  # noqa: E402
 import firebase_hosting_deploy  # noqa: E402
 import firebase_sync  # noqa: E402
+import gdrive_catalog_mirror  # noqa: E402
 import pdf_library  # noqa: E402
 import pdf_schedule_parser  # noqa: E402
 import release_builder  # noqa: E402
@@ -3985,10 +3986,11 @@ class MasarHandler(BaseHTTPRequestHandler):
             mode = (qs.get("mode") or ["login"])[0]
             friend_mode = is_friend_distribution()
             is_deploy_mode = (mode == "deploy") and (not friend_mode)
+            is_drive_mode = (mode == "drive") and (not friend_mode)
             bound_port = getattr(self.server, "server_port", PORT) or PORT
             host_hdr = str(self.headers.get("Host") or "").strip().lower()
             if host_hdr == "127.0.0.1" or host_hdr.startswith("127.0.0.1:"):
-                redir_qs = "?mode=deploy" if is_deploy_mode else ""
+                redir_qs = "?mode=deploy" if is_deploy_mode else ("?mode=drive" if is_drive_mode else "")
                 self.send_response(302)
                 self.send_header("Location", f"http://localhost:{bound_port}/cloud-login{redir_qs}")
                 self.send_header("Cache-Control", "no-store")
@@ -4026,6 +4028,11 @@ class MasarHandler(BaseHTTPRequestHandler):
                 heading = f"نشر تحديث مسار (v{ver_str}) على الويب"
                 desc = "اختر حساب جوجل الخاص بمشروع Firebase لرفع ملفات الموبايل المحدّثة مباشرة على موقعك في ثانيتين (بدون Cloud Shell)."
                 btn_label = "تأكيد بحساب Google ونشر التحديث الآن"
+            elif is_drive_mode:
+                page_title = "مسار — رفع ملفات الكتالوج إلى Google Drive"
+                heading = "رفع ملفات PDF المنشورة إلى Google Drive"
+                desc = "يستخدم صلاحية drive.file فقط (يصل للملفات التي ينشئها مسار فقط، لا يلمس ملفاتك الشخصية) لكي تفتح الملفات وتحمل مباشرة عند أصحابك على الموبايل."
+                btn_label = "تأكيد بحساب Google ورفع ملفات PDF الآن"
             elif friend_mode:
                 page_title = "مسار — تسجيل الدخول بحساب Google"
                 heading = "تسجيل الدخول إلى مسار"
@@ -4063,8 +4070,24 @@ class MasarHandler(BaseHTTPRequestHandler):
       }[code];
       st.textContent = friendly || 'تعذّر إتمام تسجيل الدخول — أعد المحاولة بعد لحظات.';"""
             else:
-                scope_js = "  if (isDeployMode) {\n    provider.addScope('https://www.googleapis.com/auth/firebase.hosting');\n  }\n"
-                auth_action_js = f"""      if (isDeployMode) {{
+                scope_js = (
+                    "  if (isDeployMode) {\n    provider.addScope('https://www.googleapis.com/auth/firebase.hosting');\n  }\n"
+                    "  if (isDriveMode) {\n    provider.addScope('https://www.googleapis.com/auth/drive.file');\n  }\n"
+                )
+                auth_action_js = f"""      if (isDriveMode) {{
+        if (!hostingToken) throw new Error('لم يتم منح صلاحية Google Drive (drive.file) من جوجل.');
+        st.textContent = 'تم التأكيد ✓ جاري رفع ملفات PDF المنشورة إلى مجلد Masar Catalog PDFs على Google Drive...';
+        const mResp = await fetch('/api/catalog/mirror-drive', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json', 'X-Masar-Session': '{SESSION_TOKEN}' }},
+          body: JSON.stringify({{ driveAccessToken: hostingToken }})
+        }});
+        const mData = await mResp.json();
+        if (!mResp.ok && !mData.uploaded && !mData.reused) throw new Error(mData.error || 'فشل رفع الملفات');
+        st.className = 'status ok';
+        st.textContent = 'تم تحديث روابط الكتالوج السحابي ✓\\nمرفوع جديد: ' + (mData.uploaded || 0) + ' · مرتبط مسبقاً: ' + (mData.reused || 0) + (mData.failed ? (' · فشل: ' + mData.failed) : '') + '\\nيمكنك إغلاق النافذة الآن.';
+        setTimeout(() => {{ try {{ window.close(); }} catch {{}} }}, 3000);
+      }} else if (isDeployMode) {{
         if (!hostingToken) throw new Error('لم يتم منح صلاحية النشر (Firebase Hosting) من جوجل.');
         st.textContent = 'تم التأكيد ✓ جاري رفع ملفات الإصدار الجديد على Firebase Hosting...';
         await fetch('/api/cloud/auth', {{
@@ -4097,6 +4120,7 @@ class MasarHandler(BaseHTTPRequestHandler):
                 err_msg_js = "      st.textContent = 'تعذر إتمام العملية: ' + (err.message || err);"
 
             mode_js = "true" if is_deploy_mode else "false"
+            drive_mode_js = "true" if is_drive_mode else "false"
             html_doc = f"""<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{page_title}</title>
@@ -4122,6 +4146,7 @@ import {{ initializeApp }} from 'https://www.gstatic.com/firebasejs/11.1.0/fireb
 import {{ getAuth, GoogleAuthProvider, signInWithPopup }} from 'https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js';
 const cfg = {cfg_json};
 const isDeployMode = {mode_js};
+const isDriveMode = {drive_mode_js};
 const st = document.getElementById('st');
 const btn = document.getElementById('loginBtn');
 if (!cfg.apiKey || !cfg.projectId) {{
@@ -4836,6 +4861,72 @@ if (!cfg.apiKey || !cfg.projectId) {{
             return
 
         # --- Admin-Curated Course Catalog & Offline Delta Sync ---
+        if p == "/api/catalog/mirror-drive":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                return
+            drive_tok = str(body.get("driveAccessToken") or "").strip()[:4096]
+            if not drive_tok:
+                bound_port = getattr(self.server, "server_port", PORT) or PORT
+                self._send_json({
+                    "ok": False,
+                    "needsAuth": True,
+                    "authUrl": f"http://localhost:{bound_port}/cloud-login?mode=drive",
+                    "error": "يلزم تأكيد صلاحية Google Drive (drive.file) لرفع ملفات الكتالوج.",
+                }, 401)
+                return
+            with DB_LOCK:
+                work_db = {
+                    "settings": {
+                        "driveCatalogFolderId": str((DB.get("settings") or {}).get("driveCatalogFolderId") or ""),
+                        "driveCatalogFileMap": gdrive_catalog_mirror.sanitize_drive_file_map(
+                            (DB.get("settings") or {}).get("driveCatalogFileMap")
+                        ),
+                    },
+                    "filesMeta": dict(DB.get("filesMeta") or {}),
+                    "catalog": json.loads(json.dumps(DB.get("catalog") or catalog_engine.default_catalog())),
+                }
+            res = gdrive_catalog_mirror.mirror_local_catalog_files_to_drive(work_db, drive_tok, FILES_DIR)
+            if res.get("uploaded", 0) > 0 or res.get("reused", 0) > 0 or work_db["settings"].get("driveCatalogFolderId"):
+                with DB_LOCK:
+                    s_cur = DB.setdefault("settings", {})
+                    if work_db["settings"].get("driveCatalogFolderId"):
+                        s_cur["driveCatalogFolderId"] = work_db["settings"]["driveCatalogFolderId"]
+                    merged_map = gdrive_catalog_mirror.sanitize_drive_file_map(s_cur.get("driveCatalogFileMap"))
+                    merged_map.update(gdrive_catalog_mirror.sanitize_drive_file_map(work_db["settings"].get("driveCatalogFileMap")))
+                    s_cur["driveCatalogFileMap"] = merged_map
+                    if res.get("uploaded", 0) > 0 or res.get("reused", 0) > 0:
+                        cat_cur = DB.setdefault("catalog", catalog_engine.default_catalog())
+                        changed_any = False
+                        for c_cur in (cat_cur.get("courses") or []):
+                            if not isinstance(c_cur, dict) or not c_cur.get("published", True):
+                                continue
+                            c_changed = False
+                            for l_cur in (c_cur.get("lectures") or []):
+                                if not isinstance(l_cur, dict) or l_cur.get("published") is False:
+                                    continue
+                                for f_cur in (l_cur.get("files") or []):
+                                    if not isinstance(f_cur, dict):
+                                        continue
+                                    m_loc = gdrive_catalog_mirror.LOCAL_FILE_URL_RE.match(str(f_cur.get("url") or "").strip())
+                                    if m_loc and m_loc.group(1) in merged_map:
+                                        f_cur["url"] = merged_map[m_loc.group(1)]
+                                        c_changed = True
+                                        changed_any = True
+                            if c_changed:
+                                c_cur["version"] = int(c_cur.get("version") or 1) + 1
+                                c_cur["updatedAt"] = iso_now()
+                        if changed_any:
+                            cat_cur["version"] = int(cat_cur.get("version") or 1) + 1
+                            cat_cur["updatedAt"] = iso_now()
+                            SYNC_VERSION += 1
+                    save_db(DB)
+                if res.get("uploaded", 0) > 0 or res.get("reused", 0) > 0:
+                    _trigger_public_catalog_push_async()
+            status_code = 200 if (res.get("ok") or res.get("uploaded", 0) > 0 or res.get("reused", 0) > 0) else (401 if res.get("needsAuth") else (403 if res.get("driveApiDisabled") else 502))
+            self._send_json(res, status_code)
+            return
+
         if p == "/api/catalog/sync-public":
             with DB_LOCK:
                 s = DB.get("settings") or {}

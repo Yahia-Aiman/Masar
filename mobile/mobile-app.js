@@ -155,6 +155,13 @@ const MATERIAL_KINDS = [
 const materialKindLabel = (t) => (MATERIAL_KINDS.find((k) => k.key === materialKind(t))?.singular) || 'شرح';
 
 const safeHexColor = (c, fallback = '#5b6bf0') => /^#[0-9a-f]{6}$/i.test(String(c || '').trim()) ? String(c).trim() : fallback;
+function driveDirectDownloadUrl(rawUrl) {
+  const safe = safeHttpUrl(rawUrl);
+  if (!safe) return '';
+  const m = safe.match(/^https:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_\-]+)/i);
+  if (m) return 'https://drive.google.com/uc?export=download&id=' + m[1];
+  return safe;
+}
 function buildMobilePreview(a) {
   if (!a) return null;
   const name = String(a.name || '');
@@ -2826,7 +2833,7 @@ function whatsappView() {
       const pvBtn = pv ? '<button type="button" class="preview-btn" data-act="previewModal" data-v="' + esc(t.id + '|' + a.id) + '">' + icon('eye') + 'معاينة</button>' : '';
       return pvBtn + (a.localFileId
         ? '<button type="button" class="mat-file-pill" data-act="openCloudFile" data-v="' + esc(a.localFileId + '|' + a.name) + '">' + icon('download') + '<bdi>' + esc(a.name) + '</bdi></button>'
-        : (safeHttpUrl(a.originalUrl) ? '<a class="mat-file-pill" href="' + esc(safeHttpUrl(a.originalUrl)) + '" target="_blank" rel="noopener noreferrer">' + icon('download') + '<bdi>' + esc(a.name) + '</bdi></a>' : '<span class="mat-file-pill">' + icon('clip') + '<bdi>' + esc(a.name) + '</bdi></span>'));
+        : (safeHttpUrl(a.originalUrl) ? '<a class="mat-file-pill" href="' + esc(driveDirectDownloadUrl(a.originalUrl)) + '" target="_blank" rel="noopener noreferrer">' + icon('download') + '<bdi>' + esc(a.name) + '</bdi></a>' : '<span class="mat-file-pill">' + icon('clip') + '<bdi>' + esc(a.name) + '</bdi></span>'));
     }).join('') + '</div>' : '';
     const p = taskLocalParts(t);
     return '<article class="mat-card" data-id="' + esc(t.id) + '" style="--tint:#59daba"><span aria-hidden="true" class="tile" style="--tint:#59daba">' + icon('whatsapp') + '</span><div class="mat-body"><div class="mat-head"><button class="open-task" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(t.title) + '</bdi></button><span class="wa-badge">' + esc(waGroupName(t)) + '</span><span class="folder-pill">' + esc(waCatLabel(t)) + '</span>' + (p.hasDate ? '<span class="folder-pill">الموعد: ' + fullDate(p.day) + ' · ' + diffWords(t) + '</span>' : '') + '</div>' + pills + '</div></article>';
@@ -3784,8 +3791,8 @@ async function action(a, v) {
         const media = spec.mode === 'img'
           ? '<img class="preview-img" src="' + esc(spec.url) + '">'
           : '<iframe class="preview-frame" src="' + esc(spec.url) + '"></iframe>';
-        const extHref = safeHttpUrl(att.originalUrl) || safeHttpUrl(spec.url);
-        const extLink = extHref ? '<a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="' + esc(extHref) + '" target="_blank" rel="noopener noreferrer">فتح خارجي</a>' : '';
+        const extHref = driveDirectDownloadUrl(att.originalUrl) || safeHttpUrl(spec.url);
+        const extLink = extHref ? '<a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="' + esc(extHref) + '" target="_blank" rel="noopener noreferrer">تحميل / فتح خارجي</a>' : '';
         show('معاينة: ' + esc(att.name), '<div class="preview-box"><div class="preview-bar"><strong>' + esc(att.name) + '</strong>' + extLink + '</div>' + media + '</div>');
         dlg.className = 'preview-modal';
       }
