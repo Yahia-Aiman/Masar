@@ -12,6 +12,7 @@ import hmac
 import mimetypes
 import re
 import secrets
+import shutil
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -55,7 +56,7 @@ GENERAL_IMPORT_ALLOWED_EXTS = frozenset((
     ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls",
     ".csv", ".txt", ".zip",
 ))
-GENERAL_IMPORT_MAX_FILE_BYTES = 50 * 1024 * 1024
+GENERAL_IMPORT_MAX_FILE_BYTES = 250 * 1024 * 1024
 GENERAL_IMPORT_MAX_FILES = 400
 KNOWN_TEAMS_TOP_FOLDERS = frozenset((
     "general", "عامة", "class materials", "مواد الفئة", "recordings", "التسجيلات",
@@ -1599,6 +1600,134 @@ def _build_general_folder_path(dir_parts: list, wrapper_prefix: str) -> tuple:
     return " / ".join(segs)[:300], segs
 
 
+def _compute_file_sha256_streaming(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with open(file_path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _ingest_general_entry_to_files_dir(
+    entry: dict,
+    fname: str,
+    ext: str,
+    files_dir: Path,
+    files_meta: dict,
+    sha_index: dict,
+    now_iso: str,
+) -> tuple:
+    """
+    Stores a single General import entry into `files_dir` & `files_meta` using
+    bounded streaming I/O when `stagedPath` is supplied (backward-compatible
+    with legacy `fileBytes`). Never moves/deletes external originals.
+    Returns (status, fid, size_bytes) where status in
+    ('imported', 'deduplicated', 'oversized', 'unsupported').
+    """
+    staged_raw = entry.get("stagedPath")
+    owned_staged = bool(entry.get("ownedStaged", False))
+    if staged_raw:
+        sp = Path(staged_raw)
+        if not sp.is_file():
+            return "unsupported", "", 0
+        try:
+            sz = int(entry.get("sizeBytes") or sp.stat().st_size)
+        except OSError:
+            return "unsupported", "", 0
+        if sz <= 0:
+            if owned_staged:
+                try:
+                    sp.unlink()
+                except OSError:
+                    pass
+            return "unsupported", "", 0
+        if sz > GENERAL_IMPORT_MAX_FILE_BYTES:
+            if owned_staged:
+                try:
+                    sp.unlink()
+                except OSError:
+                    pass
+            return "oversized", "", sz
+        if ext == ".pdf":
+            try:
+                with open(sp, "rb") as fh:
+                    if not fh.read(5).startswith(b"%PDF-"):
+                        if owned_staged:
+                            try:
+                                sp.unlink()
+                            except OSError:
+                                pass
+                        return "unsupported", "", 0
+            except OSError:
+                return "unsupported", "", 0
+        digest = str(entry.get("sha256") or "").strip().lower()
+        if not re.fullmatch(r"[a-f0-9]{64}", digest):
+            digest = _compute_file_sha256_streaming(sp)
+        existing_fid = sha_index.get((digest, fname))
+        if existing_fid:
+            if owned_staged:
+                try:
+                    sp.unlink()
+                except OSError:
+                    pass
+            return "deduplicated", existing_fid, sz
+        fid = f"f_{secrets.token_hex(10)}"
+        stored = f"{fid}{ext}"
+        dest = files_dir / stored
+        if owned_staged:
+            shutil.move(str(sp), str(dest))
+        else:
+            shutil.copy2(str(sp), str(dest))
+        raw_mime_e = str(entry.get("mimeType") or "").strip()[:100]
+        valid_mime_e = raw_mime_e if re.fullmatch(r"[A-Za-z0-9.+\-]+/[A-Za-z0-9.+\-]+", raw_mime_e) else ""
+        mime_t = mimetypes.guess_type(fname)[0] or valid_mime_e or "application/octet-stream"
+        files_meta[fid] = {
+            "id": fid,
+            "originalName": fname,
+            "mimeType": mime_t,
+            "sizeBytes": sz,
+            "storedFileName": stored,
+            "sha256": digest,
+            "uploadedAt": now_iso,
+        }
+        sha_index[(digest, fname)] = fid
+        return "imported", fid, sz
+
+    raw_bytes = entry.get("fileBytes")
+    if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+        return "unsupported", "", 0
+    raw_bytes = bytes(raw_bytes)
+    sz = len(raw_bytes)
+    if sz > GENERAL_IMPORT_MAX_FILE_BYTES:
+        return "oversized", "", sz
+    if ext == ".pdf" and not raw_bytes.startswith(b"%PDF-"):
+        return "unsupported", "", 0
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    existing_fid = sha_index.get((digest, fname))
+    if existing_fid:
+        return "deduplicated", existing_fid, sz
+    fid = f"f_{secrets.token_hex(10)}"
+    stored = f"{fid}{ext}"
+    (files_dir / stored).write_bytes(raw_bytes)
+    raw_mime_e = str(entry.get("mimeType") or "").strip()[:100]
+    valid_mime_e = raw_mime_e if re.fullmatch(r"[A-Za-z0-9.+\-]+/[A-Za-z0-9.+\-]+", raw_mime_e) else ""
+    mime_t = mimetypes.guess_type(fname)[0] or valid_mime_e or "application/octet-stream"
+    files_meta[fid] = {
+        "id": fid,
+        "originalName": fname,
+        "mimeType": mime_t,
+        "sizeBytes": sz,
+        "storedFileName": stored,
+        "sha256": digest,
+        "uploadedAt": now_iso,
+    }
+    sha_index[(digest, fname)] = fid
+    return "imported", fid, sz
+
+
 def import_general_files_to_catalog(
     db: dict,
     course_id_or_name: str,
@@ -1709,45 +1838,22 @@ def import_general_files_to_catalog(
         if ext not in GENERAL_IMPORT_ALLOWED_EXTS:
             skipped_unsupported += 1
             continue
-        raw_bytes = e.get("fileBytes")
-        if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+        ingest_st, fid, entry_size = _ingest_general_entry_to_files_dir(
+            e, fname, ext, files_dir, files_meta, sha_index, now_iso
+        )
+        if ingest_st == "unsupported":
             skipped_unsupported += 1
             continue
-        raw_bytes = bytes(raw_bytes)
-        if len(raw_bytes) > GENERAL_IMPORT_MAX_FILE_BYTES:
+        if ingest_st == "oversized":
             skipped_oversized += 1
             continue
-        if ext == ".pdf" and not raw_bytes.startswith(b"%PDF-"):
-            skipped_unsupported += 1
-            continue
+        if ingest_st == "deduplicated":
+            files_deduplicated += 1
 
         f_str, f_path = _build_general_folder_path(rp[:-1], wrapper)
         mod_at = _clean_ctrl(e.get("modifiedAt"), 80)
         mod_by = _clean_ctrl(e.get("modifiedBy"), 120)
         discovered_folders.append({"folder": f_str, "path": f_path, "modifiedAt": mod_at, "modifiedBy": mod_by})
-
-        digest = hashlib.sha256(raw_bytes).hexdigest()
-        existing_fid = sha_index.get((digest, fname))
-        if existing_fid:
-            fid = existing_fid
-            files_deduplicated += 1
-        else:
-            fid = f"f_{secrets.token_hex(10)}"
-            stored = f"{fid}{ext}"
-            (files_dir / stored).write_bytes(raw_bytes)
-            raw_mime_e = str(e.get("mimeType") or "").strip()[:100]
-            valid_mime_e = raw_mime_e if re.fullmatch(r"[A-Za-z0-9.+\-]+/[A-Za-z0-9.+\-]+", raw_mime_e) else ""
-            mime_t = mimetypes.guess_type(fname)[0] or valid_mime_e or "application/octet-stream"
-            files_meta[fid] = {
-                "id": fid,
-                "originalName": fname,
-                "mimeType": mime_t,
-                "sizeBytes": len(raw_bytes),
-                "storedFileName": stored,
-                "sha256": digest,
-                "uploadedAt": now_iso,
-            }
-            sha_index[(digest, fname)] = fid
 
         drive_url = str(drive_map.get(fid) or "").strip()
         did = extract_drive_file_id(drive_url) if drive_url else ""
@@ -1759,7 +1865,7 @@ def import_general_files_to_catalog(
             "url": file_url,
             "localFileId": fid,
             "mimeType": mime_t,
-            "sizeBytes": len(raw_bytes),
+            "sizeBytes": entry_size,
             "addedAt": now_iso,
             "published": bool(published),
         }
@@ -1985,45 +2091,22 @@ def import_general_files_to_personal_workspace(
         if ext not in GENERAL_IMPORT_ALLOWED_EXTS:
             skipped_unsupported += 1
             continue
-        raw_bytes = e.get("fileBytes")
-        if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+        ingest_st, fid, entry_size = _ingest_general_entry_to_files_dir(
+            e, fname, ext, files_dir, files_meta, sha_index, now_iso
+        )
+        if ingest_st == "unsupported":
             skipped_unsupported += 1
             continue
-        raw_bytes = bytes(raw_bytes)
-        if len(raw_bytes) > GENERAL_IMPORT_MAX_FILE_BYTES:
+        if ingest_st == "oversized":
             skipped_oversized += 1
             continue
-        if ext == ".pdf" and not raw_bytes.startswith(b"%PDF-"):
-            skipped_unsupported += 1
-            continue
+        if ingest_st == "deduplicated":
+            files_deduplicated += 1
 
         f_str, f_path = _build_general_folder_path(rp[:-1], wrapper)
         mod_at = _clean_ctrl(e.get("modifiedAt"), 80)
         mod_by = _clean_ctrl(e.get("modifiedBy"), 120)
         discovered_folders.append({"folder": f_str, "path": f_path, "modifiedAt": mod_at, "modifiedBy": mod_by})
-
-        digest = hashlib.sha256(raw_bytes).hexdigest()
-        existing_fid = sha_index.get((digest, fname))
-        if existing_fid:
-            fid = existing_fid
-            files_deduplicated += 1
-        else:
-            fid = f"f_{secrets.token_hex(10)}"
-            stored = f"{fid}{ext}"
-            (files_dir / stored).write_bytes(raw_bytes)
-            raw_mime_e = str(e.get("mimeType") or "").strip()[:100]
-            valid_mime_e = raw_mime_e if re.fullmatch(r"[A-Za-z0-9.+\-]+/[A-Za-z0-9.+\-]+", raw_mime_e) else ""
-            mime_t = mimetypes.guess_type(fname)[0] or valid_mime_e or "application/octet-stream"
-            files_meta[fid] = {
-                "id": fid,
-                "originalName": fname,
-                "mimeType": mime_t,
-                "sizeBytes": len(raw_bytes),
-                "storedFileName": stored,
-                "sha256": digest,
-                "uploadedAt": now_iso,
-            }
-            sha_index[(digest, fname)] = fid
 
         mime_t = str(files_meta[fid].get("mimeType") or mimetypes.guess_type(fname)[0] or "application/octet-stream")
         f_type = sync_engine.sanitize_file_type("", fname)
@@ -2033,7 +2116,7 @@ def import_general_files_to_personal_workspace(
             "localFileId": fid,
             "originalUrl": "",
             "mimeType": mime_t,
-            "sizeBytes": len(raw_bytes),
+            "sizeBytes": entry_size,
             "source": "teams",
             "folder": f_str,
             "folderPath": f_path,

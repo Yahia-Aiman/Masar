@@ -4602,15 +4602,54 @@ async function action(a, v) {
       const file = zInp?.files?.[0];
       if (!courseId && !courseName) { toast('اختر مادة أو اكتب اسم مادة جديدة'); break; }
       if (!file) { toast('اختر ملف General.zip أولاً'); break; }
-      if (resBox) resBox.textContent = 'جاري رفع وفك ضغط ' + file.name + ' ...';
+      const totalMb = (file.size / (1024 * 1024)).toFixed(1);
+      if (resBox) resBox.textContent = 'تجهيز رفع مجزّأ لملف ' + file.name + ' (' + totalMb + ' MB)...';
       try {
-        const qs = new URLSearchParams();
-        if (courseId) qs.set('courseId', courseId); else qs.set('courseName', courseName);
-        const hdrs = { 'Content-Type': 'application/zip' };
-        if (MASAR_SESSION_TOKEN) hdrs['X-Masar-Session'] = MASAR_SESSION_TOKEN;
-        const resp = await fetch('/api/local/import-general-zip?' + qs.toString(), { method: 'POST', headers: hdrs, body: file });
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok || !data.ok) { if (resBox) resBox.textContent = data.error || 'فشل الاستيراد'; break; }
+        const jsonHdrs = { 'Content-Type': 'application/json' };
+        if (MASAR_SESSION_TOKEN) jsonHdrs['X-Masar-Session'] = MASAR_SESSION_TOKEN;
+        const initResp = await fetch('/api/local/import-general-zip/init', {
+          method: 'POST',
+          headers: jsonHdrs,
+          body: JSON.stringify({ courseId, courseName, fileName: file.name, totalSize: file.size }),
+        });
+        const initData = await initResp.json().catch(() => ({}));
+        if (!initResp.ok || !initData.ok || !initData.uploadId) {
+          if (resBox) resBox.textContent = initData.error || 'تعذر بدء جلسة رفع الأرشيف';
+          break;
+        }
+        const uploadId = initData.uploadId;
+        const chunkSize = Math.max(256 * 1024, Math.min(8 * 1024 * 1024, Number(initData.chunkSize) || (4 * 1024 * 1024)));
+        let offset = 0;
+        let failedMsg = '';
+        while (offset < file.size) {
+          const end = Math.min(file.size, offset + chunkSize);
+          const slice = file.slice(offset, end);
+          let sentOk = false;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const binHdrs = { 'Content-Type': 'application/octet-stream' };
+            if (MASAR_SESSION_TOKEN) binHdrs['X-Masar-Session'] = MASAR_SESSION_TOKEN;
+            const pct = Math.min(99, Math.round((offset / Math.max(1, file.size)) * 100));
+            if (resBox) resBox.textContent = 'جاري رفع ' + pct + '% (' + (offset / (1024 * 1024)).toFixed(1) + ' / ' + totalMb + ' MB)...';
+            try {
+              const cResp = await fetch('/api/local/import-general-zip/chunk?uploadId=' + encodeURIComponent(uploadId) + '&offset=' + offset, { method: 'POST', headers: binHdrs, body: slice });
+              const cData = await cResp.json().catch(() => ({}));
+              if (cResp.status === 409 && typeof cData.expectedOffset === 'number') { offset = cData.expectedOffset; sentOk = true; break; }
+              if (!cResp.ok || !cData.ok) { failedMsg = cData.error || ('HTTP ' + cResp.status); continue; }
+              offset = Number(cData.receivedBytes || end);
+              sentOk = true;
+              break;
+            } catch (e) { failedMsg = (e && e.message) || 'انقطع الاتصال أثناء رفع الجزء'; }
+          }
+          if (!sentOk) break;
+        }
+        if (offset < file.size) {
+          if (resBox) resBox.textContent = 'توقف الرفع عند ' + (offset / (1024 * 1024)).toFixed(1) + ' MB: ' + (failedMsg || 'خطأ في الرفع');
+          break;
+        }
+        if (resBox) resBox.textContent = 'اكتمل الرفع (' + totalMb + ' MB) — جاري فك الضغط وفحص الملفات...';
+        const compResp = await fetch('/api/local/import-general-zip/complete', { method: 'POST', headers: jsonHdrs, body: JSON.stringify({ uploadId }) });
+        const data = await compResp.json().catch(() => ({}));
+        if (!compResp.ok || !data.ok) { if (resBox) resBox.textContent = data.error || 'فشل الاستيراد'; break; }
         await syncFromServer();
         render();
         if (resBox) resBox.textContent = 'تم الحفظ محلياً ✓ — مجلدات: ' + (data.foldersAdded || 0) + ' · ملفات جديدة: ' + (data.filesImported || 0) + ' · مكررة: ' + (data.filesDeduplicated || 0);

@@ -1077,7 +1077,7 @@
       '<label class="field">اسم مادة جديدة (إذا اخترت «مادة جديدة»)<input id="masImpCourseName" placeholder="مثال: Discrete fall 2026"></label>' +
       '<label class="mas-check-row" id="masImpPubWrap"><input type="checkbox" id="masImpPublished" checked><span>نشر الملفات مباشرة للطلاب في الكتالوج</span></label>' +
       '<div class="mas-import-card">' +
-      '<strong>1) رفع ملف ZIP مباشر (الأسهل — حتى 150 MB)</strong>' +
+      '<strong>1) رفع ملف ZIP مباشر (حتى 1 GB — رفع مجزّأ آمن)</strong>' +
       '<input type="file" id="masImpZipFile" class="mas-import-file" accept=".zip">' +
       '<button type="button" class="primary" data-mas-d="runImportZip">استيراد ملف General.zip</button>' +
       '</div>' +
@@ -1497,18 +1497,79 @@
           const zInp = drawerBackdrop.querySelector('#masImpZipFile');
           const file = zInp && zInp.files && zInp.files[0];
           if (!file) { showToast('اختر ملف General.zip أولاً.'); return; }
-          setRes('جاري رفع وفك ضغط ' + file.name + ' ...', false);
-          const qs = new URLSearchParams({ published: published ? '1' : '0', scope });
-          if (courseId) qs.set('courseId', courseId);
-          else qs.set('courseName', courseName);
-          const headers = { 'Content-Type': 'application/zip' };
+          const totalMb = (file.size / (1024 * 1024)).toFixed(1);
           const sess = getSessionToken();
-          if (sess) headers['X-Masar-Session'] = sess;
-          if (state.adminToken) headers['X-Masar-Admin-Token'] = state.adminToken;
-          const resp = await fetch('/api/admin/import-general-zip?' + qs.toString(), { method: 'POST', headers, body: file });
-          const data = await resp.json().catch(() => ({}));
-          if (!resp.ok || !data.ok) { setRes(data.error || 'فشل استيراد ملف ZIP', true); return; }
-          setRes('تم بنجاح ✓' + scopeTag + ' — مجلدات جديدة: ' + (data.foldersAdded || 0) + ' · ملفات جديدة: ' + (data.filesImported || 0) + ' · مكررة: ' + (data.filesDeduplicated || 0) + (data.skippedOversized ? (' · أكبر من 50MB: ' + data.skippedOversized) : ''), false);
+          const jsonHdrs = { 'Content-Type': 'application/json' };
+          if (sess) jsonHdrs['X-Masar-Session'] = sess;
+          if (state.adminToken) jsonHdrs['X-Masar-Admin-Token'] = state.adminToken;
+          setRes('تجهيز رفع مجزّأ لملف ' + file.name + ' (' + totalMb + ' MB)...', false);
+          const initResp = await fetch('/api/admin/import-general-zip/init', {
+            method: 'POST',
+            headers: jsonHdrs,
+            body: JSON.stringify({
+              courseId,
+              courseName,
+              scope,
+              published,
+              fileName: file.name,
+              totalSize: file.size,
+            }),
+          });
+          const initData = await initResp.json().catch(() => ({}));
+          if (!initResp.ok || !initData.ok || !initData.uploadId) {
+            setRes(initData.error || 'تعذر بدء جلسة رفع الأرشيف', true);
+            return;
+          }
+          const uploadId = initData.uploadId;
+          const chunkSize = Math.max(256 * 1024, Math.min(8 * 1024 * 1024, Number(initData.chunkSize) || (4 * 1024 * 1024)));
+          let offset = 0;
+          while (offset < file.size) {
+            const end = Math.min(file.size, offset + chunkSize);
+            const slice = file.slice(offset, end);
+            let sentOk = false;
+            let lastErr = '';
+            for (let attempt = 0; attempt < 3; attempt++) {
+              const binHdrs = { 'Content-Type': 'application/octet-stream' };
+              if (sess) binHdrs['X-Masar-Session'] = sess;
+              if (state.adminToken) binHdrs['X-Masar-Admin-Token'] = state.adminToken;
+              const pct = Math.min(99, Math.round((offset / Math.max(1, file.size)) * 100));
+              setRes('جاري رفع ' + pct + '% (' + (offset / (1024 * 1024)).toFixed(1) + ' / ' + totalMb + ' MB)...', false);
+              try {
+                const cResp = await fetch(
+                  '/api/admin/import-general-zip/chunk?uploadId=' + encodeURIComponent(uploadId) + '&offset=' + offset,
+                  { method: 'POST', headers: binHdrs, body: slice }
+                );
+                const cData = await cResp.json().catch(() => ({}));
+                if (cResp.status === 409 && typeof cData.expectedOffset === 'number') {
+                  offset = cData.expectedOffset;
+                  sentOk = true;
+                  break;
+                }
+                if (!cResp.ok || !cData.ok) {
+                  lastErr = cData.error || ('خطأ HTTP ' + cResp.status);
+                  continue;
+                }
+                offset = Number(cData.receivedBytes || end);
+                sentOk = true;
+                break;
+              } catch (netErr) {
+                lastErr = (netErr && netErr.message) || 'انقطع الاتصال أثناء رفع الجزء';
+              }
+            }
+            if (!sentOk) {
+              setRes('توقف الرفع عند ' + (offset / (1024 * 1024)).toFixed(1) + ' MB: ' + (lastErr || 'تعذر الاتصال بالسيرفر'), true);
+              return;
+            }
+          }
+          setRes('اكتمل الرفع (' + totalMb + ' MB) — جاري فك الضغط وفحص الملفات...', false);
+          const compResp = await fetch('/api/admin/import-general-zip/complete', {
+            method: 'POST',
+            headers: jsonHdrs,
+            body: JSON.stringify({ uploadId }),
+          });
+          const data = await compResp.json().catch(() => ({}));
+          if (!compResp.ok || !data.ok) { setRes(data.error || 'فشل فك ضغط أو استيراد ملف ZIP', true); return; }
+          setRes('تم بنجاح ✓' + scopeTag + ' — مجلدات جديدة: ' + (data.foldersAdded || 0) + ' · ملفات جديدة: ' + (data.filesImported || 0) + ' · مكررة: ' + (data.filesDeduplicated || 0) + (data.skippedOversized ? (' · أكبر من 250MB: ' + data.skippedOversized) : ''), false);
           await refreshState();
         } else if (act === 'runImportLocalPath') {
           const pInp = drawerBackdrop.querySelector('#masImpLocalPath');

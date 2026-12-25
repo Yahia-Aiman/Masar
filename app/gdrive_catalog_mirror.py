@@ -18,7 +18,9 @@ import datetime
 import hashlib
 import json
 import mimetypes
+import random
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,7 +35,7 @@ DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files?uploadType=
 DRIVE_RESUMABLE_API = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size,mimeType,appProperties"
 RESUMABLE_THRESHOLD_BYTES = 2 * 1024 * 1024
 RESUMABLE_CHUNK_BYTES = 2 * 1024 * 1024
-MAX_DRIVE_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_DRIVE_UPLOAD_BYTES = 250 * 1024 * 1024
 LOCAL_FILE_URL_RE = re.compile(r"^/api/files/(f_[a-f0-9]{12,24})$")
 LOCAL_FILE_ID_RE = re.compile(r"^f_[a-f0-9]{12,24}$")
 DRIVE_URL_RE = re.compile(r"^https://drive\.google\.com/(?:file/d/[A-Za-z0-9_\-]+/|uc\?|open\?)")
@@ -682,7 +684,33 @@ def _upload_resumable(
 
     offset = 0
     stalled_retries = 0
+    transient_retries = 0
     last_json = {}
+    def _query_remote_offset() -> int:
+        q_req = urllib.request.Request(
+            upload_url,
+            data=b"",
+            headers={
+                "Content-Length": "0",
+                "Content-Range": f"bytes */{total_size}",
+            },
+            method="PUT",
+        )
+        try:
+            with urllib.request.urlopen(q_req, timeout=30) as q_resp:
+                raw_q = q_resp.read().decode("utf-8", errors="replace")
+                if raw_q.strip():
+                    last_json.update(json.loads(raw_q))
+                return total_size
+        except urllib.error.HTTPError as qe:
+            if qe.code == 308:
+                rng = str((qe.headers or {}).get("Range") or "")
+                m_rng = re.search(r"bytes=\d+-(\d+)", rng)
+                if m_rng:
+                    return max(0, min(total_size, int(m_rng.group(1)) + 1))
+                return 0
+            raise
+
     with open(file_path, "rb") as f:
         while offset < total_size:
             f.seek(offset)
@@ -727,8 +755,32 @@ def _upload_resumable(
                         except Exception:
                             pass
                     continue
+                if exc.code in (404, 410):
+                    raise
+                if exc.code in (429, 500, 502, 503, 504) and transient_retries < 3:
+                    transient_retries += 1
+                    time.sleep(min(8.0, (0.6 * (2 ** transient_retries)) + random.uniform(0.05, 0.35)))
+                    try:
+                        queried = _query_remote_offset()
+                        offset = max(offset, queried)
+                    except urllib.error.HTTPError as qe:
+                        if qe.code in (404, 410):
+                            raise
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError):
+                if transient_retries < 3:
+                    transient_retries += 1
+                    time.sleep(min(8.0, (0.6 * (2 ** transient_retries)) + random.uniform(0.05, 0.35)))
+                    try:
+                        queried = _query_remote_offset()
+                        offset = max(offset, queried)
+                    except Exception:
+                        pass
+                    continue
                 raise
             stalled_retries = 0
+            transient_retries = 0
             offset = end + 1
             if callable(progress_cb):
                 try:
@@ -755,7 +807,7 @@ def upload_file_to_drive(
     """
     total_size = file_path.stat().st_size
     if total_size > MAX_DRIVE_UPLOAD_BYTES:
-        raise ValueError("الملف أكبر من الحد المسموح (50 MB).")
+        raise ValueError("الملف أكبر من الحد المسموح (250 MB).")
     safe_name = str(display_name or file_path.name).replace("\r", " ").replace("\n", " ").strip()[:180] or "lecture.pdf"
     safe_mime = str(mime_type or "").strip() or mimetypes.guess_type(safe_name)[0] or "application/pdf"
     if not re.match(r"^[a-z0-9.+\-]+/[a-z0-9.+\-]+$", safe_mime, re.I):

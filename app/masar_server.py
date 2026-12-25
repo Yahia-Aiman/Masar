@@ -683,6 +683,7 @@ def default_db() -> dict:
         "whatsappChats": {},
         "catalog": catalog_engine.default_catalog(),
         "enrolledCourseIds": [],
+        "enrolledUpdatedAt": "",
         "authState": auth_manager.default_auth_state(),
         "syncQueue": sync_queue_engine.default_sync_queue(),
         "activityEvents": [],
@@ -905,6 +906,7 @@ def normalize_db(data: dict) -> dict:
         "studyNotes": normalize_study_notes(data.get("studyNotes")),
         "catalog": catalog_engine.normalize_catalog(data.get("catalog")),
         "enrolledCourseIds": catalog_engine.normalize_enrolled_course_ids(data.get("enrolledCourseIds")),
+        "enrolledUpdatedAt": str(data.get("enrolledUpdatedAt") or "")[:60],
         "studio": admin_studio_engine.normalize_studio_state(data.get("studio")),
         "authState": auth_manager.normalize_auth_state(data.get("authState")),
         "syncQueue": sync_queue_engine.normalize_sync_queue(data.get("syncQueue")),
@@ -2038,6 +2040,155 @@ def _sanitize_attachments(raw_atts) -> list:
 _GENERAL_ZIP_SEM = threading.BoundedSemaphore(1)
 
 
+_CHUNKED_ZIP_UPLOADS = {}
+_CHUNKED_ZIP_LOCK = threading.Lock()
+CHUNKED_ZIP_TTL_SEC = 1800.0
+CHUNKED_ZIP_CHUNK_BYTES = 4 * 1024 * 1024
+CHUNKED_ZIP_MAX_CHUNK_BYTES = 8 * 1024 * 1024
+MAX_GENERAL_ZIP_UPLOAD_BYTES = 1024 * 1024 * 1024  # 1 GB
+MAX_GENERAL_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 GB
+
+
+def _tmp_uploads_root() -> Path:
+    root = DATA_DIR / "tmp_uploads"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _prune_expired_chunked_uploads() -> None:
+    now = time.time()
+    stale_dirs = []
+    with _CHUNKED_ZIP_LOCK:
+        for uid, rec in list(_CHUNKED_ZIP_UPLOADS.items()):
+            if now - float(rec.get("updatedAt") or rec.get("createdAt") or 0.0) > CHUNKED_ZIP_TTL_SEC:
+                _CHUNKED_ZIP_UPLOADS.pop(uid, None)
+                if rec.get("dir"):
+                    stale_dirs.append(Path(rec["dir"]))
+    for d in stale_dirs:
+        try:
+            shutil.rmtree(d, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _extract_general_zip_file_to_staging(zip_path: Path, staging_dir: Path):
+    """
+    Disk-streaming safe ZIP extractor for General.zip archives up to 1 GB.
+    Never loads the entire archive or any member into RAM.
+    Blocks path traversal, symlinks, absolute paths, drive letters, and zip bombs.
+    """
+    import stat as _stat
+    entries = []
+    extra_folders = []
+    total_uncompressed = 0
+    max_uncompressed = MAX_GENERAL_UNCOMPRESSED_BYTES
+    max_zip_entries = 2000
+    skipped_oversized = 0
+    truncated_limit = False
+    staging_dir = Path(staging_dir)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_zip_entries:
+                return [], [], 0, False, "عدد العناصر داخل ملف الـ ZIP يتجاوز الحد المسموح (2000 عنصر).", 413
+            for idx, zinfo in enumerate(infos):
+                name = str(zinfo.filename or "").replace("\\", "/")
+                if not name or "\x00" in name or name.startswith("/") or ".." in name.split("/") or ":" in name:
+                    continue
+                if name.startswith("__MACOSX/"):
+                    continue
+                if _stat.S_ISLNK(zinfo.external_attr >> 16):
+                    continue
+                if zinfo.is_dir():
+                    if len(extra_folders) < 200:
+                        extra_folders.append(name.rstrip("/"))
+                    continue
+                leaf = name.rsplit("/", 1)[-1]
+                if not leaf or leaf.startswith((".", "~$")) or leaf.lower() in ("thumbs.db", "desktop.ini"):
+                    continue
+                ext = Path(leaf).suffix.lower()
+                if ext not in catalog_engine.GENERAL_IMPORT_ALLOWED_EXTS:
+                    continue
+                if len(entries) >= catalog_engine.GENERAL_IMPORT_MAX_FILES:
+                    truncated_limit = True
+                    break
+                if zinfo.file_size > catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES:
+                    skipped_oversized += 1
+                    continue
+                remaining_budget = max_uncompressed - total_uncompressed
+                if remaining_budget <= 0:
+                    return [], [], 0, False, "الحجم الكلي بعد فك الضغط يتجاوز 1 GB — قسّم الملفات أو استخدم مسار المجلد المحلي.", 413
+                per_entry_cap = min(catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES, remaining_budget)
+                out_file = staging_dir / f"item_{idx}_{secrets.token_hex(4)}{ext}"
+                h = hashlib.sha256()
+                read_bytes = 0
+                oversized_entry = False
+                first_chunk = True
+                bad_pdf = False
+                comp_sz = max(1, int(zinfo.compress_size or 0))
+                try:
+                    with zf.open(zinfo, "r") as member_f, open(out_file, "wb") as out_f:
+                        while True:
+                            chunk = member_f.read(65536)
+                            if not chunk:
+                                break
+                            if first_chunk:
+                                first_chunk = False
+                                if ext == ".pdf" and not chunk.startswith(b"%PDF-"):
+                                    bad_pdf = True
+                                    break
+                            read_bytes += len(chunk)
+                            # Guard against extreme zip-bomb expansion ratio (> 100x on > 1 MB compressed data)
+                            if comp_sz > 1024 * 1024 and read_bytes > comp_sz * 100:
+                                return [], [], 0, False, "تم رفض الأرشيف: نسبة فك ضغط غير طبيعية (حماية ضد Zip Bomb).", 413
+                            if read_bytes > per_entry_cap:
+                                oversized_entry = True
+                                break
+                            h.update(chunk)
+                            out_f.write(chunk)
+                except Exception:
+                    if out_file.exists():
+                        try:
+                            out_file.unlink()
+                        except OSError:
+                            pass
+                    continue
+                if bad_pdf or oversized_entry:
+                    if out_file.exists():
+                        try:
+                            out_file.unlink()
+                        except OSError:
+                            pass
+                    if oversized_entry:
+                        total_uncompressed += read_bytes
+                        if total_uncompressed >= max_uncompressed:
+                            return [], [], 0, False, "الحجم الكلي بعد فك الضغط يتجاوز 1 GB — قسّم الملفات أو استخدم مسار المجلد المحلي.", 413
+                        skipped_oversized += 1
+                    continue
+                if read_bytes <= 0:
+                    if out_file.exists():
+                        try:
+                            out_file.unlink()
+                        except OSError:
+                            pass
+                    continue
+                total_uncompressed += read_bytes
+                dt = zinfo.date_time
+                mod_str = f"{dt[0]:04d}-{dt[1]:02d}-{dt[2]:02d}" if dt and dt[0] >= 1980 else ""
+                entries.append({
+                    "relPath": name,
+                    "stagedPath": str(out_file),
+                    "ownedStaged": True,
+                    "sizeBytes": read_bytes,
+                    "sha256": h.hexdigest(),
+                    "modifiedAt": mod_str,
+                })
+    except zipfile.BadZipFile:
+        return [], [], 0, False, "الملف ليس أرشيف ZIP صالحاً.", 400
+    return entries, extra_folders, skipped_oversized, truncated_limit, "", 200
+
+
 def _extract_general_zip_entries(raw_zip: bytes):
     """Safely extracts allowed entries & folder list from a Teams General.zip without trusting header sizes."""
     import stat as _stat
@@ -2128,7 +2279,7 @@ def _extract_general_folder_entries(body: dict):
         if os.name == "nt" and any(part.lower() in ("programdata", "system32") for part in root_p.parts[:3]):
             return [], [], 0, "لا يمكن استيراد مجلدات النظام.", 400
         total_local_bytes = 0
-        max_local_bytes = 300 * 1024 * 1024
+        max_local_bytes = MAX_GENERAL_UNCOMPRESSED_BYTES
         for cur_dir, dirnames, filenames in os.walk(str(root_p), followlinks=False):
             cur_p = Path(cur_dir)
             try:
@@ -2178,30 +2329,19 @@ def _extract_general_folder_entries(body: dict):
                     return [], [], 0, "الحجم الكلي للمجلد يتجاوز 300 MB — استورد كل مجلد فرعي على حدة.", 413
                 per_cap = min(catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES, rem_budget)
                 try:
-                    chunks = []
-                    read_b = 0
-                    oversized_f = False
-                    with fp.open("rb") as fh:
-                        while True:
-                            chunk = fh.read(65536)
-                            if not chunk:
-                                break
-                            read_b += len(chunk)
-                            if read_b > per_cap:
-                                oversized_f = True
-                                break
-                            chunks.append(chunk)
-                    total_local_bytes += read_b
-                    if oversized_f:
-                        if total_local_bytes >= max_local_bytes:
-                            return [], [], 0, "الحجم الكلي للمجلد يتجاوز 300 MB — استورد كل مجلد فرعي على حدة.", 413
-                        skipped_oversized += 1
+                    file_sz = int(st_info.st_size)
+                    if file_sz <= 0:
                         continue
+                    if total_local_bytes + file_sz > max_local_bytes:
+                        return [], [], 0, "الحجم الكلي للمجلد يتجاوز 1 GB — استورد كل مجلد فرعي على حدة.", 413
+                    total_local_bytes += file_sz
                     rel_str = "/".join((*rel_dir.parts, fn))
                     mod_str = datetime.datetime.fromtimestamp(st_info.st_mtime, tz=datetime.timezone.utc).date().isoformat()
                     entries.append({
                         "relPath": rel_str,
-                        "fileBytes": b"".join(chunks),
+                        "stagedPath": str(fp),
+                        "ownedStaged": False,  # NEVER move/delete user's original local folder files!
+                        "sizeBytes": file_sz,
                         "modifiedAt": mod_str,
                     })
                 except OSError:
@@ -5661,6 +5801,216 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not is_authorized_api_request("POST", p, dict(self.headers), parse_qs(parsed.query)):
                 self._send_json({"error": "Unauthorized"}, 403)
                 return
+        if p in (
+            "/api/admin/import-general-zip/init",
+            "/api/local/import-general-zip/init",
+        ):
+            is_local_route = p.startswith("/api/local/")
+            if not is_local_route:
+                if is_friend_distribution():
+                    self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                    return
+                client_ip = str(self.client_address[0] if self.client_address else "local")
+                with DB_LOCK:
+                    db_snap = {"settings": dict(DB.get("settings") or {})}
+                adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+                if not adm_ok:
+                    self._send_json(adm_err, adm_status)
+                    return
+            try:
+                init_body = self._read_json()
+            except Exception as e:
+                self._send_json({"ok": False, "error": f"Invalid JSON: {e}"}, 400)
+                return
+            course_key = str(init_body.get("courseId") or init_body.get("courseName") or "").strip()[:120]
+            if not course_key:
+                self._send_json({"ok": False, "error": "اختر مادة أو اكتب اسم مادة جديدة قبل الرفع."}, 400)
+                return
+            try:
+                total_size = int(init_body.get("totalSize") or 0)
+            except (TypeError, ValueError):
+                total_size = 0
+            if total_size <= 0 or total_size > MAX_GENERAL_ZIP_UPLOAD_BYTES:
+                self._send_json(
+                    {"ok": False, "error": "حجم ملف الـ ZIP يجب أن يكون بين 1 بايت و 1 GB."},
+                    413 if total_size > MAX_GENERAL_ZIP_UPLOAD_BYTES else 400,
+                )
+                return
+            _prune_expired_chunked_uploads()
+            raw_scope = str(init_body.get("scope") or "catalog").strip().lower()
+            scope = "personal" if is_local_route else (raw_scope if raw_scope in ("catalog", "personal", "both") else "catalog")
+            pub_flag = bool(init_body.get("published", True))
+            upload_id = f"zup_{secrets.token_hex(12)}"
+            up_dir = _tmp_uploads_root() / upload_id
+            up_dir.mkdir(parents=True, exist_ok=True)
+            zip_path = up_dir / "archive.zip"
+            zip_path.write_bytes(b"")
+            now_ts = time.time()
+            with _CHUNKED_ZIP_LOCK:
+                _CHUNKED_ZIP_UPLOADS[upload_id] = {
+                    "uploadId": upload_id,
+                    "isLocal": is_local_route,
+                    "courseKey": course_key,
+                    "scope": scope,
+                    "published": pub_flag,
+                    "totalSize": total_size,
+                    "receivedBytes": 0,
+                    "dir": str(up_dir),
+                    "zipPath": str(zip_path),
+                    "createdAt": now_ts,
+                    "updatedAt": now_ts,
+                }
+            self._send_json({
+                "ok": True,
+                "uploadId": upload_id,
+                "chunkSize": CHUNKED_ZIP_CHUNK_BYTES,
+                "maxTotalBytes": MAX_GENERAL_ZIP_UPLOAD_BYTES,
+            })
+            return
+
+        if p in (
+            "/api/admin/import-general-zip/chunk",
+            "/api/local/import-general-zip/chunk",
+        ):
+            is_local_route = p.startswith("/api/local/")
+            if not is_local_route:
+                if is_friend_distribution():
+                    self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                    return
+                client_ip = str(self.client_address[0] if self.client_address else "local")
+                with DB_LOCK:
+                    db_snap = {"settings": dict(DB.get("settings") or {})}
+                adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+                if not adm_ok:
+                    self._send_json(adm_err, adm_status)
+                    return
+            qs = parse_qs(parsed.query)
+            upload_id = str((qs.get("uploadId") or [""])[0]).strip()
+            try:
+                offset = int((qs.get("offset") or ["-1"])[0])
+            except ValueError:
+                offset = -1
+            try:
+                content_len = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                content_len = 0
+            if content_len <= 0 or content_len > CHUNKED_ZIP_MAX_CHUNK_BYTES:
+                self._send_json({"ok": False, "error": "حجم الجزء غير صالح (الحد الأقصى للجزء 8 MB)."}, 413 if content_len > CHUNKED_ZIP_MAX_CHUNK_BYTES else 400)
+                return
+            with _CHUNKED_ZIP_LOCK:
+                sess = _CHUNKED_ZIP_UPLOADS.get(upload_id)
+                if not sess or bool(sess.get("isLocal")) != is_local_route:
+                    self._send_json({"ok": False, "error": "جلسة الرفع غير موجودة أو منتهية الصلاحية."}, 404)
+                    return
+                expected = int(sess["receivedBytes"])
+                total_sz = int(sess["totalSize"])
+                if offset != expected:
+                    self._send_json({"ok": False, "error": "عدم تطابق موضع الجزء — أعد المزامنة من الإزاحة الصحيحة.", "expectedOffset": expected}, 409)
+                    return
+                if expected + content_len > total_sz:
+                    self._send_json({"ok": False, "error": "حجم الأجزاء تجاوز الحجم المعلن للملف."}, 400)
+                    return
+                zip_path = Path(sess["zipPath"])
+            read_total = 0
+            with open(zip_path, "ab") as zfh:
+                rem = content_len
+                while rem > 0:
+                    buf = self.rfile.read(min(65536, rem))
+                    if not buf:
+                        break
+                    zfh.write(buf)
+                    read_total += len(buf)
+                    rem -= len(buf)
+            with _CHUNKED_ZIP_LOCK:
+                sess = _CHUNKED_ZIP_UPLOADS.get(upload_id)
+                if not sess:
+                    self._send_json({"ok": False, "error": "أُلغيت جلسة الرفع أثناء الإرسال."}, 404)
+                    return
+                sess["receivedBytes"] = int(sess["receivedBytes"]) + read_total
+                sess["updatedAt"] = time.time()
+                rec_now = int(sess["receivedBytes"])
+            self._send_json({"ok": True, "uploadId": upload_id, "receivedBytes": rec_now, "totalSize": total_sz})
+            return
+
+        if p in (
+            "/api/admin/import-general-zip/complete",
+            "/api/local/import-general-zip/complete",
+        ):
+            is_local_route = p.startswith("/api/local/")
+            if not is_local_route:
+                if is_friend_distribution():
+                    self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                    return
+                client_ip = str(self.client_address[0] if self.client_address else "local")
+                with DB_LOCK:
+                    db_snap = {"settings": dict(DB.get("settings") or {})}
+                adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+                if not adm_ok:
+                    self._send_json(adm_err, adm_status)
+                    return
+            try:
+                comp_body = self._read_json()
+            except Exception as e:
+                self._send_json({"ok": False, "error": f"Invalid JSON: {e}"}, 400)
+                return
+            upload_id = str(comp_body.get("uploadId") or "").strip()
+            with _CHUNKED_ZIP_LOCK:
+                sess = _CHUNKED_ZIP_UPLOADS.get(upload_id)
+                if not sess or bool(sess.get("isLocal")) != is_local_route:
+                    self._send_json({"ok": False, "error": "جلسة الرفع غير موجودة أو منتهية الصلاحية."}, 404)
+                    return
+                if int(sess["receivedBytes"]) != int(sess["totalSize"]):
+                    self._send_json({"ok": False, "error": "لم يكتمل رفع جميع أجزاء الملف بعد.", "receivedBytes": int(sess["receivedBytes"]), "totalSize": int(sess["totalSize"])}, 400)
+                    return
+                sess = _CHUNKED_ZIP_UPLOADS.pop(upload_id)
+            if not _GENERAL_ZIP_SEM.acquire(blocking=False):
+                shutil.rmtree(Path(sess["dir"]), ignore_errors=True)
+                self._send_json({"ok": False, "error": "هناك عملية استيراد ZIP جارية حالياً — انتظر لحظة وأعد المحاولة."}, 429)
+                return
+            up_dir = Path(sess["dir"])
+            try:
+                zip_path = Path(sess["zipPath"])
+                staging_dir = up_dir / "extracted"
+                entries, extra_folders, skipped_oversized, truncated_limit, zip_err, zip_status = _extract_general_zip_file_to_staging(zip_path, staging_dir)
+                if zip_err:
+                    self._send_json({"ok": False, "error": zip_err}, zip_status)
+                    return
+                course_key = str(sess["courseKey"])
+                scope = str(sess["scope"])
+                pub_flag = bool(sess["published"])
+                with DB_LOCK:
+                    if scope == "personal":
+                        res = catalog_engine.import_general_files_to_personal_workspace(
+                            DB, course_key, entries, FILES_DIR, extra_folders=extra_folders
+                        )
+                    else:
+                        res = catalog_engine.import_general_files_to_catalog(
+                            DB, course_key, entries, FILES_DIR, published=pub_flag, extra_folders=extra_folders
+                        )
+                        if res.get("ok") and scope != "personal" and res.get("courseId"):
+                            if scope == "both" and not pub_flag:
+                                catalog_engine.import_general_files_to_personal_workspace(
+                                    DB, str(res.get("courseName") or course_key), entries, FILES_DIR, extra_folders=extra_folders
+                                )
+                            elif pub_flag:
+                                _merge_enrolled_catalog_if_needed(DB, str(res["courseId"]), force_enroll=(scope == "both"))
+                    if res.get("ok"):
+                        res["scope"] = scope
+                        res["skippedOversized"] = int(res.get("skippedOversized") or 0) + skipped_oversized
+                        if truncated_limit:
+                            res["truncatedLimit"] = True
+                        if scope != "personal":
+                            admin_studio_engine.ensure_studio_state(DB)
+                        SYNC_VERSION += 1
+                        save_db(DB)
+                if res.get("ok") and scope != "personal":
+                    _trigger_public_catalog_push_async()
+                self._send_json(res, 200 if res.get("ok") else 400)
+            finally:
+                shutil.rmtree(up_dir, ignore_errors=True)
+                _GENERAL_ZIP_SEM.release()
+            return
+
         if p in ("/api/admin/import-general-zip", "/api/local/import-general-zip"):
             is_local_route = (p == "/api/local/import-general-zip")
             if not is_local_route:
@@ -5678,15 +6028,24 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 content_len = int(self.headers.get("Content-Length") or "0")
             except ValueError:
                 content_len = 0
-            max_zip_upload = 150 * 1024 * 1024
-            if content_len <= 0 or content_len > max_zip_upload:
-                self._send_json({"ok": False, "error": "حجم ملف الـ ZIP يجب أن يكون بين 1 بايت و 150 MB."}, 413 if content_len > max_zip_upload else 400)
+            if content_len <= 0 or content_len > MAX_GENERAL_ZIP_UPLOAD_BYTES:
+                self._send_json({"ok": False, "error": "حجم ملف الـ ZIP يجب أن يكون بين 1 بايت و 1 GB."}, 413 if content_len > MAX_GENERAL_ZIP_UPLOAD_BYTES else 400)
                 return
             if not _GENERAL_ZIP_SEM.acquire(blocking=False):
                 self._send_json({"ok": False, "error": "هناك عملية استيراد ZIP جارية حالياً — انتظر لحظة وأعد المحاولة."}, 429)
                 return
+            up_dir = _tmp_uploads_root() / f"zup_{secrets.token_hex(12)}"
+            up_dir.mkdir(parents=True, exist_ok=True)
             try:
-                raw_zip = self.rfile.read(content_len)
+                zip_path = up_dir / "archive.zip"
+                with open(zip_path, "wb") as zfh:
+                    rem = content_len
+                    while rem > 0:
+                        chunk = self.rfile.read(min(65536, rem))
+                        if not chunk:
+                            break
+                        zfh.write(chunk)
+                        rem -= len(chunk)
                 qs = parse_qs(parsed.query)
                 course_key = str((qs.get("courseId") or [""])[0] or (qs.get("courseName") or [""])[0]).strip()
                 pub_flag = str((qs.get("published") or ["1"])[0]).strip().lower() not in ("0", "false", "no")
@@ -5695,7 +6054,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 if not course_key:
                     self._send_json({"ok": False, "error": "اختر مادة أو اكتب اسم مادة جديدة قبل الرفع."}, 400)
                     return
-                entries, extra_folders, skipped_oversized, truncated_limit, zip_err, zip_status = _extract_general_zip_entries(raw_zip)
+                entries, extra_folders, skipped_oversized, truncated_limit, zip_err, zip_status = _extract_general_zip_file_to_staging(zip_path, up_dir / "extracted")
                 if zip_err:
                     self._send_json({"ok": False, "error": zip_err}, zip_status)
                     return
@@ -5728,6 +6087,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     _trigger_public_catalog_push_async()
                 self._send_json(res, 200 if res.get("ok") else 400)
             finally:
+                shutil.rmtree(up_dir, ignore_errors=True)
                 _GENERAL_ZIP_SEM.release()
             return
 
@@ -6079,12 +6439,14 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 stats = catalog_engine.merge_catalog_into_user_state(
                     DB, cat, raw_ids, generate_blocks_fn=generate_task_study_blocks
                 )
+                DB["enrolledUpdatedAt"] = iso_now()
                 SYNC_VERSION += 1
                 save_db(DB)
                 self._send_json({
                     "ok": True,
                     "stats": stats,
                     "enrolledCourseIds": list(DB.get("enrolledCourseIds") or []),
+                    "enrolledUpdatedAt": DB["enrolledUpdatedAt"],
                     "courses": DB.get("courses") or [],
                     "tasksCount": len(DB.get("tasks") or []),
                 })
@@ -8778,6 +9140,7 @@ def _merge_enrolled_catalog_if_needed(db: dict, target_course_id: str = "", forc
     if force_enroll and cid and cid not in enr:
         enr.append(cid)
         db["enrolledCourseIds"] = enr
+        db["enrolledUpdatedAt"] = iso_now()
     if not enr:
         return None
     if cid and cid not in enr:

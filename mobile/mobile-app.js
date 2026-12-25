@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.27';
+const APP_BUILD = '2026.12.25.28';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -363,6 +363,7 @@ function defaultState() {
     studyNotes: {},
     catalog: { version: 1, updatedAt: now, courses: [] },
     enrolledCourseIds: [],
+    enrolledUpdatedAt: '',
     deletedIds: {}
   };
 }
@@ -388,6 +389,7 @@ function loadLocalState() {
           ? raw.catalog
           : { version: 1, updatedAt: def.updatedAt, courses: [] },
         enrolledCourseIds: Array.isArray(raw.enrolledCourseIds) ? raw.enrolledCourseIds : [],
+        enrolledUpdatedAt: String(raw.enrolledUpdatedAt || '').slice(0, 60),
         deletedIds: (raw.deletedIds && typeof raw.deletedIds === 'object') ? raw.deletedIds : {}
       };
     }
@@ -658,12 +660,40 @@ function mergeCloudSnapshot(cloudSnap, opts = {}) {
   } else if (dbState.catalog?.courses?.length) {
     catNeedPush = true;
   }
+  let enrPulled = false;
   if (Array.isArray(cloudSnap.enrolledCourseIds)) {
-    const locEnr = Array.isArray(dbState.enrolledCourseIds) ? dbState.enrolledCourseIds : [];
-    if (parseTs(cloudSnap.settings?.updatedAt) > parseTs(dbState.settings?.updatedAt) + 500 || (!locEnr.length && cloudSnap.enrolledCourseIds.length)) {
-      dbState.enrolledCourseIds = cloudSnap.enrolledCourseIds;
-    } else if (locEnr.length && !cloudSnap.enrolledCourseIds.length) {
+    const locEnr = Array.isArray(dbState.enrolledCourseIds) ? [...new Set(dbState.enrolledCourseIds.map(String).filter(Boolean))] : [];
+    const cldEnr = [...new Set(cloudSnap.enrolledCourseIds.map(String).filter(Boolean))];
+    const sameSet = locEnr.length === cldEnr.length && locEnr.every((x) => cldEnr.includes(x));
+    const locEnrRaw = String(dbState.enrolledUpdatedAt || '').slice(0, 60);
+    const cldEnrRaw = String(cloudSnap.enrolledUpdatedAt || '').slice(0, 60);
+    const locEnrTs = parseTs(locEnrRaw);
+    const cldEnrTs = parseTs(cldEnrRaw);
+    if (sameSet) {
+      if (cldEnrTs > locEnrTs) dbState.enrolledUpdatedAt = cldEnrRaw;
+      else if (locEnrTs > cldEnrTs + 500) catNeedPush = true;
+    } else if (cldEnrTs > 0 && locEnrTs === 0) {
+      dbState.enrolledCourseIds = cldEnr;
+      dbState.enrolledUpdatedAt = cldEnrRaw;
+      enrPulled = true;
+    } else if (locEnrTs > 0 && cldEnrTs === 0) {
       catNeedPush = true;
+    } else if (cldEnrTs > locEnrTs + 500) {
+      dbState.enrolledCourseIds = cldEnr;
+      dbState.enrolledUpdatedAt = cldEnrRaw;
+      enrPulled = true;
+    } else if (locEnrTs > cldEnrTs + 500) {
+      catNeedPush = true;
+    } else {
+      // Legacy tie without enrolledUpdatedAt: never silently shrink N -> 1
+      if (cldEnr.length > locEnr.length) {
+        dbState.enrolledCourseIds = cldEnr;
+        dbState.enrolledUpdatedAt = isoNow();
+        enrPulled = true;
+      } else {
+        dbState.enrolledUpdatedAt = isoNow();
+        catNeedPush = true;
+      }
     }
   }
   if (cloudSnap.myGradesCache && typeof cloudSnap.myGradesCache === 'object') {
@@ -681,6 +711,16 @@ function mergeCloudSnapshot(cloudSnap, opts = {}) {
     }
   }
   saveLocalState(false);
+  if (enrPulled) {
+    try {
+      window.MasarIDB?.setKV?.('enrolled_course_ids', dbState.enrolledCourseIds);
+      window.MasarIDB?.setKV?.('enrolled_updated_at', dbState.enrolledUpdatedAt || '');
+      if (window.MasarCatalog?.syncEnrolledFromCatalog) {
+        window.MasarCatalog.syncEnrolledFromCatalog();
+        dbState = loadLocalState();
+      }
+    } catch {}
+  }
   return { needPush: sRes.needPush || cRes.needPush || tRes.needPush || gRes.needPush || chatsNeedPush || snRes.needPush || catNeedPush || delChanged || settingsNewer || localStorage.getItem(LS_PENDING) === '1', newlyArrived };
 }
 
@@ -775,6 +815,7 @@ async function pushStateToCloud() {
         ? dbState.catalog
         : { version: 1, updatedAt: isoNow(), courses: [] },
       enrolledCourseIds: Array.isArray(dbState.enrolledCourseIds) ? dbState.enrolledCourseIds : [],
+      enrolledUpdatedAt: String(dbState.enrolledUpdatedAt || '').slice(0, 60),
       myGradesCache: dbState.myGradesCache || null,
       deletedIds: dbState.deletedIds || {}
     };
@@ -828,8 +869,12 @@ async function pullPublicCatalogFromCloud({ forceServer = true } = {}) {
         updatedAt: pubCat.updatedAt || isoNow(),
         courses: pubCourses
       };
+      dbState.settings = { ...(dbState.settings || {}), lastCatalogSyncAt: isoNow() };
       saveLocalState();
       pulled = true;
+    } else {
+      dbState.settings = { ...(dbState.settings || {}), lastCatalogSyncAt: isoNow() };
+      saveLocalState(false);
     }
     if ((pulled || forceServer) && Array.isArray(dbState.enrolledCourseIds) && dbState.enrolledCourseIds.length > 0 && window.MasarCatalog?.syncEnrolledFromCatalog) {
       try {
@@ -898,7 +943,8 @@ async function pullStudentGradesFromCloud(universityId, { forceServer = true } =
 
 window.MasarMobileCloud = {
   pullPublicCatalog: pullPublicCatalogFromCloud,
-  pullStudentGrades: pullStudentGradesFromCloud
+  pullStudentGrades: pullStudentGradesFromCloud,
+  schedulePush: scheduleCloudPush
 };
 
 let activePullPromise = null;

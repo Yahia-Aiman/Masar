@@ -542,8 +542,9 @@
   }
 
   // Non-destructive client-side merge into Mobile PWA localStorage state (also removes unenrolled catalog courses/items)
-  function mergeCatalogIntoMobileLocalStorage(courses, enrolledIds) {
+  function mergeCatalogIntoMobileLocalStorage(courses, enrolledIds, opts) {
     if (!isMobileApp()) return { added: 0, removedCourses: 0, removedItems: 0 };
+    const explicitEdit = Boolean(opts && opts.explicitEdit);
     try {
       const raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null');
       if (!raw || typeof raw !== 'object') return { added: 0, removedCourses: 0, removedItems: 0 };
@@ -590,7 +591,12 @@
       });
       raw.enrolledCourseIds = Array.from(enrolledSet);
       raw.settings = (raw.settings && typeof raw.settings === 'object') ? raw.settings : {};
-      raw.settings.updatedAt = now;
+      if (explicitEdit) {
+        raw.enrolledUpdatedAt = now;
+        raw.settings.updatedAt = now;
+      } else if (typeof raw.enrolledUpdatedAt !== 'string') {
+        raw.enrolledUpdatedAt = '';
+      }
 
       const normFileKey = (nm) => String(nm || '').trim().toLowerCase().replace(/[\s_\-]+/g, '');
       const isDriveHost = (u) => {
@@ -855,12 +861,14 @@
     if (IDB) {
       const cached = await IDB.getKV('catalog_cache', null);
       const savedEnrolled = await IDB.getKV('enrolled_course_ids', null);
+      const savedEnrolledAt = String((await IDB.getKV('enrolled_updated_at', '')) || '');
       const lastSync = await IDB.getKV('catalog_last_sync', '');
       if (cached && Array.isArray(cached.courses)) {
         state.catalog = cached;
       }
       if (Array.isArray(savedEnrolled)) {
         state.enrolledIds = new Set(savedEnrolled);
+        state.enrolledUpdatedAt = savedEnrolledAt;
         state.hasSavedEnrollment = true;
       }
       if (lastSync) state.lastSyncAt = lastSync;
@@ -924,15 +932,35 @@
     try {
       const raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null');
       if (raw && typeof raw === 'object') {
-        if (raw.catalog && Array.isArray(raw.catalog.courses) && raw.catalog.courses.length >= (state.catalog.courses || []).length) {
-          state.catalog = {
-            version: Number(raw.catalog.version) || 1,
-            updatedAt: raw.catalog.updatedAt || new Date().toISOString(),
-            courses: raw.catalog.courses,
-          };
+        if (raw.catalog && Array.isArray(raw.catalog.courses) && raw.catalog.courses.length > 0) {
+          const rawVer = Number(raw.catalog.version) || 1;
+          const locVer = Number(state.catalog.version) || 0;
+          const rawTs = Date.parse(raw.catalog.updatedAt || '') || 0;
+          const locTs = Date.parse(state.catalog.updatedAt || '') || 0;
+          if (!(state.catalog.courses || []).length || rawVer > locVer || (rawVer === locVer && rawTs > locTs) || raw.catalog.courses.length > (state.catalog.courses || []).length) {
+            state.catalog = {
+              version: Math.max(locVer, rawVer),
+              updatedAt: raw.catalog.updatedAt || new Date().toISOString(),
+              courses: raw.catalog.courses,
+            };
+          }
         }
-        if (!state.hasSavedEnrollment && state.enrolledIds.size === 0 && Array.isArray(raw.enrolledCourseIds)) {
-          state.enrolledIds = new Set(raw.enrolledCourseIds);
+        if (Array.isArray(raw.enrolledCourseIds)) {
+          const rawEnrAt = String(raw.enrolledUpdatedAt || '');
+          const rawTs = Date.parse(rawEnrAt) || 0;
+          const idbTs = Date.parse(state.enrolledUpdatedAt || '') || 0;
+          const idbEmpty = !state.hasSavedEnrollment || state.enrolledIds.size === 0;
+          const cloudNewer = rawTs > idbTs + 500;
+          const legacyLarger = rawTs === 0 && idbTs === 0 && raw.enrolledCourseIds.length > state.enrolledIds.size;
+          if (idbEmpty || cloudNewer || legacyLarger) {
+            state.enrolledIds = new Set(raw.enrolledCourseIds);
+            state.enrolledUpdatedAt = rawEnrAt;
+            state.hasSavedEnrollment = true;
+            if (IDB) {
+              await IDB.setKV('enrolled_course_ids', raw.enrolledCourseIds);
+              if (rawEnrAt) await IDB.setKV('enrolled_updated_at', rawEnrAt);
+            }
+          }
         }
       }
     } catch {}
@@ -1103,10 +1131,13 @@
     state.busyAction = true;
     renderDialog();
     const enrolledArr = Array.from(state.enrolledIds);
+    const editIso = new Date().toISOString();
     const IDB = window.MasarIDB;
     try {
+      state.enrolledUpdatedAt = editIso;
       if (IDB) {
         await IDB.setKV('enrolled_course_ids', enrolledArr);
+        await IDB.setKV('enrolled_updated_at', editIso);
         state.hasSavedEnrollment = true;
         const nextVersions = {};
         for (const c of state.catalog.courses) {
@@ -1117,7 +1148,8 @@
 
       let mobMergeRes = { added: 0, removedCourses: 0, removedItems: 0 };
       if (isMobileApp()) {
-        mobMergeRes = mergeCatalogIntoMobileLocalStorage(state.catalog.courses, enrolledArr);
+        mobMergeRes = mergeCatalogIntoMobileLocalStorage(state.catalog.courses, enrolledArr, { explicitEdit: true });
+        try { window.MasarMobileCloud?.schedulePush?.(); } catch {}
       }
 
       let serverStats = null;
@@ -2643,6 +2675,12 @@
         courses,
       };
       state.enrolledIds = new Set(enrolled);
+      state.enrolledUpdatedAt = String(raw.enrolledUpdatedAt || '');
+      state.hasSavedEnrollment = true;
+      if (window.MasarIDB && typeof window.MasarIDB.setKV === 'function') {
+        void window.MasarIDB.setKV('enrolled_course_ids', enrolled);
+        if (state.enrolledUpdatedAt) void window.MasarIDB.setKV('enrolled_updated_at', state.enrolledUpdatedAt);
+      }
       try { window.dispatchEvent(new CustomEvent('masar:catalog-updated', { detail: res })); } catch {}
       return res;
     } catch {

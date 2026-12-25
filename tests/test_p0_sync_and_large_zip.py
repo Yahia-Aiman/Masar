@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""
+Focused P0 regression tests for:
+- S1: Cross-device enrollment sync (`enrolledUpdatedAt` conflict resolution, legacy N vs 1 tie safety, account isolation)
+- S2: Catalog publication isolation, pendingDriveUpload marker, and PWA v28 build parity
+- B1: Chunked streaming General.zip (> 150 MB expanded, 55 MB single PDF, offset 409 check, path traversal rejection),
+      resumable Google Drive retry on HTTP 429/308, and non-destructive local folderPath copy
+"""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "app"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import catalog_engine
+import firebase_hosting_deploy as fhd
+import firebase_sync as fsync
+import gdrive_catalog_mirror as gdm
+import masar_server as srv
+from test_qa_cloud_login_and_settings import _IsolatedServerMixin
+
+
+def _make_sparse_pdf_zip(zip_path: Path, members: list) -> None:
+    """Writes a compressed ZIP of synthetic valid `%PDF-1.4` files quickly with minimal disk/RAM."""
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for arc_name, size_bytes in members:
+            zi = zipfile.ZipInfo(arc_name, date_time=(2026, 12, 20, 10, 0, 0))
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            with zf.open(zi, "w") as out_f:
+                head = b"%PDF-1.4\n% synthetic\n"
+                out_f.write(head)
+                rem = max(0, size_bytes - len(head))
+                zero_blk = b"0" * (256 * 1024)
+                while rem > 0:
+                    take = min(len(zero_blk), rem)
+                    out_f.write(zero_blk[:take])
+                    rem -= take
+
+
+class TestS1EnrollmentSync(unittest.TestCase):
+    def _base_db(self, enrolled, enrolled_at="", settings_at="2026-12-25T10:00:00Z"):
+        return {
+            "settings": {"activeSemesterId": "sem_current", "updatedAt": settings_at},
+            "semesters": [{"id": "sem_current", "name": "Fall 2026"}],
+            "courses": [],
+            "tasks": [],
+            "courseGrades": [],
+            "whatsappChats": {},
+            "studyNotes": {"n1": {"key": "n1", "text": "Keep my note", "updatedAt": "2026-12-25T09:00:00Z"}},
+            "catalog": {
+                "version": 2,
+                "updatedAt": "2026-12-25T09:00:00Z",
+                "courses": [
+                    {"id": f"cat_{i}", "name": f"Course {i}", "code": f"C{i}", "published": True, "version": 1, "lectures": [], "schedule": []}
+                    for i in range(1, 7)
+                ],
+            },
+            "enrolledCourseIds": list(enrolled),
+            "enrolledUpdatedAt": enrolled_at,
+            "deletedIds": {},
+        }
+
+    def test_legacy_tie_never_shrinks_six_courses_to_one(self):
+        desk = self._base_db([f"cat_{i}" for i in range(1, 7)], enrolled_at="", settings_at="2026-12-25T10:00:00Z")
+        stale_mobile = self._base_db(["cat_1"], enrolled_at="", settings_at="2026-12-25T12:00:00Z")
+        merged, pulled, need_push = fsync.merge_cloud_into_local(desk, stale_mobile)
+        self.assertEqual(len(merged["enrolledCourseIds"]), 6)
+        self.assertTrue(need_push)
+        self.assertTrue(merged["enrolledUpdatedAt"])
+
+        # Reverse direction: stale mobile pulling desktop cloud restores all 6
+        merged_mob, pulled_mob, _ = fsync.merge_cloud_into_local(stale_mobile, desk)
+        self.assertEqual(set(merged_mob["enrolledCourseIds"]), {f"cat_{i}" for i in range(1, 7)})
+        self.assertEqual(pulled_mob, 1)
+        self.assertEqual(len(merged_mob["courses"]), 6)
+        self.assertEqual(merged_mob["studyNotes"]["n1"]["text"], "Keep my note")
+
+    def test_newer_settings_do_not_overwrite_enrollment(self):
+        local = self._base_db(["cat_1", "cat_2", "cat_3"], enrolled_at="2026-12-25T11:00:00Z", settings_at="2026-12-25T10:00:00Z")
+        cloud = self._base_db(["cat_1"], enrolled_at="2026-12-25T09:00:00Z", settings_at="2026-12-25T15:00:00Z")
+        merged, _, need_push = fsync.merge_cloud_into_local(local, cloud)
+        self.assertEqual(merged["enrolledCourseIds"], ["cat_1", "cat_2", "cat_3"])
+        self.assertTrue(need_push)
+
+    def test_intentional_one_course_edit_with_newer_timestamp_wins(self):
+        local = self._base_db(["cat_1", "cat_2", "cat_3"], enrolled_at="2026-12-25T09:00:00Z")
+        cloud = self._base_db(["cat_2"], enrolled_at="2026-12-25T12:00:00Z")
+        merged, pulled, _ = fsync.merge_cloud_into_local(local, cloud)
+        self.assertEqual(merged["enrolledCourseIds"], ["cat_2"])
+        self.assertEqual(merged["enrolledUpdatedAt"], "2026-12-25T12:00:00Z")
+        self.assertGreaterEqual(pulled, 1)
+
+
+class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
+    def test_public_catalog_filters_drafts_and_marks_pending_drive(self):
+        db = {
+            "catalog": {
+                "version": 5,
+                "updatedAt": "2026-12-25T12:00:00Z",
+                "courses": [
+                    {
+                        "id": "cat_pub",
+                        "name": "Linear Algebra",
+                        "published": True,
+                        "teamsFolders": [{"folder": "General / Class Materials", "path": ["General", "Class Materials"]}],
+                        "lectures": [
+                            {
+                                "id": "lec_1",
+                                "title": "Week 1",
+                                "published": True,
+                                "files": [
+                                    {"id": "f1", "name": "Drive.pdf", "url": "https://drive.google.com/file/d/AbCdEf123456/view", "published": True},
+                                    {"id": "f2", "name": "LocalOnly.pdf", "url": "/api/files/f_111122223333", "localFileId": "f_111122223333", "published": True},
+                                    {"id": "f3", "name": "Draft.pdf", "url": "/api/files/f_444455556666", "published": False},
+                                ],
+                            },
+                            {"id": "lec_draft", "title": "Hidden Draft", "published": False, "files": []},
+                        ],
+                    },
+                    {"id": "cat_hidden", "name": "Draft Course", "published": False, "lectures": []},
+                ],
+            }
+        }
+        pub = fsync.build_public_catalog_snapshot(db)
+        self.assertEqual(len(pub["courses"]), 1)
+        lecs = pub["courses"][0]["lectures"]
+        self.assertEqual(len(lecs), 1)
+        files = lecs[0]["files"]
+        self.assertEqual([f["name"] for f in files], ["Drive.pdf", "LocalOnly.pdf"])
+        self.assertTrue(files[1].get("pendingDriveUpload"))
+        self.assertNotIn("localFileId", files[1])
+        self.assertEqual(files[1]["url"], "")
+
+    def test_pwa_v28_and_catalog_parity(self):
+        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.28")
+        ver = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
+        self.assertEqual(ver["build"], "2026.12.25.28")
+        self.assertIn("masar-pwa-v28", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(
+            (ROOT / "app" / "ui" / "masar-catalog.js").read_bytes(),
+            (ROOT / "mobile" / "masar-catalog.js").read_bytes(),
+        )
+
+
+class TestB1ChunkedLargeZipAndResumableDrive(_IsolatedServerMixin, unittest.TestCase):
+    def setUp(self):
+        self.start_isolated_server()
+        self.addCleanup(self.stop_isolated_server)
+
+    def _req(self, method, path, body=None, raw_bytes=None, extra_headers=None):
+        url = f"http://127.0.0.1:{self._port}{path}"
+        hdrs = {"Origin": f"http://127.0.0.1:{self._port}", "X-Masar-Session": srv.SESSION_TOKEN}
+        if extra_headers:
+            hdrs.update(extra_headers)
+        if raw_bytes is not None:
+            data = raw_bytes
+            hdrs.setdefault("Content-Type", "application/octet-stream")
+        elif body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        else:
+            data = None
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+    def _setup_admin(self):
+        st, d = self._req("POST", "/api/catalog/admin/setup", {"passcode": "admin1234"})
+        self.assertEqual(st, 200, d)
+        return {"X-Masar-Admin-Token": d["token"]}
+
+    def test_chunked_zip_over_150mb_expanded_and_single_55mb_pdf(self):
+        adm = self._setup_admin()
+        with tempfile.TemporaryDirectory() as td:
+            zp = Path(td) / "General_Linear_Algebra.zip"
+            # 160 MB total expanded across 4 valid PDFs (incl. a 55 MB single PDF > old 50 MB cap) + traversal attack
+            _make_sparse_pdf_zip(zp, [
+                ("General/Class Materials/Lec1.pdf", 55 * 1024 * 1024),
+                ("General/Class Materials/Week2/Lec2.pdf", 40 * 1024 * 1024),
+                ("General/Sheets/Sheet1.pdf", 35 * 1024 * 1024),
+                ("General/Labs/Lab1.pdf", 30 * 1024 * 1024),
+                ("../evil.pdf", 1024),
+            ])
+            raw_zip = zp.read_bytes()
+            total_sz = len(raw_zip)
+
+            st_i, init_d = self._req(
+                "POST",
+                "/api/admin/import-general-zip/init",
+                {"courseName": "Linear Algebra Test", "scope": "both", "published": True, "totalSize": total_sz},
+                extra_headers=adm,
+            )
+            self.assertEqual(st_i, 200, init_d)
+            uid = init_d["uploadId"]
+
+            # Wrong offset must return 409 with expectedOffset
+            st_bad, bad_d = self._req(
+                "POST",
+                f"/api/admin/import-general-zip/chunk?uploadId={uid}&offset=10",
+                raw_bytes=raw_zip[:10],
+                extra_headers=adm,
+            )
+            self.assertEqual(st_bad, 409)
+            self.assertEqual(bad_d["expectedOffset"], 0)
+
+            # Upload in two valid slices
+            mid = max(1, total_sz // 2)
+            st_c1, c1 = self._req(
+                "POST",
+                f"/api/admin/import-general-zip/chunk?uploadId={uid}&offset=0",
+                raw_bytes=raw_zip[:mid],
+                extra_headers=adm,
+            )
+            self.assertEqual(st_c1, 200, c1)
+            st_c2, c2 = self._req(
+                "POST",
+                f"/api/admin/import-general-zip/chunk?uploadId={uid}&offset={mid}",
+                raw_bytes=raw_zip[mid:],
+                extra_headers=adm,
+            )
+            self.assertEqual(st_c2, 200, c2)
+
+            st_done, done_d = self._req(
+                "POST",
+                "/api/admin/import-general-zip/complete",
+                {"uploadId": uid},
+                extra_headers=adm,
+            )
+            self.assertEqual(st_done, 200, done_d)
+            self.assertEqual(done_d["filesImported"], 4)
+            self.assertEqual(done_d["skippedOversized"], 0)
+            self.assertGreaterEqual(done_d["foldersAdded"], 3)
+
+            with srv.DB_LOCK:
+                c = next(x for x in srv.DB["catalog"]["courses"] if x["name"] == "Linear Algebra Test")
+                fnames = [f["name"] for l in c["lectures"] for f in l["files"]]
+                self.assertCountEqual(fnames, ["Lec1.pdf", "Lec2.pdf", "Sheet1.pdf", "Lab1.pdf"])
+                self.assertNotIn("evil.pdf", fnames)
+                self.assertIn(c["id"], srv.DB["enrolledCourseIds"])
+                self.assertTrue(srv.DB.get("enrolledUpdatedAt"))
+
+    def test_local_folder_import_preserves_originals(self):
+        adm = self._setup_admin()
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "General" / "Labs"
+            src_dir.mkdir(parents=True)
+            orig_file = src_dir / "OrigLab.pdf"
+            orig_file.write_bytes(b"%PDF-1.4\nKeepMeOriginal")
+            st, res = self._req(
+                "POST",
+                "/api/admin/import-general-folder",
+                {"courseName": "Orig Check", "folderPath": str(Path(td) / "General"), "scope": "catalog", "published": True},
+                extra_headers=adm,
+            )
+            self.assertEqual(st, 200, res)
+            self.assertEqual(res["filesImported"], 1)
+            self.assertTrue(orig_file.is_file(), "Original local folder file must NEVER be moved or deleted")
+            self.assertEqual(orig_file.read_bytes(), b"%PDF-1.4\nKeepMeOriginal")
+
+    def test_resumable_drive_upload_handles_308_and_429_retry(self):
+        self.assertEqual(gdm.MAX_DRIVE_UPLOAD_BYTES, 250 * 1024 * 1024)
+        self.assertEqual(gdm.RESUMABLE_CHUNK_BYTES % (256 * 1024), 0)
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "big.pdf"
+            fp.write_bytes(b"%PDF-1.4\n" + b"X" * (2 * 1024 * 1024 + 500))
+            calls = []
+
+            class _FakeResp:
+                def __init__(self, body=b"{}", headers=None):
+                    self._b = body
+                    self.headers = headers or {}
+                def read(self):
+                    return self._b
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            def _fake_urlopen(req, timeout=30):
+                cr = req.headers.get("Content-range") or req.headers.get("Content-Range") or ""
+                calls.append((req.method, cr))
+                if req.method == "POST":
+                    return _FakeResp(headers={"Location": "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc"})
+                if cr == "bytes */" + str(fp.stat().st_size):
+                    raise urllib.error.HTTPError(req.full_url, 308, "Resume", {"Range": f"bytes=0-{2*1024*1024 - 1}"}, io.BytesIO(b""))
+                if len(calls) == 2:
+                    raise urllib.error.HTTPError(req.full_url, 429, "Rate", {}, io.BytesIO(b""))
+                return _FakeResp(body=json.dumps({"id": "DrvBig123456", "size": str(fp.stat().st_size)}).encode("utf-8"))
+
+            with mock.patch.object(gdm.urllib.request, "urlopen", side_effect=_fake_urlopen), \
+                 mock.patch.object(gdm.time, "sleep", return_value=None):
+                out = gdm._upload_resumable("tok", fp, {"name": "big.pdf"}, "application/pdf", fp.stat().st_size)
+            self.assertEqual(out["id"], "DrvBig123456")
+            self.assertTrue(any(c[1].startswith("bytes */") for c in calls))
+
+
+if __name__ == "__main__":
+    unittest.main()

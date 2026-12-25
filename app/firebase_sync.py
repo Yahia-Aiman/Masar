@@ -563,6 +563,7 @@ def build_cloud_snapshot(db: dict) -> dict:
         "studyNotes": _compact_study_notes_for_cloud(db.get("studyNotes") or {}),
         "catalog": catalog_engine.normalize_catalog(db.get("catalog")),
         "enrolledCourseIds": catalog_engine.normalize_enrolled_course_ids(db.get("enrolledCourseIds")),
+        "enrolledUpdatedAt": str(db.get("enrolledUpdatedAt") or "")[:60],
         "myGradesCache": grades_engine.sanitize_personal_grades_cache(db.get("myGradesCache")),
         "deletedIds": dict(db.get("deletedIds") or {}),
     }
@@ -741,22 +742,51 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
                     loc_set[k] = cld_set[k]
         pulled_settings = 1
 
+    loc_enr_raw = str(local_db.get("enrolledUpdatedAt") or "")[:60]
+    cld_enr_raw = str(cloud_snap.get("enrolledUpdatedAt") or "")[:60]
+    loc_enr_ts = parse_iso_ts(loc_enr_raw)
+    cld_enr_ts = parse_iso_ts(cld_enr_raw)
+    merged_enr_ts = loc_enr_raw
     if cld_enrolled is None:
         merged_enrolled = loc_enrolled
         enr_pulled = 0
         enr_local_newer = bool(loc_enrolled)
-    elif cld_set_ts > loc_set_ts + 0.5 and cld_enrolled != loc_enrolled:
+    elif cld_enrolled == loc_enrolled:
+        merged_enrolled = loc_enrolled
+        enr_pulled = 0
+        enr_local_newer = bool(loc_enr_ts > cld_enr_ts + 0.5)
+        merged_enr_ts = cld_enr_raw if cld_enr_ts > loc_enr_ts else loc_enr_raw
+    elif cld_enr_ts > 0 and loc_enr_ts == 0:
         merged_enrolled = cld_enrolled
         enr_pulled = 1
         enr_local_newer = False
-    elif loc_set_ts > cld_set_ts + 0.5 and cld_enrolled != loc_enrolled:
+        merged_enr_ts = cld_enr_raw
+    elif loc_enr_ts > 0 and cld_enr_ts == 0:
         merged_enrolled = loc_enrolled
         enr_pulled = 0
         enr_local_newer = True
+        merged_enr_ts = loc_enr_raw
+    elif cld_enr_ts > loc_enr_ts + 0.5:
+        merged_enrolled = cld_enrolled
+        enr_pulled = 1
+        enr_local_newer = False
+        merged_enr_ts = cld_enr_raw
+    elif loc_enr_ts > cld_enr_ts + 0.5:
+        merged_enrolled = loc_enrolled
+        enr_pulled = 0
+        enr_local_newer = True
+        merged_enr_ts = loc_enr_raw
     else:
-        merged_enrolled = loc_enrolled if (loc_enrolled or not cld_enrolled) else cld_enrolled
-        enr_pulled = 1 if (not loc_enrolled and cld_enrolled) else 0
-        enr_local_newer = bool(loc_enrolled and not cld_enrolled)
+        # Legacy tie (neither side stamped enrolledUpdatedAt): never silently shrink N -> 1
+        if len(cld_enrolled) > len(loc_enrolled):
+            merged_enrolled = cld_enrolled
+            enr_pulled = 1
+            enr_local_newer = False
+        else:
+            merged_enrolled = loc_enrolled
+            enr_pulled = 0
+            enr_local_newer = True
+        merged_enr_ts = utc_now_iso()
 
     if not any(s.get("id") == loc_set.get("activeSemesterId") for s in sems) and sems:
         loc_set["activeSemesterId"] = sems[0]["id"]
@@ -771,6 +801,12 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     merged_db["studyNotes"] = study_notes
     merged_db["catalog"] = merged_cat
     merged_db["enrolledCourseIds"] = merged_enrolled
+    merged_db["enrolledUpdatedAt"] = merged_enr_ts
+    if enr_pulled and merged_enrolled and (merged_cat.get("courses") or []):
+        try:
+            catalog_engine.merge_catalog_into_user_state(merged_db, merged_cat, merged_enrolled)
+        except Exception:
+            pass
     loc_mg = grades_engine.sanitize_personal_grades_cache(local_db.get("myGradesCache"))
     cld_mg = grades_engine.sanitize_personal_grades_cache(cloud_snap.get("myGradesCache"))
     loc_mg_ts = parse_iso_ts((loc_mg or {}).get("syncedAt") or (loc_mg or {}).get("profile", {}).get("updatedAt") or "")
