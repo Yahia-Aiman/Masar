@@ -625,6 +625,41 @@ class TestMobilePreviewAndPairedParity(unittest.TestCase):
         self.assertIn('data-mas-d="mirrorDrive"', studio_js)
         self.assertNotIn('class="soft" data-mas="mirrorDrive">رفع الملفات إلى Google Drive الآن', studio_js)
 
+    def test_admin_studio_safe_google_auth_url_allows_local_cloud_login_only(self):
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        studio_js = (ROOT / "app" / "ui" / "masar-admin-studio.js").read_text(encoding="utf-8")
+        start = studio_js.index("function safeGoogleAuthUrl(")
+        end = studio_js.index("function openAuthPopup(")
+        snippet = studio_js[start:end]
+        script = f"""
+        const global = {{ location: {{ port: '47821' }} }};
+        {snippet}
+        const cases = {{
+          driveLocalhost: safeGoogleAuthUrl('http://localhost:47821/cloud-login?mode=drive'),
+          deployLocalhost: safeGoogleAuthUrl('http://localhost:47821/cloud-login?mode=deploy'),
+          driveLoopback: safeGoogleAuthUrl('http://127.0.0.1:47821/cloud-login?mode=drive'),
+          googleAccounts: safeGoogleAuthUrl('https://accounts.google.com/o/oauth2/v2/auth'),
+          rejectJs: safeGoogleAuthUrl('javascript:alert(1)'),
+          rejectEvilHost: safeGoogleAuthUrl('https://evil.example.com/cloud-login?mode=drive'),
+          rejectOtherPath: safeGoogleAuthUrl('http://localhost:47821/other-path'),
+          rejectEvilMode: safeGoogleAuthUrl('http://localhost:47821/cloud-login?mode=evil'),
+          rejectWrongPort: safeGoogleAuthUrl('http://localhost:9999/cloud-login?mode=drive'),
+        }};
+        console.log(JSON.stringify(cases));
+        """
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        out = json.loads(res.stdout)
+        self.assertEqual(out["driveLocalhost"], "http://localhost:47821/cloud-login?mode=drive")
+        self.assertEqual(out["deployLocalhost"], "http://localhost:47821/cloud-login?mode=deploy")
+        self.assertEqual(out["driveLoopback"], "http://127.0.0.1:47821/cloud-login?mode=drive")
+        self.assertEqual(out["googleAccounts"], "https://accounts.google.com/o/oauth2/v2/auth")
+        self.assertEqual(out["rejectJs"], "")
+        self.assertEqual(out["rejectEvilHost"], "")
+        self.assertEqual(out["rejectOtherPath"], "")
+        self.assertEqual(out["rejectEvilMode"], "")
+        self.assertEqual(out["rejectWrongPort"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

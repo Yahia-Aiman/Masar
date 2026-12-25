@@ -321,9 +321,32 @@
   function safeGoogleAuthUrl(raw) {
     try {
       const u = new URL(String(raw || '').trim());
-      if (u.protocol === 'https:' && u.hostname.toLowerCase() === 'accounts.google.com') return u.href;
+      const host = u.hostname.toLowerCase();
+      if (u.protocol === 'https:' && host === 'accounts.google.com') return u.href;
+      if (u.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1') && u.pathname === '/cloud-login') {
+        if (u.port && (!/^\d+$/.test(u.port) || Number(u.port) < 1 || Number(u.port) > 65535)) return '';
+        const curPort = (global.location && global.location.port) ? String(global.location.port) : '';
+        if (curPort && u.port && u.port !== curPort) return '';
+        const mode = u.searchParams.get('mode') || '';
+        if (mode !== '' && mode !== 'drive' && mode !== 'deploy') return '';
+        return u.href;
+      }
     } catch {}
     return '';
+  }
+
+  function openAuthPopup(gAuth, label, autoRefresh) {
+    const win = global.open(gAuth, '_blank', 'width=520,height=660,noopener,noreferrer');
+    if (!win) {
+      showToast('المتصفح منع نافذة التأكيد — اسمح بالنوافذ المنبثقة أو افتح: ' + gAuth);
+      return;
+    }
+    showToast('أكمل تأكيد صلاحية ' + label + ' في النافذة المفتوحة...');
+    if (autoRefresh) {
+      [8000, 18000].forEach((ms) => {
+        setTimeout(() => { if (state.open) refreshState(); }, ms);
+      });
+    }
   }
 
   function renderTableOrCards(list, perPage) {
@@ -874,8 +897,7 @@
       const r = await apiReq('POST', '/api/cloud/deploy-web', {});
       const gAuth = r.data && r.data.needsAuth ? safeGoogleAuthUrl(r.data.authUrl) : '';
       if (gAuth) {
-        global.open(gAuth, '_blank', 'width=520,height=660,noopener,noreferrer');
-        showToast('أكمل تأكيد صلاحية نشر الموبايل في النافذة المفتوحة...');
+        openAuthPopup(gAuth, 'نشر الموبايل', false);
       } else if (r.ok) {
         showToast('تم تحديث موقع الموبايل بنجاح ✓');
       } else {
@@ -887,8 +909,7 @@
       const r = await apiReq('POST', '/api/catalog/mirror-drive', {});
       const gAuth = r.data && r.data.needsAuth ? safeGoogleAuthUrl(r.data.authUrl) : '';
       if (gAuth) {
-        global.open(gAuth, '_blank', 'width=520,height=660,noopener,noreferrer');
-        showToast('أكمل تأكيد صلاحية Google Drive في النافذة المفتوحة...');
+        openAuthPopup(gAuth, 'Google Drive', true);
       } else if (r.data && r.data.driveApiDisabled) {
         showToast(r.data.error || 'فعّل Google Drive API في Google Cloud Console أولاً');
       } else if (r.ok) {
@@ -1015,8 +1036,7 @@
         const r = await apiReq('POST', '/api/catalog/mirror-drive', {});
         const gAuth = r.data && r.data.needsAuth ? safeGoogleAuthUrl(r.data.authUrl) : '';
         if (gAuth) {
-          global.open(gAuth, '_blank', 'width=520,height=660,noopener,noreferrer');
-          showToast('أكمل تأكيد صلاحية Google Drive في النافذة المفتوحة...');
+          openAuthPopup(gAuth, 'Google Drive', true);
         } else if (r.data && r.data.driveApiDisabled) {
           showToast(r.data.error || 'فعّل Google Drive API في Google Cloud Console أولاً');
         } else if (r.ok) {
