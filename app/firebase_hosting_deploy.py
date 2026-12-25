@@ -21,7 +21,7 @@ HOSTING_API = "https://firebasehosting.googleapis.com/v1beta1"
 
 LOCAL_VERSION_INFO = {
     "version": "4.0.0",
-    "build": "2026.12.25.25",
+    "build": "2026.12.25.26",
     "releasedAt": "2026-12-25T05:30:00+02:00",
     "changes": [
         "تجهيز كامل لتجربة الأصدقاء على الموبايل: سحب تلقائي للكتالوج المشترك (public/catalog)، مزامنة الدرجات الشخصية بخصوصية تامة لكل رقم جامعي، وإزالة المادة تلقائياً عند إلغاء تسجيلها",

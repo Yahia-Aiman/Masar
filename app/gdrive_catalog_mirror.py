@@ -28,9 +28,104 @@ DRIVE_FILES_API = "https://www.googleapis.com/drive/v3/files"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,mimeType"
 MAX_DRIVE_UPLOAD_BYTES = 50 * 1024 * 1024
 LOCAL_FILE_URL_RE = re.compile(r"^/api/files/(f_[a-f0-9]{12,24})$")
-DRIVE_URL_RE = re.compile(r"^https://drive\.google\.com/file/d/[A-Za-z0-9_\-]+/")
+LOCAL_FILE_ID_RE = re.compile(r"^f_[a-f0-9]{12,24}$")
+DRIVE_URL_RE = re.compile(r"^https://drive\.google\.com/(?:file/d/[A-Za-z0-9_\-]+/|uc\?|open\?)")
 FOLDER_NAME = "Masar Catalog PDFs"
 FOLDER_MIME = "application/vnd.google-apps.folder"
+
+
+def extract_drive_file_id(raw_url: str) -> str:
+    """Extracts a Google Drive file ID from /file/d/{id}, /uc?id={id}, or /open?id={id}."""
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    try:
+        p = urllib.parse.urlparse(s)
+        host = (p.hostname or "").lower()
+        if host != "drive.google.com" and not host.endswith(".drive.google.com"):
+            return ""
+        m = re.search(r"/file/d/([A-Za-z0-9_\-]{6,128})", p.path or "")
+        if m:
+            return m.group(1)
+        qs = urllib.parse.parse_qs(p.query or "")
+        vals = qs.get("id") or []
+        if vals and re.fullmatch(r"[A-Za-z0-9_\-]{6,128}", str(vals[0]).strip()):
+            return str(vals[0]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def compute_catalog_drive_status(db: dict) -> dict:
+    """Computes live Google Drive vs local-pending vs external-only breakdown for Admin Studio."""
+    cat = (db or {}).get("catalog") or {}
+    raw_courses = cat.get("courses") if isinstance(cat.get("courses"), list) else []
+    totals = {
+        "totalCourses": 0,
+        "publishedCourses": 0,
+        "totalLectures": 0,
+        "totalFiles": 0,
+        "driveReadyCount": 0,
+        "localPendingCount": 0,
+        "externalOnlyCount": 0,
+        "missingFileCount": 0,
+        "courses": [],
+    }
+    for c in raw_courses:
+        if not isinstance(c, dict):
+            continue
+        totals["totalCourses"] += 1
+        is_pub = bool(c.get("published", True))
+        if is_pub:
+            totals["publishedCourses"] += 1
+        lecs = c.get("lectures") if isinstance(c.get("lectures"), list) else []
+        c_drive = 0
+        c_local = 0
+        c_ext = 0
+        c_miss = 0
+        c_files = 0
+        for lec in lecs:
+            if not isinstance(lec, dict) or lec.get("published") is False:
+                continue
+            totals["totalLectures"] += 1
+            f_list = [f for f in (lec.get("files") or []) if isinstance(f, dict) and f.get("published") is not False]
+            if not f_list:
+                c_miss += 1
+                totals["missingFileCount"] += 1
+                continue
+            for fobj in f_list:
+                c_files += 1
+                totals["totalFiles"] += 1
+                url = str(fobj.get("url") or "").strip()
+                did = str(fobj.get("driveFileId") or extract_drive_file_id(url)).strip()
+                lfid = str(fobj.get("localFileId") or "").strip()
+                m_loc = LOCAL_FILE_URL_RE.match(url)
+                if did:
+                    c_drive += 1
+                    totals["driveReadyCount"] += 1
+                elif m_loc or LOCAL_FILE_ID_RE.match(lfid):
+                    c_local += 1
+                    totals["localPendingCount"] += 1
+                elif url.startswith(("https://", "http://")):
+                    c_ext += 1
+                    totals["externalOnlyCount"] += 1
+                else:
+                    c_miss += 1
+                    totals["missingFileCount"] += 1
+        totals["courses"].append({
+            "id": str(c.get("id") or ""),
+            "name": str(c.get("name") or ""),
+            "code": str(c.get("code") or ""),
+            "published": is_pub,
+            "teamsFoldersCount": len(c.get("teamsFolders") or []) if isinstance(c.get("teamsFolders"), list) else 0,
+            "lecturesCount": len([l for l in lecs if isinstance(l, dict) and l.get("published") is not False]),
+            "totalFiles": c_files,
+            "driveReadyCount": c_drive,
+            "localPendingCount": c_local,
+            "externalOnlyCount": c_ext,
+            "missingFileCount": c_miss,
+        })
+    return totals
 
 
 def _iso_now() -> str:
@@ -65,8 +160,8 @@ def _extract_http_error(exc: urllib.error.HTTPError) -> tuple:
     return "error", f"Google Drive HTTP {exc.code}"
 
 
-def ensure_masar_folder(access_token: str, existing_folder_id: str = "") -> str:
-    """Reuses existing non-trashed folder or creates 'Masar Catalog PDFs'."""
+def ensure_masar_folder(access_token: str, existing_folder_id: str = "", folder_name: str = "", parent_folder_id: str = "") -> str:
+    """Reuses existing non-trashed folder or creates a Drive folder (optionally nested inside parent_folder_id)."""
     fid = str(existing_folder_id or "").strip()
     if fid and re.fullmatch(r"[A-Za-z0-9_\-]{6,128}", fid):
         try:
@@ -79,16 +174,30 @@ def ensure_masar_folder(access_token: str, existing_folder_id: str = "") -> str:
                 raise
         except Exception:
             pass
+    name = str(folder_name or FOLDER_NAME).replace("\r", " ").replace("\n", " ").strip()[:120] or FOLDER_NAME
+    payload = {"name": name, "mimeType": FOLDER_MIME}
+    if parent_folder_id and re.fullmatch(r"[A-Za-z0-9_\-]{6,128}", str(parent_folder_id).strip()):
+        payload["parents"] = [str(parent_folder_id).strip()]
     created = _drive_json_request(
         f"{DRIVE_FILES_API}?fields=id",
         access_token,
         method="POST",
-        payload={"name": FOLDER_NAME, "mimeType": FOLDER_MIME},
+        payload=payload,
     )
     new_id = str(created.get("id") or "").strip()
     if not new_id:
-        raise RuntimeError("تعذر إنشاء مجلد Masar Catalog PDFs على Google Drive.")
+        raise RuntimeError(f"تعذر إنشاء مجلد {name} على Google Drive.")
     return new_id
+
+
+def ensure_course_subfolder(access_token: str, parent_folder_id: str, course_name: str, existing_id: str = "") -> str:
+    """Creates or reuses a per-course subfolder inside 'Masar Catalog PDFs'."""
+    return ensure_masar_folder(
+        access_token,
+        existing_folder_id=existing_id,
+        folder_name=str(course_name or "Course").strip()[:100] or "Course",
+        parent_folder_id=parent_folder_id,
+    )
 
 
 def _build_multipart_body(metadata: dict, file_bytes: bytes, mime_type: str) -> tuple:
@@ -209,6 +318,13 @@ def mirror_local_catalog_files_to_drive(db: dict, access_token: str, files_dir: 
     settings = db.setdefault("settings", {})
     drive_map = sanitize_drive_file_map(settings.get("driveCatalogFileMap"))
     settings["driveCatalogFileMap"] = drive_map
+    raw_cfolders = settings.get("driveCatalogCourseFolders")
+    course_folders = {
+        str(k)[:80]: str(v).strip()
+        for k, v in (raw_cfolders.items() if isinstance(raw_cfolders, dict) else [])
+        if re.fullmatch(r"[A-Za-z0-9_\-]{6,128}", str(v or "").strip())
+    }
+    settings["driveCatalogCourseFolders"] = course_folders
     folder_id = str(settings.get("driveCatalogFolderId") or "").strip()
     cat = db.setdefault("catalog", {"version": 1, "updatedAt": "", "courses": []})
     now = _iso_now()
@@ -224,6 +340,10 @@ def mirror_local_catalog_files_to_drive(db: dict, access_token: str, files_dir: 
     for course in (cat.get("courses") or []):
         if not isinstance(course, dict) or not course.get("published", True):
             continue
+        course_id = str(course.get("id") or "").strip()
+        course_name = str(course.get("name") or course_id or "Course").strip()[:100]
+        course_subfolder_id = course_folders.get(course_id, "")
+        course_subfolder_resolved = False
         course_changed = False
         for lec in (course.get("lectures") or []):
             if not isinstance(lec, dict) or lec.get("published") is False:
@@ -232,13 +352,34 @@ def mirror_local_catalog_files_to_drive(db: dict, access_token: str, files_dir: 
                 if not isinstance(fobj, dict) or fobj.get("published") is False:
                     continue
                 raw_url = str(fobj.get("url") or "").strip()
-                m = LOCAL_FILE_URL_RE.match(raw_url)
-                if not m:
+                if extract_drive_file_id(raw_url):
                     skipped += 1
                     continue
-                local_fid = m.group(1)
+                m = LOCAL_FILE_URL_RE.match(raw_url)
+                raw_lfid = str(fobj.get("localFileId") or "").strip()
+                local_fid = m.group(1) if m else (raw_lfid if LOCAL_FILE_ID_RE.match(raw_lfid) else "")
+                if not local_fid:
+                    skipped += 1
+                    continue
                 if local_fid in drive_map:
-                    fobj["url"] = drive_map[local_fid]
+                    drive_url = drive_map[local_fid]
+                    fobj["url"] = drive_url
+                    fobj["localFileId"] = local_fid
+                    did = extract_drive_file_id(drive_url)
+                    if did:
+                        fobj["driveFileId"] = did
+                    fobj.pop("pendingDriveUpload", None)
+                    reused += 1
+                    course_changed = True
+                    changed_catalog = True
+                    continue
+                existing_did = str(fobj.get("driveFileId") or "").strip()
+                if re.fullmatch(r"[A-Za-z0-9_\-]{6,128}", existing_did):
+                    drive_url = f"https://drive.google.com/file/d/{existing_did}/view"
+                    drive_map[local_fid] = drive_url
+                    fobj["url"] = drive_url
+                    fobj["localFileId"] = local_fid
+                    fobj.pop("pendingDriveUpload", None)
                     reused += 1
                     course_changed = True
                     changed_catalog = True
@@ -258,15 +399,27 @@ def mirror_local_catalog_files_to_drive(db: dict, access_token: str, files_dir: 
                         folder_id = ensure_masar_folder(tok, folder_id)
                         settings["driveCatalogFolderId"] = folder_id
                         folder_resolved = True
+                    if not course_subfolder_resolved and course_id:
+                        try:
+                            course_subfolder_id = ensure_course_subfolder(tok, folder_id, course_name, course_subfolder_id)
+                            course_folders[course_id] = course_subfolder_id
+                        except urllib.error.HTTPError as he:
+                            if he.code in (401, 403):
+                                raise
+                            course_subfolder_id = folder_id
+                        course_subfolder_resolved = True
                     up = upload_file_to_drive(
                         tok,
                         fpath,
                         str(fobj.get("name") or fpath.name),
-                        folder_id,
-                        str(fobj.get("mimeType") or "application/pdf"),
+                        course_subfolder_id or folder_id,
+                        str(fobj.get("mimeType") or mimetypes.guess_type(str(fobj.get("name") or ""))[0] or "application/octet-stream"),
                     )
                     drive_map[local_fid] = up["url"]
                     fobj["url"] = up["url"]
+                    fobj["localFileId"] = local_fid
+                    fobj["driveFileId"] = up["driveFileId"]
+                    fobj.pop("pendingDriveUpload", None)
                     uploaded += 1
                     course_changed = True
                     changed_catalog = True

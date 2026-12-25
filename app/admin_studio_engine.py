@@ -342,13 +342,34 @@ def _hydrate_from_catalog(db: dict, studio: dict) -> bool:
                 if not isinstance(fobj, dict):
                     continue
                 fid = str(fobj.get("id") or f"{lid}_f{fi}").strip()
-                if not fid or fid in existing_ids:
+                if not fid:
+                    continue
+                if fid in existing_ids:
+                    ex_f = next((x for x in studio["items"] if isinstance(x, dict) and str(x.get("id") or "") == fid), None)
+                    new_u = str(fobj.get("url") or "").strip()
+                    if ex_f is not None and new_u and (
+                        str((ex_f.get("draft") or {}).get("url") or "") != new_u
+                        or str((ex_f.get("live") or {}).get("url") or "") != new_u
+                    ):
+                        is_drive_url = False
+                        try:
+                            from urllib.parse import urlparse as _up
+                            _dh = (_up(new_u).hostname or "").lower()
+                            is_drive_url = _dh in ("drive.google.com", "docs.google.com")
+                        except Exception:
+                            is_drive_url = False
+                        if is_drive_url or not str((ex_f.get("draft") or {}).get("url") or ""):
+                            ex_f.setdefault("draft", {})["url"] = new_u
+                            if isinstance(ex_f.get("live"), dict):
+                                ex_f["live"]["url"] = new_u
+                            ex_f["updatedAt"] = now
+                            changed = True
                     continue
                 f_fields = _sanitize_field_map("files", {
                     "title": fobj.get("name") or "ملف",
                     "type": "PDF" if str(fobj.get("name") or "").lower().endswith(".pdf") else "FILE",
                     "url": fobj.get("url") or "",
-                    "source": fobj.get("source") or "Catalog",
+                    "source": fobj.get("source") or lec.get("source") or "Catalog",
                     "sizeBytes": fobj.get("sizeBytes") or 0,
                     "folder": lec.get("folder") or "General",
                 })
@@ -456,6 +477,40 @@ def ensure_studio_state(db: dict) -> dict:
     return studio
 
 
+def sync_catalog_urls_into_studio(db: dict) -> bool:
+    """Refreshes studio file/content URLs & missing entries from DB['catalog'] after Drive mirror or General import."""
+    studio = ensure_studio_state(db)
+    cat = db.get("catalog") if isinstance(db.get("catalog"), dict) else {}
+    now = _iso_now()
+    changed = False
+    file_url_by_id = {}
+    for c in (cat.get("courses") or []):
+        if not isinstance(c, dict):
+            continue
+        for lec in (c.get("lectures") or []):
+            if not isinstance(lec, dict):
+                continue
+            for fobj in (lec.get("files") or []):
+                if isinstance(fobj, dict) and fobj.get("id") and fobj.get("url"):
+                    file_url_by_id[str(fobj["id"])] = str(fobj["url"])
+    for it in (studio.get("items") or []):
+        if not isinstance(it, dict) or it.get("kind") != "files":
+            continue
+        nu = file_url_by_id.get(str(it.get("id") or ""))
+        if not nu:
+            continue
+        d = it.setdefault("draft", {})
+        if d.get("url") != nu:
+            d["url"] = nu
+            if isinstance(it.get("live"), dict):
+                it["live"]["url"] = nu
+            it["updatedAt"] = now
+            changed = True
+    if changed:
+        studio["updatedAt"] = now
+    return changed
+
+
 def _find_item(studio: dict, item_id: str):
     for it in studio.get("items") or []:
         if isinstance(it, dict) and str(it.get("id") or "") == str(item_id):
@@ -545,21 +600,30 @@ def _project_item_into_catalog(db: dict, item: dict) -> None:
                 target["published"] = False
                 target["updatedAt"] = now
             return
+        prev_files = target.get("files", []) if isinstance(target, dict) else []
+        prev_matched = next(
+            (f for f in prev_files if isinstance(f, dict) and str(f.get("studioItemId") or "") == item_id),
+            None,
+        )
         files = [
-            f for f in (target.get("files", []) if isinstance(target, dict) else [])
+            f for f in prev_files
             if isinstance(f, dict) and str(f.get("studioItemId") or "") != item_id
         ]
-        if live.get("url"):
-            mime = "application/pdf" if str(live.get("url") or "").lower().endswith(".pdf") or str(live.get("title") or "").lower().endswith(".pdf") else "application/octet-stream"
-            files = [{
-                "id": f"sf_{item_id[:20]}",
+        if live.get("url") or prev_matched is not None:
+            merged_url = live.get("url") or (prev_matched.get("url") if prev_matched else "") or ""
+            prev_mime = str(prev_matched.get("mimeType") or "") if prev_matched else ""
+            mime = "application/pdf" if str(merged_url).lower().endswith(".pdf") or str(live.get("title") or "").lower().endswith(".pdf") else (prev_mime or "application/octet-stream")
+            f_entry = dict(prev_matched) if prev_matched else {}
+            f_entry.update({
+                "id": f_entry.get("id") or f"sf_{item_id[:20]}",
                 "studioItemId": item_id,
-                "name": live.get("title") or "مرفق",
-                "url": live["url"],
-                "sizeBytes": 0,
+                "name": live.get("title") or f_entry.get("name") or "مرفق",
+                "url": merged_url,
+                "sizeBytes": int(live.get("sizeBytes") or f_entry.get("sizeBytes") or 0),
                 "mimeType": mime,
                 "published": True,
-            }] + files
+            })
+            files = [f_entry] + files
         if target is None:
             lecs.append({
                 "id": item_id,
@@ -648,10 +712,12 @@ def _project_item_into_catalog(db: dict, item: dict) -> None:
                         })
                     else:
                         target_f["name"] = live.get("title") or target_f.get("name")
-                        target_f["url"] = live.get("url") or ""
+                        if live.get("url"):
+                            target_f["url"] = live["url"]
                         target_f["source"] = live.get("source") or target_f.get("source", "Catalog")
                         target_f["sizeBytes"] = int(live.get("sizeBytes") or target_f.get("sizeBytes") or 0)
-                        target_f["mimeType"] = mime
+                        prev_mime = str(target_f.get("mimeType") or "")
+                        target_f["mimeType"] = "application/pdf" if str(live.get("title") or "").lower().endswith(".pdf") else (prev_mime or mime)
                         target_f["published"] = True
                 parent_lec["updatedAt"] = now
                 cobj["updatedAt"] = now
@@ -662,15 +728,22 @@ def _project_item_into_catalog(db: dict, item: dict) -> None:
                 target["published"] = False
                 target["updatedAt"] = now
             return
-        fobj = {
+        prev_f = None
+        if isinstance(target, dict) and isinstance(target.get("files"), list):
+            prev_f = next((f for f in target["files"] if isinstance(f, dict) and str(f.get("id") or "") == item_id), None) or (
+                target["files"][0] if len(target["files"]) == 1 and isinstance(target["files"][0], dict) else None
+            )
+        fobj = dict(prev_f) if prev_f else {}
+        prev_mime = str(fobj.get("mimeType") or "")
+        fobj.update({
             "id": item_id,
-            "name": live.get("title") or "ملف",
-            "url": live.get("url") or "",
-            "source": live.get("source") or "Catalog",
-            "sizeBytes": int(live.get("sizeBytes") or 0),
-            "mimeType": "application/pdf" if str(live.get("title") or "").lower().endswith(".pdf") else "application/octet-stream",
+            "name": live.get("title") or fobj.get("name") or "ملف",
+            "url": live.get("url") or fobj.get("url") or "",
+            "source": live.get("source") or fobj.get("source") or "Catalog",
+            "sizeBytes": int(live.get("sizeBytes") or fobj.get("sizeBytes") or 0),
+            "mimeType": "application/pdf" if str(live.get("title") or "").lower().endswith(".pdf") else (prev_mime or "application/octet-stream"),
             "published": True,
-        }
+        })
         if target is None:
             lecs.append({
                 "id": item_id,

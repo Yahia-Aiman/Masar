@@ -3,10 +3,15 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.25';
+const APP_BUILD = '2026.12.25.26';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
-  return /^https?:\/\//i.test(s) ? s : '';
+  if (!/^https?:\/\//i.test(s)) return '';
+  try {
+    const parsed = new URL(s);
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.hostname || parsed.username || parsed.password) return '';
+    return parsed.href;
+  } catch { return ''; }
 };
 
 // =========================================================
@@ -155,34 +160,60 @@ const MATERIAL_KINDS = [
 const materialKindLabel = (t) => (MATERIAL_KINDS.find((k) => k.key === materialKind(t))?.singular) || 'شرح';
 
 const safeHexColor = (c, fallback = '#5b6bf0') => /^#[0-9a-f]{6}$/i.test(String(c || '').trim()) ? String(c).trim() : fallback;
+function extractDriveFileId(rawUrl) {
+  const safe = safeHttpUrl(rawUrl);
+  if (!safe) return '';
+  try {
+    const u = new URL(safe);
+    const host = u.hostname.toLowerCase();
+    if (host !== 'drive.google.com' && host !== 'docs.google.com') return '';
+    const mPath = u.pathname.match(/\/file\/d\/([A-Za-z0-9_-]{6,128})/);
+    if (mPath) return mPath[1];
+    const idParam = u.searchParams.get('id') || '';
+    if (/^[A-Za-z0-9_-]{6,128}$/.test(idParam)) return idParam;
+  } catch {}
+  return '';
+}
 function driveDirectDownloadUrl(rawUrl) {
   const safe = safeHttpUrl(rawUrl);
   if (!safe) return '';
-  const m = safe.match(/^https:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_\-]+)/i);
-  if (m) return 'https://drive.google.com/uc?export=download&id=' + m[1];
+  const did = extractDriveFileId(safe);
+  if (did) return 'https://drive.google.com/uc?export=download&id=' + did;
   return safe;
 }
 function buildMobilePreview(a) {
   if (!a) return null;
   const name = String(a.name || '');
   const isImg = /\.(png|jpe?g|webp|gif|bmp)$/i.test(name);
-  if (a.localFileId) return { mode: 'cloud', isImg, localFileId: a.localFileId, name };
   const raw = safeHttpUrl(a.previewUrl || a.originalUrl || '');
+  const did = extractDriveFileId(raw) || (/^[A-Za-z0-9_-]{10,}$/.test(String(a.driveFileId || '')) ? String(a.driveFileId) : '');
+  if (did) {
+    return {
+      mode: 'drive',
+      isImg,
+      driveFileId: did,
+      url: 'https://drive.google.com/file/d/' + did + '/preview',
+      viewUrl: 'https://drive.google.com/file/d/' + did + '/view',
+      downloadUrl: 'https://drive.google.com/uc?export=download&id=' + did,
+      name
+    };
+  }
+  if (a.localFileId) {
+    return { mode: 'cloud', isImg, localFileId: a.localFileId, fallbackUrl: safeHttpUrl(a.originalUrl || ''), name };
+  }
   if (!raw) return null;
-  const gd = raw.match(/drive\.google\.com\/file\/d\/([^/?#]+)/i);
-  if (gd) return { mode: 'iframe', url: 'https://drive.google.com/file/d/' + gd[1] + '/preview', name };
   try {
     const parsedHost = new URL(raw).hostname.toLowerCase();
-    if (parsedHost === 'sharepoint.com' || parsedHost.endsWith('.sharepoint.com')) {
+    if (parsedHost === 'sharepoint.com' || parsedHost.endsWith('.sharepoint.com') || parsedHost === 'teams.microsoft.com' || parsedHost.endsWith('.teams.microsoft.com') || parsedHost === 'teams.cloud.microsoft') {
       let view = raw;
       const dl = raw.match(/^(https:\/\/[^/]+).*?SourceUrl=([^&]+)/i);
       if (dl) { try { view = dl[1] + decodeURIComponent(dl[2]); } catch {} }
       const safeView = safeHttpUrl(view) || raw;
-      return { mode: 'iframe', url: safeView.includes('web=1') ? safeView : (safeView + (safeView.includes('?') ? '&' : '?') + 'web=1'), name };
+      return { mode: 'external', url: safeView, name };
     }
   } catch {}
   if (isImg) return { mode: 'img', url: raw, name };
-  if (/\.pdf(\?|$)/i.test(raw)) return { mode: 'iframe', url: raw, name };
+  if (/\.pdf(\?|$)/i.test(raw)) return { mode: 'external', url: raw, name };
   return null;
 }
 
@@ -799,6 +830,12 @@ async function pullPublicCatalogFromCloud({ forceServer = true } = {}) {
       };
       saveLocalState();
       pulled = true;
+    }
+    if (pulled && Array.isArray(dbState.enrolledCourseIds) && dbState.enrolledCourseIds.length > 0 && window.MasarCatalog?.syncEnrolledFromCatalog) {
+      try {
+        window.MasarCatalog.syncEnrolledFromCatalog();
+        dbState = loadLocalState();
+      } catch {}
     }
     return { ok: true, pulled, version: Number(dbState.catalog.version || 1), count: pubCourses.length };
   } catch {
@@ -2120,13 +2157,17 @@ function renderPlannerHome() {
 
   const gridCls = !hasSide ? 'grid single' : (uiPrefs.flip ? 'grid flip' : 'grid');
   const isEmptyWorkspace = semesterCourses().length === 0 && semesterTasks().length === 0;
+  const hasCatalogChoices = Array.isArray(dbState.catalog?.courses) && dbState.catalog.courses.some((c) => c && c.published !== false);
   const emptyCard = isEmptyWorkspace
     ? '<section class="panel" style="margin-bottom:14px;padding:14px 16px;display:flex;flex-direction:column;gap:10px">' +
-      '<div><strong style="display:block;margin-bottom:2px">حسابك جاهز — ابدأ بإضافة موادك أو اختيارها من الكتالوج</strong>' +
-      '<span class="sub" style="margin:0">أضف موادك الشخصية فوراً أو اخترها من الكتالوج أو امسح صورة جدولك.</span></div>' +
+      '<div><strong style="display:block;margin-bottom:2px">' + (hasCatalogChoices ? 'مرحباً بك في مسار — اختر موادك الآن' : 'حسابك جاهز — ابدأ بإضافة موادك أو اختيارها من الكتالوج') + '</strong>' +
+      '<span class="sub" style="margin:0">' + (hasCatalogChoices ? 'اختر موادك المسجلة من الكتالوج المشترك لتظهر محاضراتك وملفات Teams ومواعيدك فوراً.' : 'أضف موادك الشخصية فوراً أو اخترها من الكتالوج أو امسح صورة جدولك.') + '</span></div>' +
       '<div class="row" style="gap:8px;flex-wrap:wrap">' +
-      '<button type="button" class="primary" data-act="courses">' + icon('plus', '', 16) + '<span>إضافة مادة جديدة</span></button>' +
-      '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 16) + '<span>اختيار موادي من الكتالوج</span></button>' +
+      (hasCatalogChoices
+        ? '<button type="button" class="primary" data-act="openCatalogPicker">' + icon('books', '', 16) + '<span>اختر موادك الآن</span></button>' +
+          '<button type="button" class="soft" data-act="courses">' + icon('plus', '', 16) + '<span>إضافة مادة شخصية</span></button>'
+        : '<button type="button" class="primary" data-act="courses">' + icon('plus', '', 16) + '<span>إضافة مادة جديدة</span></button>' +
+          '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 16) + '<span>اختيار موادي من الكتالوج</span></button>') +
       '<button type="button" class="outline" data-act="imageOcr">' + icon('camera', '', 16) + '<span>مسح صورة جدول (OCR)</span></button>' +
       '</div></section>'
     : '';
@@ -2165,18 +2206,18 @@ function renderStudyMode() {
   let viewerHtml = '';
   const extUrl = safeHttpUrl(doc.att?.previewUrl || doc.att?.originalUrl || studyState.attUrl || '');
   const pv = doc.att ? buildMobilePreview(doc.att) : null;
-  if (doc.fileId) {
+  if (pv && pv.mode === 'drive') {
+    viewerHtml = '<iframe class="study-media-frame" src="' + esc(pv.url) + '" title="' + esc(doc.name) + '" allow="autoplay" referrerpolicy="no-referrer"></iframe>';
+  } else if (doc.fileId) {
     viewerHtml = '<div class="sheet' + (studyState.dim ? ' dim' : '') + '"><b>' + esc(cObj?.name || 'ملف متزامن') + '</b><h1>' + esc(doc.name) + '</h1><p>اضغط لفتح أو معاينة الملف المتزامن عبر السحابة بجانب ملاحظاتك.</p><div class="row tight wrap">' +
       (doc.task && doc.att ? '<button type="button" class="primary" data-act="previewModal" data-v="' + esc(doc.task.id + '|' + doc.att.id) + '">معاينة الملف</button>' : '') +
       '<button type="button" class="outline" style="width:auto;padding:0 14px" data-act="openCloudFile" data-v="' + esc(doc.fileId + '|' + doc.name) + '">تحميل</button></div></div>';
   } else if (extUrl && pv && pv.mode === 'img') {
     viewerHtml = '<img class="study-media-img" src="' + esc(pv.url) + '" alt="' + esc(doc.name) + '">';
   } else if (extUrl && pv && pv.mode === 'iframe') {
-    let pvHost = '';
-    try { pvHost = new URL(pv.url).hostname.toLowerCase(); } catch {}
-    const trustedEmbed = pvHost === 'drive.google.com' || pvHost === 'sharepoint.com' || pvHost.endsWith('.sharepoint.com');
-    const sbAttr = trustedEmbed ? 'allow-scripts allow-same-origin allow-forms' : '';
-    viewerHtml = '<iframe class="study-media-frame" src="' + esc(pv.url) + '" title="' + esc(doc.name) + '" sandbox="' + sbAttr + '"></iframe>';
+    viewerHtml = '<iframe class="study-media-frame" src="' + esc(pv.url) + '" title="' + esc(doc.name) + '" referrerpolicy="no-referrer"></iframe>';
+  } else if (pv && pv.mode === 'external') {
+    viewerHtml = '<div class="sheet' + (studyState.dim ? ' dim' : '') + '"><h1>' + esc(doc.name) + '</h1><p>ملفات SharePoint و Teams لا تسمح بالمعاينة داخل الموبايل — افتحه مباشرة في المتصفح أو تطبيق Teams.</p><a class="primary" style="text-decoration:none" href="' + esc(pv.url) + '" target="_blank" rel="noopener noreferrer">فتح في المتصفح / Teams</a></div>';
   } else if (extUrl) {
     viewerHtml = '<div class="sheet' + (studyState.dim ? ' dim' : '') + '"><h1>' + esc(doc.name) + '</h1><p>افتح الملف من المصدر الخارجي للمذاكرة.</p><a class="primary" style="text-decoration:none" href="' + esc(extUrl) + '" target="_blank" rel="noopener noreferrer">فتح الرابط</a></div>';
   } else if (doc.task) {
@@ -3755,9 +3796,21 @@ async function action(a, v) {
         show('معاينة: ' + esc(att.name), '<div class="panel"><p class="quiet">لمعاينة هذا الملف مباشرة، اسحب ملفات Shared من إضافة الكمبيوتر (الخطوة 3) وسيتم مزامنته تلقائياً مع موبايلك.</p></div>');
         return;
       }
-      if (spec.mode === 'cloud') {
+      if (spec.mode === 'drive') {
+        const barLinks =
+          '<div class="row tight wrap">' +
+          '<a class="control" style="min-height:34px;padding:0 12px;text-decoration:none" href="' + esc(spec.viewUrl) + '" target="_blank" rel="noopener noreferrer">فتح في Drive</a>' +
+          '<a class="control" style="min-height:34px;padding:0 12px;text-decoration:none" href="' + esc(spec.downloadUrl) + '" target="_blank" rel="noopener noreferrer">تحميل مباشر</a>' +
+          '</div>';
+        show('معاينة: ' + esc(att.name), '<div class="preview-box"><div class="preview-bar"><strong>' + esc(att.name) + '</strong>' + barLinks + '</div><iframe class="preview-frame" src="' + esc(spec.url) + '" allow="autoplay" referrerpolicy="no-referrer"></iframe></div>');
+        dlg.className = 'preview-modal';
+      } else if (spec.mode === 'external') {
+        show('معاينة: ' + esc(att.name), '<div class="panel" style="display:flex;flex-direction:column;gap:12px"><strong>' + esc(att.name) + '</strong><p class="quiet" style="margin:0">هذا الملف محفوظ على Microsoft Teams / SharePoint ولا يسمح بالعرض داخل التطبيق على الموبايل. يمكنك فتحه مباشرة في المتصفح أو تطبيق Teams.</p><div class="row tight wrap"><a class="primary" style="text-decoration:none" href="' + esc(spec.url) + '" target="_blank" rel="noopener noreferrer">فتح في المتصفح / Teams</a></div></div>');
+        dlg.className = 'preview-modal';
+      } else if (spec.mode === 'cloud') {
         if (!currentUser || !fbDb || !fbModules) {
-          show('معاينة: ' + esc(att.name), '<div class="panel"><p class="quiet">سجّل الدخول بحساب جوجل وأنت متصل بالإنترنت لمعاينة هذا الملف من السحابة.</p></div>');
+          const fallbackBtn = spec.fallbackUrl ? '<a class="control" style="min-height:34px;padding:0 12px;text-decoration:none;margin-top:8px;display:inline-flex" href="' + esc(spec.fallbackUrl) + '" target="_blank" rel="noopener noreferrer">فتح الرابط الخارجي</a>' : '';
+          show('معاينة: ' + esc(att.name), '<div class="panel"><p class="quiet">سجّل الدخول بحساب جوجل وأنت متصل بالإنترنت لمعاينة هذا الملف من السحابة.</p>' + fallbackBtn + '</div>');
           return;
         }
         revokePreviewBlob();
@@ -3768,7 +3821,13 @@ async function action(a, v) {
           const snap = await fbModules.getDoc(ref);
           const box = $('#cloudPvBox');
           if (!box || !dlg.open) return;
-          if (!snap.exists()) { box.textContent = 'الملف محفوظ على الكمبيوتر فقط (أكبر من 600 KB).'; return; }
+          if (!snap.exists()) {
+            const fbHtml = spec.fallbackUrl
+              ? '<div style="margin-top:10px"><a class="primary" style="text-decoration:none" href="' + esc(spec.fallbackUrl) + '" target="_blank" rel="noopener noreferrer">فتح الرابط الخارجي</a></div>'
+              : '';
+            box.innerHTML = '<p class="quiet" style="margin:0">الملف محفوظ على الكمبيوتر فقط (أو لم يُرفع بعد إلى Google Drive).</p>' + fbHtml;
+            return;
+          }
           const d = snap.data(), bin = atob(d.base64Data || ''), bytes = new Uint8Array(bin.length);
           for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
           if (!dlg.open) return;
@@ -3778,10 +3837,10 @@ async function action(a, v) {
           const canInlineBlob = safeBlobMime !== 'application/octet-stream';
           activePreviewBlobUrl = URL.createObjectURL(new Blob([bytes], { type: safeBlobMime }));
           box.className = 'preview-box';
-          box.innerHTML = '<div class="preview-bar"><strong>' + esc(att.name) + '</strong><a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="' + activePreviewBlobUrl + '" download="' + esc(att.name) + '">تحميل الملف</a></div>' +
+          box.innerHTML = '<div class="preview-bar"><strong>' + esc(att.name) + '</strong><div class="row tight wrap"><a class="control" style="min-height:34px;padding:0 12px;text-decoration:none" href="' + activePreviewBlobUrl + '" target="_blank" rel="noopener noreferrer">فتح في نافذة جديدة</a><a class="control" style="min-height:34px;padding:0 12px;text-decoration:none" href="' + activePreviewBlobUrl + '" download="' + esc(att.name) + '">تحميل الملف</a></div></div>' +
             (canInlineBlob
-              ? (spec.isImg ? '<img class="preview-img" src="' + activePreviewBlobUrl + '">' : '<iframe class="preview-frame" sandbox="" src="' + activePreviewBlobUrl + '"></iframe>')
-              : '<div class="panel"><p class="quiet">نوع الملف غير قابل للمعاينة الآمنة داخل التطبيق — اضغط «تحميل الملف».</p></div>');
+              ? (spec.isImg ? '<img class="preview-img" src="' + activePreviewBlobUrl + '">' : '<iframe class="preview-frame" src="' + activePreviewBlobUrl + '"></iframe>')
+              : '<div class="panel"><p class="quiet">نوع الملف غير قابل للمعاينة داخل التطبيق — اضغط «تحميل الملف».</p></div>');
         } catch (err) {
           const box = $('#cloudPvBox');
           if (box) box.textContent = 'تعذر تحميل المعاينة: ' + (err?.message || err);
@@ -3790,9 +3849,9 @@ async function action(a, v) {
       } else {
         const media = spec.mode === 'img'
           ? '<img class="preview-img" src="' + esc(spec.url) + '">'
-          : '<iframe class="preview-frame" src="' + esc(spec.url) + '"></iframe>';
+          : '<iframe class="preview-frame" src="' + esc(spec.url) + '" referrerpolicy="no-referrer"></iframe>';
         const extHref = driveDirectDownloadUrl(att.originalUrl) || safeHttpUrl(spec.url);
-        const extLink = extHref ? '<a class="control" style="min-height:30px;padding:0 10px;text-decoration:none" href="' + esc(extHref) + '" target="_blank" rel="noopener noreferrer">تحميل / فتح خارجي</a>' : '';
+        const extLink = extHref ? '<a class="control" style="min-height:34px;padding:0 12px;text-decoration:none" href="' + esc(extHref) + '" target="_blank" rel="noopener noreferrer">تحميل / فتح خارجي</a>' : '';
         show('معاينة: ' + esc(att.name), '<div class="preview-box"><div class="preview-bar"><strong>' + esc(att.name) + '</strong>' + extLink + '</div>' + media + '</div>');
         dlg.className = 'preview-modal';
       }

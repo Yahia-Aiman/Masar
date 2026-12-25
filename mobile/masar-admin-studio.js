@@ -57,6 +57,9 @@
     desktopAvailable: true,
     studio: { items: [], versions: [], schedules: [], activityLog: [], autosave: {} },
     catalogVersion: 0,
+    cloudStatus: null,
+    importBusy: false,
+    importMsg: '',
     savedScrollY: 0,
     loading: false,
     error: '',
@@ -198,7 +201,13 @@
       state.hasPasscode = Boolean(st.data.hasPasscode);
       state.unlocked = Boolean(st.data.unlocked);
       if (state.unlocked) {
-        const res = await apiReq('GET', '/api/admin/studio/state');
+        const [res, csRes] = await Promise.all([
+          apiReq('GET', '/api/admin/studio/state'),
+          apiReq('GET', '/api/admin/studio/cloud-status'),
+        ]);
+        if (csRes && csRes.ok && csRes.data) {
+          state.cloudStatus = csRes.data;
+        }
         if (res.ok && res.data && res.data.studio) {
           state.studio = res.data.studio;
           state.catalogVersion = Number(res.data.catalogVersion || 0);
@@ -297,6 +306,26 @@
     return html;
   }
 
+  function fileCloudBadge(it) {
+    if (!it || it.kind !== 'files') return '';
+    const u = String((it.draft && it.draft.url) || (it.live && it.live.url) || '').trim();
+    if (u.startsWith('/api/files/')) return '<span class="mas-status-pill is-draft" style="margin-inline-start:6px">محلي — يحتاج رفع</span>';
+    try {
+      const h = new URL(u).hostname.toLowerCase();
+      if (h === 'drive.google.com' || h === 'docs.google.com') return '<span class="mas-status-pill is-published" style="margin-inline-start:6px">على Drive ✓</span>';
+      if (h === 'sharepoint.com' || h.endsWith('.sharepoint.com') || h === 'onedrive.live.com' || h.endsWith('.onedrive.live.com')) return '<span class="mas-status-pill" style="margin-inline-start:6px;opacity:.75">رابط Teams فقط</span>';
+    } catch {}
+    return '';
+  }
+
+  function safeGoogleAuthUrl(raw) {
+    try {
+      const u = new URL(String(raw || '').trim());
+      if (u.protocol === 'https:' && u.hostname.toLowerCase() === 'accounts.google.com') return u.href;
+    } catch {}
+    return '';
+  }
+
   function renderTableOrCards(list, perPage) {
     const total = list.length;
     const maxPage = Math.max(0, Math.ceil(total / perPage) - 1);
@@ -319,6 +348,7 @@
           '<span class="mas-folder-dot">' + esc((KIND_LABELS[it.kind] || 'ع')[0]) + '</span></div>' +
           '<span class="mas-status-pill is-' + esc(it.status) + '">' + (it.status === 'published' ? 'منشور' : 'مسودة') + '</span></div>' +
           '<button type="button" class="mas-title-btn" data-mas="edit" data-v="' + esc(it.id) + '"><bdi>' + esc(it.title) + '</bdi></button>' +
+          fileCloudBadge(it) +
           '<small class="muted">' + esc(getCourseName(it)) + ' · ' + esc(KIND_LABELS[it.kind] || '') + '</small>' +
           '<div class="row tight wrap">' +
           '<button type="button" class="outline" style="height:32px;padding:0 10px;font-size:12px" data-mas="edit" data-v="' + esc(it.id) + '">تعديل</button>' +
@@ -337,7 +367,7 @@
             : '<button type="button" class="mas-title-btn" data-mas="inlineStart" data-v="' + esc(it.id) + '"><bdi>' + esc(it.title) + '</bdi></button>';
           return '<tr class="' + (sel ? 'is-selected' : '') + '">' +
             '<td><input type="checkbox" data-mas-check="' + esc(it.id) + '"' + (sel ? ' checked' : '') + ' aria-label="تحديد"></td>' +
-            '<td>' + titleCell + '</td>' +
+            '<td>' + titleCell + fileCloudBadge(it) + '</td>' +
             '<td><bdi>' + esc(getCourseName(it)) + '</bdi></td>' +
             '<td>' + esc((it.draft && it.draft.type) || KIND_LABELS[it.kind] || '') + '</td>' +
             '<td><span class="mas-status-pill is-' + esc(it.status) + '">' + (it.status === 'published' ? 'منشور' : 'مسودة') + '</span></td>' +
@@ -359,6 +389,35 @@
       '</div></div>';
   }
 
+  function renderCloudCommandCard() {
+    const cs = state.cloudStatus;
+    const dr = (cs && cs.drive) || {};
+    const gr = (cs && cs.grades) || {};
+    const cl = (cs && cs.cloud) || {};
+    const lv = (cs && cs.localVersion) || {};
+    const dReady = Number(dr.driveReadyCount || 0);
+    const dTotal = Number(dr.totalFiles || 0);
+    const dLocal = Number(dr.localPendingCount || 0);
+    const dExt = Number(dr.externalOnlyCount || 0);
+    return '<section class="panel pad" style="margin-bottom:18px;display:grid;gap:12px">' +
+      '<div class="space" style="flex-wrap:wrap;gap:8px">' +
+      '<div><h2 style="font-size:15.5px;margin:0">مركز التحكم السحابي و Google Drive</h2>' +
+      '<small class="muted">' + (cl.signedIn ? ('متصل بحساب ' + esc(cl.email || cl.projectId)) : 'غير مسجّل دخول بحساب Google') +
+      ' · الكتالوج v' + state.catalogVersion + (lv.build ? (' · بناء ' + esc(lv.build)) : '') + '</small></div>' +
+      '<div class="row tight wrap">' +
+      '<span class="mas-status-pill is-published">على Drive: ' + dReady + ' / ' + dTotal + '</span>' +
+      (dLocal > 0 ? '<span class="mas-status-pill is-draft">محلي بانتظار الرفع: ' + dLocal + '</span>' : '') +
+      (dExt > 0 ? '<span class="mas-status-pill">روابط Teams فقط: ' + dExt + '</span>' : '') +
+      '<span class="mas-status-pill">كشوف الدرجات: ' + Number(gr.sheetCount || 0) + '</span>' +
+      '</div></div>' +
+      '<div class="row tight wrap">' +
+      '<button type="button" class="primary" data-mas="openImportGeneral">استيراد مجلد General (ZIP / مجلد)</button>' +
+      '<button type="button" class="soft" data-mas="mirrorDrive">رفع الملفات الناقصة إلى Google Drive' + (dLocal > 0 ? ' (' + dLocal + ')' : '') + '</button>' +
+      '<button type="button" class="outline" data-mas="pushCloudAll">نشر الكتالوج والدرجات للسحابة</button>' +
+      '<button type="button" class="outline" data-mas="deployWeb">تحديث موقع الموبايل</button>' +
+      '</div></section>';
+  }
+
   function renderHome() {
     const cCnt = getItems('courses', false).length;
     const lCnt = getItems('content', false).length;
@@ -366,7 +425,7 @@
     const fCnt = getItems('files', false).length;
     const draftCnt = getDraftCount();
     const recent = filteredRows('');
-    return '<div class="mas-head"><div><h1>نظرة عامة</h1><small>إصدار الكتالوج المنشور: v' + state.catalogVersion + ' · مسودات بانتظار النشر: ' + draftCnt + '</small></div>' +
+    return '<div class="mas-head"><div><h1>نظرة عامة</h1><small>إصدار الكتالوج المنشور: v' + state.catalogVersion + ' · مسودات بانتظار النشر: ' + draftCnt + ' · وضع الطالب منفصل وآمن</small></div>' +
       '<div class="row tight wrap">' +
       '<button type="button" class="primary" data-mas="new" data-v="courses">+ إضافة جديدة</button>' +
       '<button type="button" class="soft" data-mas="go" data-v="publish">مراجعة النشر (' + draftCnt + ')</button>' +
@@ -377,6 +436,7 @@
       '<button type="button" class="mas-shortcut-card" data-mas="go" data-v="dates"><strong>' + dCnt + '</strong><span>المواعيد والامتحانات</span></button>' +
       '<button type="button" class="mas-shortcut-card" data-mas="go" data-v="files"><strong>' + fCnt + '</strong><span>مدير الملفات</span></button>' +
       '</div>' +
+      renderCloudCommandCard() +
       '<h2 style="font-size:16px;margin-bottom:10px">آخر التعديلات</h2>' +
       renderTableOrCards(recent, 5);
   }
@@ -397,7 +457,9 @@
       : '';
     const extraGradeBtn = kind === 'grades'
       ? '<button type="button" class="outline" data-mas="openLegacyGrades">رفع / تحليل PDF أو Excel</button>'
-      : '';
+      : (kind === 'files'
+        ? '<button type="button" class="soft" data-mas="openImportGeneral">استيراد مجلد General (ZIP / مجلد)</button>'
+        : '');
     return '<div class="mas-head"><div><h1>' + esc(pageTitle(kind)) + '</h1><small>انقر على أي عنوان لتعديل سريع، أو «تفاصيل» للدرج الجانبي.</small></div>' +
       '<div class="row tight wrap">' +
       extraGradeBtn +
@@ -478,12 +540,31 @@
 
   function renderSimplePage(pg) {
     if (pg === 'sync') {
-      return '<div class="mas-head"><div><h1>الربط والمزامنة</h1><small>إدارة Teams و OneDrive و WhatsApp من الأدوات الحقيقية في مسار.</small></div></div>' +
+      const drCourses = (state.cloudStatus && state.cloudStatus.drive && Array.isArray(state.cloudStatus.drive.courses))
+        ? state.cloudStatus.drive.courses
+        : [];
+      const matrixHtml = drCourses.length
+        ? '<div class="mas-table-wrap" style="margin-top:12px"><table class="mas-table"><thead><tr>' +
+          '<th>المادة</th><th>مجلدات Teams</th><th>محاضرات</th><th>على Drive</th><th>محلي ينتظر الرفع</th><th>Teams فقط</th><th>إجراء</th>' +
+          '</tr></thead><tbody>' +
+          drCourses.map((c) => (
+            '<tr><td><bdi>' + esc(c.name) + '</bdi></td>' +
+            '<td>' + Number(c.teamsFoldersCount || 0) + '</td>' +
+            '<td>' + Number(c.lecturesCount || 0) + '</td>' +
+            '<td><span class="mas-status-pill is-published">' + Number(c.driveReadyCount || 0) + ' / ' + Number(c.totalFiles || 0) + '</span></td>' +
+            '<td>' + (Number(c.localPendingCount || 0) > 0 ? '<span class="mas-status-pill is-draft">' + Number(c.localPendingCount || 0) + '</span>' : '0') + '</td>' +
+            '<td>' + Number(c.externalOnlyCount || 0) + '</td>' +
+            '<td><button type="button" class="outline" style="height:30px;padding:0 10px;font-size:12px" data-mas="openImportGeneral" data-v="' + esc(c.id) + '">استيراد General</button></td></tr>'
+          )).join('') +
+          '</tbody></table></div>'
+        : '<p class="muted" style="margin-top:10px">لا توجد مواد في الكتالوج بعد — استورد مجلد General أو انشر موادك من نافذة الكتالوج.</p>';
+      return '<div class="mas-head"><div><h1>الربط والمزامنة</h1><small>حالة Google Drive و Firestore لكل مادة + استيراد مجلد General مباشرة بدون الإكستنشن.</small></div></div>' +
+        renderCloudCommandCard() +
         '<div class="panel pad" style="display:grid;gap:12px">' +
-        '<p class="muted">الربط الفعلي مع إضافة المتصفح و OneDrive متاح من نافذة الكتالوج والإعدادات الحالية بدون فقدان أي إعداد.</p>' +
-        '<div class="row tight wrap">' +
-        '<button type="button" class="primary" data-mas="openLegacyCatalog">فتح إعدادات الكتالوج و OneDrive</button>' +
-        '<button type="button" class="soft" data-mas="mirrorDrive">رفع ملفات الكتالوج إلى Google Drive</button>' +
+        '<h2 style="font-size:15px;margin:0">جاهزية كل مادة على Google Drive والسحابة</h2>' +
+        matrixHtml +
+        '<div class="row tight wrap" style="margin-top:6px">' +
+        '<button type="button" class="outline" data-mas="openLegacyCatalog">فتح إعدادات الكتالوج و OneDrive</button>' +
         '<button type="button" class="outline" data-mas="openLegacyGrades">فتح مدير شيتات الدرجات</button>' +
         '</div></div>';
     }
@@ -667,6 +748,61 @@
     drawerBackdrop.hidden = false;
   }
 
+  function openImportGeneralDrawer(preselectCourseId) {
+    state.drawer = { kind: 'importGeneral', courseId: preselectCourseId || '' };
+    const catCourses = (state.cloudStatus && state.cloudStatus.drive && Array.isArray(state.cloudStatus.drive.courses))
+      ? state.cloudStatus.drive.courses
+      : getItems('courses', false);
+    const opts = '<option value="">— مادة جديدة (اكتب اسمها تحت) —</option>' +
+      catCourses.map((c) => {
+        const cid = String(c.id || '');
+        const cname = String(c.name || c.title || cid);
+        return '<option value="' + esc(cid) + '"' + (cid === preselectCourseId ? ' selected' : '') + '>' + esc(cname) + '</option>';
+      }).join('');
+    drawerBackdrop.innerHTML = '<div class="mas-drawer is-wide" role="dialog" aria-modal="true">' +
+      '<div class="mas-drawer-head"><h2>استيراد مجلد General من Teams</h2><button type="button" class="ico" data-mas-d="close" aria-label="إغلاق">×</button></div>' +
+      '<div class="mas-drawer-body">' +
+      '<small class="muted">ارفع ملف <strong>General.zip</strong> اللي نزلته من Teams، أو اختر المجلد المفكوك من جهازك، أو الصق مسار المجلد المحلي — سيتم حفظ كل الفولدرات الفرعية في الكتالوج المركزي مباشرة (بدون التأثير على وضع الطالب عندك).</small>' +
+      '<label class="field">المادة الهدف<select id="masImpCourseSel">' + opts + '</select></label>' +
+      '<label class="field">اسم مادة جديدة (إذا اخترت «مادة جديدة»)<input id="masImpCourseName" placeholder="مثال: Discrete fall 2026"></label>' +
+      '<label class="field" style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="masImpPublished" checked style="width:16px;height:16px">نشر الملفات مباشرة للطلاب في الكتالوج</label>' +
+      '<div class="panel pad" style="display:grid;gap:8px">' +
+      '<strong>1) رفع ملف ZIP مباشر (الأسهل — حتى 150 MB)</strong>' +
+      '<input type="file" id="masImpZipFile" accept=".zip">' +
+      '<button type="button" class="primary" data-mas-d="runImportZip">استيراد ملف General.zip</button>' +
+      '</div>' +
+      '<div class="panel pad" style="display:grid;gap:8px">' +
+      '<strong>2) اختيار مجلد General مفكوك من المتصفح</strong>' +
+      '<input type="file" id="masImpDirFiles" webkitdirectory multiple>' +
+      '<button type="button" class="soft" data-mas-d="runImportDirPicker">رفع ملفات المجلد المحدد</button>' +
+      '</div>' +
+      '<div class="panel pad" style="display:grid;gap:8px">' +
+      '<strong>3) استيراد فوري من مسار مجلد على الكمبيوتر</strong>' +
+      '<input id="masImpLocalPath" dir="ltr" placeholder="C:\\Users\\...\\Downloads\\General">' +
+      '<button type="button" class="outline" data-mas-d="runImportLocalPath">استيراد فوري من المسار</button>' +
+      '</div>' +
+      '<div id="masImpResult" class="muted" style="font-size:13px"></div>' +
+      '</div>' +
+      '<div class="mas-drawer-foot">' +
+      '<button type="button" class="soft" data-mas-d="mirrorDrive">رفع الملفات إلى Google Drive الآن</button>' +
+      '<button type="button" class="outline" data-mas-d="close">إغلاق</button>' +
+      '</div></div>';
+    drawerBackdrop.hidden = false;
+  }
+
+  function fileToBase64(file) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => {
+        const s = String(fr.result || '');
+        const idx = s.indexOf(',');
+        resolve(idx >= 0 ? s.slice(idx + 1) : s);
+      };
+      fr.onerror = () => reject(fr.error || new Error('read_error'));
+      fr.readAsDataURL(file);
+    });
+  }
+
   function openSearchDrawer() {
     state.drawer = { kind: 'search' };
     drawerBackdrop.innerHTML = '<div class="mas-drawer" role="dialog" aria-modal="true">' +
@@ -712,11 +848,34 @@
     else if (act === 'openSchedule') openScheduleDrawer();
     else if (act === 'previewStudent') openStudentPreviewDrawer();
     else if (act === 'openSearch') openSearchDrawer();
-    else if (act === 'openLegacyCatalog') { close(); if (global.MasarCatalog && global.MasarCatalog.openModal) global.MasarCatalog.openModal('admin'); }
+    else if (act === 'openImportGeneral') openImportGeneralDrawer(v);
+    else if (act === 'pushCloudAll') {
+      const r = await apiReq('POST', '/api/catalog/sync-public', { pushLocal: true, includeGrades: true });
+      if (r.ok) {
+        const gOk = r.data.gradesResult ? (r.data.gradesResult.pushedCount || 0) : 0;
+        showToast('تم نشر الكتالوج v' + (r.data.version || state.catalogVersion) + (gOk ? (' ودرجات ' + gOk + ' طالب') : '') + ' للسحابة ✓');
+        refreshState();
+      } else {
+        showToast((r.data && r.data.error) || 'تعذر النشر للسحابة — تأكد من تسجيل الدخول بحساب Google');
+      }
+    } else if (act === 'deployWeb') {
+      const r = await apiReq('POST', '/api/cloud/deploy-web', {});
+      const gAuth = r.data && r.data.needsAuth ? safeGoogleAuthUrl(r.data.authUrl) : '';
+      if (gAuth) {
+        global.open(gAuth, '_blank', 'width=520,height=660,noopener,noreferrer');
+        showToast('أكمل تأكيد صلاحية نشر الموبايل في النافذة المفتوحة...');
+      } else if (r.ok) {
+        showToast('تم تحديث موقع الموبايل بنجاح ✓');
+      } else {
+        showToast((r.data && r.data.error) || 'تعذر تحديث موقع الموبايل');
+      }
+    }
+    else if (act === 'openLegacyCatalog') { close(); if (global.MasarCatalog && global.MasarCatalog.open) global.MasarCatalog.open('admin'); }
     else if (act === 'mirrorDrive') {
       const r = await apiReq('POST', '/api/catalog/mirror-drive', {});
-      if (r.data && r.data.needsAuth && r.data.authUrl) {
-        global.open(r.data.authUrl, '_blank', 'width=520,height=660,noopener,noreferrer');
+      const gAuth = r.data && r.data.needsAuth ? safeGoogleAuthUrl(r.data.authUrl) : '';
+      if (gAuth) {
+        global.open(gAuth, '_blank', 'width=520,height=660,noopener,noreferrer');
         showToast('أكمل تأكيد صلاحية Google Drive في النافذة المفتوحة...');
       } else if (r.data && r.data.driveApiDisabled) {
         showToast(r.data.error || 'فعّل Google Drive API في Google Cloud Console أولاً');
@@ -838,6 +997,109 @@
     if (!b) return;
     const act = b.dataset.masD;
     if (act === 'close') closeDrawer();
+    else if (act === 'mirrorDrive') {
+      b.disabled = true;
+      try {
+        const r = await apiReq('POST', '/api/catalog/mirror-drive', {});
+        const gAuth = r.data && r.data.needsAuth ? safeGoogleAuthUrl(r.data.authUrl) : '';
+        if (gAuth) {
+          global.open(gAuth, '_blank', 'width=520,height=660,noopener,noreferrer');
+          showToast('أكمل تأكيد صلاحية Google Drive في النافذة المفتوحة...');
+        } else if (r.data && r.data.driveApiDisabled) {
+          showToast(r.data.error || 'فعّل Google Drive API في Google Cloud Console أولاً');
+        } else if (r.ok) {
+          const up = Number(r.data.uploaded || 0);
+          const re = Number(r.data.reused || 0);
+          showToast(up || re ? ('تم رفع ' + up + ' ملف وربط ' + re + ' على Google Drive ✓') : 'كل الملفات المنشورة جاهزة بروابط سحابية ✓');
+          await refreshState();
+        } else {
+          showToast((r.data && r.data.error) || 'تعذر رفع الملفات إلى Google Drive');
+        }
+      } finally {
+        b.disabled = false;
+      }
+    }
+    else if (act === 'runImportZip' || act === 'runImportDirPicker' || act === 'runImportLocalPath') {
+      const selEl = drawerBackdrop.querySelector('#masImpCourseSel');
+      const nameEl = drawerBackdrop.querySelector('#masImpCourseName');
+      const pubEl = drawerBackdrop.querySelector('#masImpPublished');
+      const resBox = drawerBackdrop.querySelector('#masImpResult');
+      const courseId = selEl ? String(selEl.value || '').trim() : '';
+      const courseName = nameEl ? String(nameEl.value || '').trim() : '';
+      const published = pubEl ? Boolean(pubEl.checked) : true;
+      if (!courseId && !courseName) { showToast('اختر مادة أو اكتب اسم مادة جديدة أولاً.'); return; }
+      const setRes = (txt, isErr) => { if (resBox) { resBox.style.color = isErr ? 'var(--bad)' : 'var(--good)'; resBox.textContent = txt; } };
+      b.disabled = true;
+      try {
+        if (act === 'runImportZip') {
+          const zInp = drawerBackdrop.querySelector('#masImpZipFile');
+          const file = zInp && zInp.files && zInp.files[0];
+          if (!file) { showToast('اختر ملف General.zip أولاً.'); return; }
+          setRes('جاري رفع وفك ضغط ' + file.name + ' ...', false);
+          const qs = new URLSearchParams({ published: published ? '1' : '0' });
+          if (courseId) qs.set('courseId', courseId);
+          else qs.set('courseName', courseName);
+          const headers = { 'Content-Type': 'application/zip' };
+          const sess = getSessionToken();
+          if (sess) headers['X-Masar-Session'] = sess;
+          if (state.adminToken) headers['X-Masar-Admin-Token'] = state.adminToken;
+          const resp = await fetch('/api/admin/import-general-zip?' + qs.toString(), { method: 'POST', headers, body: file });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) { setRes(data.error || 'فشل استيراد ملف ZIP', true); return; }
+          setRes('تم بنجاح ✓ — مجلدات جديدة: ' + (data.foldersAdded || 0) + ' · ملفات جديدة: ' + (data.filesImported || 0) + ' · مكررة: ' + (data.filesDeduplicated || 0) + (data.skippedOversized ? (' · أكبر من 50MB: ' + data.skippedOversized) : ''), false);
+          await refreshState();
+        } else if (act === 'runImportLocalPath') {
+          const pInp = drawerBackdrop.querySelector('#masImpLocalPath');
+          const fp = pInp ? String(pInp.value || '').trim() : '';
+          if (!fp) { showToast('أدخل مسار المجلد المحلي أولاً.'); return; }
+          setRes('جاري فحص واستيراد المجلد المحلي...', false);
+          const r = await apiReq('POST', '/api/admin/import-general-folder', { courseId, courseName, folderPath: fp, published });
+          if (!r.ok || !r.data.ok) { setRes((r.data && r.data.error) || 'فشل استيراد المجلد', true); return; }
+          setRes('تم بنجاح ✓ — مجلدات جديدة: ' + (r.data.foldersAdded || 0) + ' · ملفات جديدة: ' + (r.data.filesImported || 0) + ' · مكررة: ' + (r.data.filesDeduplicated || 0), false);
+          await refreshState();
+        } else {
+          const dInp = drawerBackdrop.querySelector('#masImpDirFiles');
+          const allFiles = dInp && dInp.files ? Array.from(dInp.files) : [];
+          if (!allFiles.length) { showToast('اختر مجلد General أولاً.'); return; }
+          let totalImp = 0, totalDup = 0, totalFolders = 0, skippedOversized = 0, batch = [], batchBytes = 0;
+          const flushBatch = async () => {
+            if (!batch.length) return;
+            const r = await apiReq('POST', '/api/admin/import-general-folder', { courseId, courseName, files: batch, published });
+            if (r.ok && r.data && r.data.ok) {
+              totalImp += Number(r.data.filesImported || 0);
+              totalDup += Number(r.data.filesDeduplicated || 0);
+              totalFolders += Number(r.data.foldersAdded || 0);
+              skippedOversized += Number(r.data.skippedOversized || 0);
+            } else {
+              throw new Error((r.data && r.data.error) || 'فشلت دفعة رفع');
+            }
+            batch = [];
+            batchBytes = 0;
+          };
+          for (let i = 0; i < allFiles.length; i++) {
+            const f = allFiles[i];
+            if (f.size > 25 * 1024 * 1024) { skippedOversized += 1; continue; }
+            if (batch.length > 0 && (batch.length >= 12 || batchBytes + f.size > 10 * 1024 * 1024)) await flushBatch();
+            setRes('تجهيز ' + (i + 1) + '/' + allFiles.length + ': ' + f.name, false);
+            const b64 = await fileToBase64(f);
+            batch.push({
+              relPath: f.webkitRelativePath || f.name,
+              base64Data: b64,
+              mimeType: f.type || '',
+              modifiedAt: f.lastModified ? new Date(f.lastModified).toISOString().slice(0, 10) : '',
+            });
+            batchBytes += f.size;
+          }
+          await flushBatch();
+          setRes('تم بنجاح ✓ — مجلدات جديدة: ' + totalFolders + ' · ملفات جديدة: ' + totalImp + ' · مكررة: ' + totalDup + (skippedOversized ? (' · أكبر من 25MB: ' + skippedOversized) : ''), false);
+          await refreshState();
+        }
+      } catch (err) {
+        setRes(String((err && err.message) || err || 'تعذر الاستيراد'), true);
+      } finally {
+        b.disabled = false;
+      }
+    }
     else if (act === 'jumpEdit') { closeDrawer(); openEditDrawer(getItems('', false).find((x) => x.id === b.dataset.v) || null); }
     else if (act === 'commitPaste' && state.pasteResult && state.pasteResult.validRows.length) {
       if (state.drawer.entityKind === 'grades') {

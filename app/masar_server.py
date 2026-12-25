@@ -15,6 +15,7 @@ import base64
 import datetime
 import hashlib
 import html
+import io
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -30,6 +31,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -1971,16 +1973,28 @@ def _sanitize_attachments(raw_atts) -> list:
 def _is_forbidden_library_dir(cand: Path) -> bool:
     try:
         res = cand.resolve()
-        for protected in (FILES_DIR.resolve(), PDF_TEXT_DIR.resolve(), APP_DIR.resolve()):
+        protected_roots = [FILES_DIR.resolve(), PDF_TEXT_DIR.resolve(), APP_DIR.resolve()]
+        if "DATA_DIR" in globals():
+            protected_roots.append(DATA_DIR.resolve())
+        if "DB_PATH" in globals():
+            protected_roots.append(DB_PATH.parent.resolve())
+        for protected in protected_roots:
             if res == protected or res.is_relative_to(protected) or protected.is_relative_to(res):
                 return True
         if os.name == "nt":
-            for env_k in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"):
+            for env_k in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
                 ev = os.environ.get(env_k, "")
                 if ev:
                     ep = Path(ev).resolve()
                     if res == ep or res.is_relative_to(ep):
                         return True
+        else:
+            for sys_root in ("/etc", "/usr", "/bin", "/sbin", "/var", "/proc", "/sys", "/dev", "/System", "/Library"):
+                sp = Path(sys_root)
+                if res == sp or res.is_relative_to(sp):
+                    return True
+        if any(part.lower() in (".ssh", ".aws", ".gnupg") for part in res.parts):
+            return True
     except Exception:
         return True
     return False
@@ -4613,6 +4627,51 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 self._send_json({"ok": True, "courses": catalog_engine.summarize_local_courses_for_catalog(DB)})
             return
 
+        if p == "/api/admin/studio/cloud-status":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            with DB_LOCK:
+                s = DB.get("settings") or {}
+                fb_cfg = s.get("firebaseConfig") or {}
+                cat = DB.get("catalog") or catalog_engine.default_catalog()
+                drive_status = gdrive_catalog_mirror.compute_catalog_drive_status(DB)
+                sheets = DB.get("gradeSheets") or []
+                uniq_students = set()
+                for sh in sheets:
+                    if isinstance(sh, dict) and isinstance(sh.get("records"), dict):
+                        uniq_students.update(sh["records"].keys())
+                cloud_info = {
+                    "signedIn": bool(fb_cfg.get("apiKey") and fb_cfg.get("projectId") and s.get("firebaseUid") and s.get("firebaseRefreshToken")),
+                    "email": str(s.get("firebaseEmail") or ""),
+                    "projectId": str(fb_cfg.get("projectId") or ""),
+                    "lastCloudSyncAt": str(s.get("lastCloudSyncAt") or ""),
+                    "hostingUrl": get_effective_hosting_url(),
+                }
+                self._send_json({
+                    "ok": True,
+                    "catalogVersion": int(cat.get("version") or 0),
+                    "catalogUpdatedAt": str(cat.get("updatedAt") or ""),
+                    "drive": drive_status,
+                    "cloud": cloud_info,
+                    "grades": {
+                        "sheetCount": len(sheets),
+                        "totalStudents": len(uniq_students),
+                    },
+                    "localVersion": {
+                        "version": str(firebase_hosting_deploy.LOCAL_VERSION_INFO.get("version") or ""),
+                        "build": str(firebase_hosting_deploy.LOCAL_VERSION_INFO.get("build") or ""),
+                    },
+                })
+            return
+
         if p in ("/api/admin/studio/state", "/api/admin/studio/schedules"):
             client_ip = str(self.client_address[0] if self.client_address else "local")
             with DB_LOCK:
@@ -4960,6 +5019,120 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not is_authorized_api_request("POST", p, dict(self.headers), parse_qs(parsed.query)):
                 self._send_json({"error": "Unauthorized"}, 403)
                 return
+        if p == "/api/admin/import-general-zip":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            try:
+                content_len = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                content_len = 0
+            max_zip_upload = 150 * 1024 * 1024
+            if content_len <= 0 or content_len > max_zip_upload:
+                self._send_json({"ok": False, "error": "حجم ملف الـ ZIP يجب أن يكون بين 1 بايت و 150 MB."}, 413 if content_len > max_zip_upload else 400)
+                return
+            raw_zip = self.rfile.read(content_len)
+            qs = parse_qs(parsed.query)
+            course_key = str((qs.get("courseId") or [""])[0] or (qs.get("courseName") or [""])[0]).strip()
+            pub_flag = str((qs.get("published") or ["1"])[0]).strip().lower() not in ("0", "false", "no")
+            if not course_key:
+                self._send_json({"ok": False, "error": "اختر مادة أو اكتب اسم مادة جديدة قبل الرفع."}, 400)
+                return
+            entries = []
+            extra_folders = []
+            total_uncompressed = 0
+            max_uncompressed = 300 * 1024 * 1024
+            max_zip_entries = 2000
+            skipped_oversized = 0
+            truncated_limit = False
+            try:
+                import stat as _stat
+                with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                    infos = zf.infolist()
+                    if len(infos) > max_zip_entries:
+                        self._send_json({"ok": False, "error": "عدد العناصر داخل ملف الـ ZIP يتجاوز الحد المسموح (2000 عنصر)."}, 413)
+                        return
+                    for zinfo in infos:
+                        name = str(zinfo.filename or "").replace("\\", "/")
+                        if not name or name.startswith("/") or ".." in name.split("/") or ":" in name:
+                            continue
+                        if name.startswith("__MACOSX/"):
+                            continue
+                        if _stat.S_ISLNK(zinfo.external_attr >> 16):
+                            continue
+                        if zinfo.is_dir():
+                            extra_folders.append(name.rstrip("/"))
+                            continue
+                        if len(entries) >= catalog_engine.GENERAL_IMPORT_MAX_FILES:
+                            truncated_limit = True
+                            break
+                        if zinfo.file_size > catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES:
+                            skipped_oversized += 1
+                            continue
+                        remaining_budget = max_uncompressed - total_uncompressed
+                        if remaining_budget <= 0:
+                            self._send_json({"ok": False, "error": "الحجم الكلي بعد فك الضغط يتجاوز 300 MB — قسّم الملفات أو استخدم مسار المجلد المحلي."}, 413)
+                            return
+                        per_entry_cap = min(catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES, remaining_budget)
+                        chunks = []
+                        read_bytes = 0
+                        oversized_entry = False
+                        with zf.open(zinfo, "r") as member_f:
+                            while True:
+                                chunk = member_f.read(65536)
+                                if not chunk:
+                                    break
+                                read_bytes += len(chunk)
+                                if read_bytes > per_entry_cap:
+                                    oversized_entry = True
+                                    break
+                                chunks.append(chunk)
+                        if oversized_entry:
+                            if total_uncompressed + read_bytes >= max_uncompressed:
+                                self._send_json({"ok": False, "error": "الحجم الكلي بعد فك الضغط يتجاوز 300 MB — قسّم الملفات أو استخدم مسار المجلد المحلي."}, 413)
+                                return
+                            skipped_oversized += 1
+                            continue
+                        data_bytes = b"".join(chunks)
+                        total_uncompressed += len(data_bytes)
+                        dt = zinfo.date_time
+                        mod_str = f"{dt[0]:04d}-{dt[1]:02d}-{dt[2]:02d}" if dt and dt[0] >= 1980 else ""
+                        entries.append({
+                            "relPath": name,
+                            "fileBytes": data_bytes,
+                            "modifiedAt": mod_str,
+                        })
+            except zipfile.BadZipFile:
+                self._send_json({"ok": False, "error": "الملف ليس أرشيف ZIP صالحاً."}, 400)
+                return
+            with DB_LOCK:
+                res = catalog_engine.import_general_files_to_catalog(
+                    DB,
+                    course_key,
+                    entries,
+                    FILES_DIR,
+                    published=pub_flag,
+                    extra_folders=extra_folders,
+                )
+                if res.get("ok"):
+                    res["skippedOversized"] = int(res.get("skippedOversized") or 0) + skipped_oversized
+                    if truncated_limit:
+                        res["truncatedLimit"] = True
+                    admin_studio_engine.ensure_studio_state(DB)
+                    SYNC_VERSION += 1
+                    save_db(DB)
+            if res.get("ok"):
+                _trigger_public_catalog_push_async()
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
         try:
             body = self._read_json()
         except Exception as e:
@@ -5085,6 +5258,131 @@ if (!cfg.apiKey || !cfg.projectId) {{
             self._send_json({"ok": True, "note": note})
             return
 
+        if p == "/api/admin/import-general-folder":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            course_key = str(body.get("courseId") or body.get("courseName") or "").strip()
+            pub_flag = bool(body.get("published", True))
+            if not course_key:
+                self._send_json({"ok": False, "error": "اختر مادة أو اكتب اسم مادة جديدة."}, 400)
+                return
+            entries = []
+            extra_folders = []
+            skipped_oversized = 0
+            folder_path_raw = str(body.get("folderPath") or "").strip()
+            if folder_path_raw:
+                try:
+                    root_p = Path(folder_path_raw).expanduser().resolve()
+                except Exception:
+                    self._send_json({"ok": False, "error": "مسار المجلد غير صالح."}, 400)
+                    return
+                if not root_p.is_dir() or len(root_p.parts) <= 1 or _is_forbidden_library_dir(root_p):
+                    self._send_json({"ok": False, "error": "المسار غير مسموح به أو غير موجود كمجلد محلي."}, 400)
+                    return
+                if os.name == "nt" and any(part.lower() in ("programdata", "system32") for part in root_p.parts[:3]):
+                    self._send_json({"ok": False, "error": "لا يمكن استيراد مجلدات النظام."}, 400)
+                    return
+                total_local_bytes = 0
+                max_local_bytes = 300 * 1024 * 1024
+                for cur_dir, dirnames, filenames in os.walk(str(root_p), followlinks=False):
+                    cur_p = Path(cur_dir)
+                    try:
+                        rel_dir = cur_p.relative_to(root_p)
+                    except ValueError:
+                        dirnames[:] = []
+                        continue
+                    if len(rel_dir.parts) > 8:
+                        dirnames[:] = []
+                        continue
+                    dirnames[:] = [d for d in dirnames if not d.startswith(".") and d.lower() != "__macosx"]
+                    if rel_dir.parts:
+                        extra_folders.append("/".join(rel_dir.parts))
+                    for fn in filenames:
+                        if len(entries) >= catalog_engine.GENERAL_IMPORT_MAX_FILES:
+                            break
+                        fp = cur_p / fn
+                        if fp.is_symlink() or not fp.is_file():
+                            continue
+                        try:
+                            if not fp.resolve().is_relative_to(root_p):
+                                continue
+                            st_info = fp.stat()
+                        except OSError:
+                            continue
+                        if st_info.st_size > catalog_engine.GENERAL_IMPORT_MAX_FILE_BYTES:
+                            skipped_oversized += 1
+                            continue
+                        if fp.suffix.lower() not in catalog_engine.GENERAL_IMPORT_ALLOWED_EXTS:
+                            continue
+                        if total_local_bytes + st_info.st_size > max_local_bytes:
+                            self._send_json({"ok": False, "error": "الحجم الكلي للمجلد يتجاوز 300 MB — استورد كل مجلد فرعي على حدة."}, 413)
+                            return
+                        try:
+                            rel_str = "/".join((*rel_dir.parts, fn))
+                            mod_str = datetime.datetime.fromtimestamp(st_info.st_mtime, tz=datetime.timezone.utc).date().isoformat()
+                            raw_local = fp.read_bytes()
+                            total_local_bytes += len(raw_local)
+                            entries.append({
+                                "relPath": rel_str,
+                                "fileBytes": raw_local,
+                                "modifiedAt": mod_str,
+                            })
+                        except OSError:
+                            continue
+            else:
+                raw_files = body.get("files") if isinstance(body.get("files"), list) else []
+                if not raw_files:
+                    self._send_json({"ok": False, "error": "أدخل مسار مجلد محلي أو اختر ملفات المجلد."}, 400)
+                    return
+                for rf in raw_files[:50]:
+                    if not isinstance(rf, dict):
+                        continue
+                    rel_p = str(rf.get("relPath") or rf.get("name") or "").strip()
+                    b64 = str(rf.get("base64Data") or "").strip()
+                    if not rel_p or not b64 or len(b64) > 36_000_000:
+                        continue
+                    try:
+                        raw_b = base64.b64decode(b64, validate=True)
+                    except Exception:
+                        continue
+                    if len(raw_b) > 25 * 1024 * 1024:
+                        skipped_oversized += 1
+                        continue
+                    raw_mime = str(rf.get("mimeType") or "").strip()[:100]
+                    safe_mime = raw_mime if re.fullmatch(r"[A-Za-z0-9.+\-]+/[A-Za-z0-9.+\-]+", raw_mime) else ""
+                    entries.append({
+                        "relPath": rel_p,
+                        "fileBytes": raw_b,
+                        "mimeType": safe_mime,
+                        "modifiedAt": str(rf.get("modifiedAt") or "").strip()[:80],
+                    })
+            with DB_LOCK:
+                res = catalog_engine.import_general_files_to_catalog(
+                    DB,
+                    course_key,
+                    entries,
+                    FILES_DIR,
+                    published=pub_flag,
+                    extra_folders=extra_folders,
+                )
+                if res.get("ok"):
+                    res["skippedOversized"] = int(res.get("skippedOversized") or 0) + skipped_oversized
+                    admin_studio_engine.ensure_studio_state(DB)
+                    SYNC_VERSION += 1
+                    save_db(DB)
+            if res.get("ok"):
+                _trigger_public_catalog_push_async()
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
         # --- Admin-Curated Course Catalog & Offline Delta Sync ---
         if p == "/api/catalog/mirror-drive":
             if is_friend_distribution():
@@ -5107,6 +5405,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         "driveCatalogFileMap": gdrive_catalog_mirror.sanitize_drive_file_map(
                             (DB.get("settings") or {}).get("driveCatalogFileMap")
                         ),
+                        "driveCatalogCourseFolders": dict((DB.get("settings") or {}).get("driveCatalogCourseFolders") or {}),
                     },
                     "filesMeta": dict(DB.get("filesMeta") or {}),
                     "catalog": json.loads(json.dumps(DB.get("catalog") or catalog_engine.default_catalog())),
@@ -5117,6 +5416,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     s_cur = DB.setdefault("settings", {})
                     if work_db["settings"].get("driveCatalogFolderId"):
                         s_cur["driveCatalogFolderId"] = work_db["settings"]["driveCatalogFolderId"]
+                    merged_cf = dict(s_cur.get("driveCatalogCourseFolders") or {})
+                    merged_cf.update(work_db["settings"].get("driveCatalogCourseFolders") or {})
+                    s_cur["driveCatalogCourseFolders"] = merged_cf
                     merged_map = gdrive_catalog_mirror.sanitize_drive_file_map(s_cur.get("driveCatalogFileMap"))
                     merged_map.update(gdrive_catalog_mirror.sanitize_drive_file_map(work_db["settings"].get("driveCatalogFileMap")))
                     s_cur["driveCatalogFileMap"] = merged_map
@@ -5134,8 +5436,16 @@ if (!cfg.apiKey || !cfg.projectId) {{
                                     if not isinstance(f_cur, dict):
                                         continue
                                     m_loc = gdrive_catalog_mirror.LOCAL_FILE_URL_RE.match(str(f_cur.get("url") or "").strip())
-                                    if m_loc and m_loc.group(1) in merged_map:
-                                        f_cur["url"] = merged_map[m_loc.group(1)]
+                                    raw_lfid = str(f_cur.get("localFileId") or "").strip()
+                                    lfid = m_loc.group(1) if m_loc else (raw_lfid if gdrive_catalog_mirror.LOCAL_FILE_ID_RE.match(raw_lfid) else "")
+                                    if lfid and lfid in merged_map:
+                                        drive_url = merged_map[lfid]
+                                        f_cur["url"] = drive_url
+                                        f_cur["localFileId"] = lfid
+                                        did = gdrive_catalog_mirror.extract_drive_file_id(drive_url)
+                                        if did:
+                                            f_cur["driveFileId"] = did
+                                        f_cur.pop("pendingDriveUpload", None)
                                         c_changed = True
                                         changed_any = True
                             if c_changed:
@@ -5144,6 +5454,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         if changed_any:
                             cat_cur["version"] = int(cat_cur.get("version") or 1) + 1
                             cat_cur["updatedAt"] = iso_now()
+                            admin_studio_engine.sync_catalog_urls_into_studio(DB)
                             SYNC_VERSION += 1
                     save_db(DB)
                 if res.get("uploaded", 0) > 0 or res.get("reused", 0) > 0:
@@ -5153,6 +5464,19 @@ if (!cfg.apiKey || !cfg.projectId) {{
             return
 
         if p == "/api/catalog/sync-public":
+            include_grades = bool(body.get("includeGrades", False))
+            push_local = bool(body.get("pushLocal", False))
+            if push_local or include_grades:
+                if is_friend_distribution():
+                    self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                    return
+                client_ip = str(self.client_address[0] if self.client_address else "local")
+                with DB_LOCK:
+                    db_snap = {"settings": dict(DB.get("settings") or {})}
+                adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+                if not adm_ok:
+                    self._send_json(adm_err, adm_status)
+                    return
             with DB_LOCK:
                 s = DB.get("settings") or {}
                 cfg = dict(s.get("firebaseConfig") or {})
@@ -5160,8 +5484,22 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 project_id = str(cfg.get("projectId") or "").strip()
                 uid = str(s.get("firebaseUid") or "").strip()
                 refresh_token = str(s.get("firebaseRefreshToken") or "").strip()
+                db_copy = json.loads(json.dumps(DB)) if (push_local or include_grades) else None
             if not (api_key and project_id and uid and refresh_token):
                 self._send_json({"ok": False, "skipped": True, "error": "سجّل الدخول بحساب Google أولاً لمزامنة الكتالوج المشترك."}, 200)
+                return
+            if push_local:
+                cat_push_res = firebase_sync.push_public_catalog(db_copy)
+                grades_res = firebase_sync.push_student_grades_to_cloud(db_copy) if include_grades else None
+                ok_all = bool(cat_push_res.get("ok")) and (grades_res is None or bool(grades_res.get("ok") or grades_res.get("skipped")))
+                self._send_json({
+                    "ok": ok_all,
+                    "pushed": True,
+                    "version": cat_push_res.get("version", 0),
+                    "courseCount": cat_push_res.get("courseCount", 0),
+                    "gradesResult": grades_res,
+                    "error": cat_push_res.get("error") or ((grades_res or {}).get("error") if grades_res and not grades_res.get("ok") else ""),
+                }, 200 if ok_all else 502)
                 return
             try:
                 id_token = firebase_sync.exchange_refresh_token(api_key, refresh_token)
@@ -5180,7 +5518,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 cat_now = DB.get("catalog") or catalog_engine.default_catalog()
                 ver = int(cat_now.get("version") or 1)
                 cnt = len([c for c in (cat_now.get("courses") or []) if isinstance(c, dict) and c.get("published", True)])
-            self._send_json({"ok": True, "pulled": pulled, "version": ver, "courseCount": cnt})
+            grades_res = firebase_sync.push_student_grades_to_cloud(db_copy) if include_grades else None
+            self._send_json({"ok": True, "pulled": pulled, "version": ver, "courseCount": cnt, "gradesResult": grades_res})
             return
 
         if p == "/api/catalog/delta":

@@ -81,7 +81,7 @@ class TestApprovedRedesignAssetsAndSafety(unittest.TestCase):
         py = (ROOT / "app" / "masar_server.py").read_text(encoding="utf-8")
         self.assertIn("media-src 'self' blob:", py)
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("const CACHE_NAME = 'masar-pwa-v25';", sw)
+        self.assertIn("const CACHE_NAME = 'masar-pwa-v26';", sw)
         for asset in ("./masar-redesign.css", "./masar-ui-core.js", "./masar-idb.js", "./masar-catalog.js", "./masar-teams-explorer.js", "./masar-teams-explorer.css", "./masar-personal-grades.js", "./masar-personal-grades.css", "./ar.ttf", "./evening.svg"):
             self.assertIn(asset, sw)
 

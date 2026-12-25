@@ -53,6 +53,28 @@
     return '';
   }
 
+  function extractDriveId(raw) {
+    const s = safeHttpUrl(raw);
+    if (!s) return '';
+    try {
+      const u = new URL(s);
+      const h = (u.hostname || '').toLowerCase();
+      if (h !== 'drive.google.com' && !h.endsWith('.drive.google.com')) return '';
+      const m = (u.pathname || '').match(/\/file\/d\/([A-Za-z0-9_\-]{6,128})/);
+      if (m) return m[1];
+      const qid = u.searchParams.get('id') || '';
+      if (/^[A-Za-z0-9_\-]{6,128}$/.test(qid)) return qid;
+    } catch {}
+    return '';
+  }
+
+  function driveDownloadHref(raw) {
+    const safe = safeHttpUrl(raw);
+    if (!safe) return '';
+    const did = extractDriveId(safe);
+    return did ? ('https://drive.google.com/uc?export=download&id=' + encodeURIComponent(did)) : safe;
+  }
+
   function getItemSource(task) {
     if (!task || typeof task !== 'object') return 'manual';
     const explicit = String(task.source || '').trim().toLowerCase();
@@ -570,9 +592,12 @@
             : 'data-act="openFile" data-v="' + esc(f.localFileId) + '"')
           : '');
       const localStat = f.localFileId && pdfStats[f.localFileId];
+      const rawDriveField = a && /^[A-Za-z0-9_\-]{6,128}$/.test(String(a.driveFileId || '')) ? String(a.driveFileId) : '';
+      const driveId = extractDriveId(f.originalUrl) || rawDriveField;
+      const isOnDrive = Boolean(driveId);
       const localBadge = f.localFileId
         ? '<span class="te-local-badge" title="' + esc(localStat && localStat.pageCount ? (localStat.pageCount + ' صفحة') : 'متاح أوفلاين') + '">محمّل ✓</span>'
-        : '';
+        : (isOnDrive ? '<span class="te-local-badge" title="متاح للمعاينة والتحميل مباشرة عبر Google Drive">Drive ✓</span>' : '');
 
       const fileMobileMeta = [f.modifiedAt, f.modifiedBy].filter(Boolean).join(' · ');
       const mobileMetaHtml = fileMobileMeta
@@ -597,12 +622,15 @@
       const previewBtn = canPreview
         ? '<button type="button" class="te-act-btn te-act-pv" data-act="previewModal" data-v="' + esc(t.id + '|' + attId) + '" title="معاينة PDF">معاينة</button>'
         : '';
-      const dlBtn = f.localFileId
+      const dlHref = driveId
+        ? ('https://drive.google.com/uc?export=download&id=' + encodeURIComponent(driveId))
+        : driveDownloadHref(f.originalUrl);
+      const dlBtn = f.localFileId && !isOnDrive
         ? (isMobile
           ? '<button type="button" class="te-act-btn" data-act="openCloudFile" data-v="' + esc(f.localFileId + '|' + f.name) + '" title="تحميل الملف">تحميل</button>'
           : '<a class="te-act-btn" href="' + esc(directFileUrl(f.localFileId)) + '" download="' + esc(f.name) + '" title="تحميل الملف">تحميل</a>')
-        : (f.originalUrl
-          ? '<a class="te-act-btn" href="' + esc(f.originalUrl) + '" target="_blank" rel="noopener noreferrer" title="فتح/تحميل من Teams">تحميل</a>'
+        : (dlHref
+          ? '<a class="te-act-btn" href="' + esc(dlHref) + '" target="_blank" rel="noopener noreferrer" title="' + (isOnDrive ? 'تحميل مباشر من Google Drive' : 'فتح/تحميل من Teams') + '">تحميل</a>'
           : '');
       const studyBtn = !isMobile
         ? '<button type="button" class="te-act-btn" data-act="openStudy" data-v="' + esc(t.id) + '" title="فتح في وضع المذاكرة">مذاكرة</button>'

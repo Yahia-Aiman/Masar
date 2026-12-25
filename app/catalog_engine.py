@@ -9,10 +9,14 @@ Zero sample data: default_catalog() starts empty.
 import datetime
 import hashlib
 import hmac
+import mimetypes
 import re
 import secrets
 import time
-from urllib.parse import urlparse
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import sync_engine
 
 COURSE_COLORS = (
     "#7751ce",
@@ -39,9 +43,24 @@ COURSE_ICONS = (
 FORBIDDEN_KEYS = frozenset(("__proto__", "constructor", "prototype"))
 
 HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
-SAFE_LOCAL_FILE_URL_RE = re.compile(r"^/api/files/f_[a-f0-9]{12,24}$")
+SAFE_LOCAL_FILE_URL_RE = re.compile(r"^/api/files/(f_[a-f0-9]{12,24})$")
+SAFE_LOCAL_FILE_ID_RE = re.compile(r"^f_[a-f0-9]{12,24}$")
+SAFE_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{6,128}$")
 SCRYPT_HASH_RE = re.compile(r"^scrypt\$([0-9a-fA-F]{16,64})\$([0-9a-fA-F]{64})$")
 COURSE_CODE_RE = re.compile(r"\b([A-Za-z]{2,5}\s?\d{2,4})\b")
+CTRL_BIDI_RE = re.compile(r"[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+GENERAL_IMPORT_ALLOWED_EXTS = frozenset((
+    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".mp4", ".webm",
+    ".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls",
+    ".csv", ".txt", ".zip",
+))
+GENERAL_IMPORT_MAX_FILE_BYTES = 50 * 1024 * 1024
+GENERAL_IMPORT_MAX_FILES = 400
+KNOWN_TEAMS_TOP_FOLDERS = frozenset((
+    "general", "عامة", "class materials", "مواد الفئة", "recordings", "التسجيلات",
+    "lectures", "محاضرات", "labs", "معامل", "sections", "سكاشن", "sheets", "شيتات",
+))
 
 ALLOWED_SCHEDULE_TYPES = frozenset(("exam", "quiz", "assignment", "project", "announcement"))
 ALLOWED_PRIORITIES = frozenset(("low", "medium", "high"))
@@ -131,23 +150,224 @@ def _safe_entity_id(raw_id, prefix: str) -> str:
     return cand
 
 
+def extract_drive_file_id(raw_url) -> str:
+    """Extracts Google Drive file ID from /file/d/{id}, /uc?id={id}, or /open?id={id}."""
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    try:
+        p = urlparse(s)
+        host = (p.hostname or "").lower()
+        if host != "drive.google.com" and not host.endswith(".drive.google.com"):
+            return ""
+        m = re.search(r"/file/d/([A-Za-z0-9_\-]{6,128})", p.path or "")
+        if m:
+            return m.group(1)
+        qs = parse_qs(p.query or "")
+        vals = qs.get("id") or []
+        if vals and SAFE_DRIVE_ID_RE.match(str(vals[0]).strip()):
+            return str(vals[0]).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _url_rank(raw_url: str) -> int:
+    u = str(raw_url or "").strip()
+    if not u:
+        return 0
+    if extract_drive_file_id(u):
+        return 4
+    try:
+        host = (urlparse(u).hostname or "").lower()
+    except Exception:
+        host = ""
+    if (
+        host in ("sharepoint.com", "sharepoint-df.com", "onedrive.live.com")
+        or host.endswith((".sharepoint.com", ".sharepoint-df.com", ".onedrive.live.com"))
+    ):
+        return 3
+    if u.lower().startswith(("https://", "http://")):
+        return 2
+    if SAFE_LOCAL_FILE_URL_RE.match(u):
+        return 1
+    return 0
+
+
+def _norm_file_key(name: str) -> str:
+    return re.sub(r"[\s_\-]+", "", str(name or "").strip().lower())
+
+
+def _clean_ctrl(raw, max_len: int = 120) -> str:
+    return CTRL_BIDI_RE.sub("", str(raw or "")).strip()[:max_len]
+
+
+def _normalize_teams_folders(raw) -> list:
+    if not isinstance(raw, list):
+        return []
+    out = []
+    seen = set()
+    for tf in raw[:200]:
+        if isinstance(tf, str):
+            tf_str, tf_path = sync_engine.normalize_folder_path(tf, None)
+            mod_at = ""
+            mod_by = ""
+        elif isinstance(tf, dict):
+            raw_fp = tf.get("path") if isinstance(tf.get("path"), list) else tf.get("folderPath")
+            raw_folder = str(tf.get("folder") or (raw_fp if isinstance(raw_fp, str) else "") or "")
+            tf_str, tf_path = sync_engine.normalize_folder_path(
+                raw_folder,
+                raw_fp if isinstance(raw_fp, list) else None,
+            )
+            mod_at = _clean_ctrl(tf.get("modifiedAt"), 80)
+            mod_by = _clean_ctrl(tf.get("modifiedBy"), 120)
+        else:
+            continue
+        if not tf_path:
+            continue
+        if tf_path[0].lower() in ("class materials", "مواد الفئة"):
+            tf_path = ["General", *tf_path][:8]
+            tf_str = " / ".join(tf_path)[:300]
+        key = "/".join(tf_path).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "folder": tf_str,
+            "path": tf_path,
+            "modifiedAt": mod_at,
+            "modifiedBy": mod_by,
+        })
+    return out
+
+
+def _merge_catalog_folder_list(existing, incoming) -> tuple:
+    base = _normalize_teams_folders(existing)
+    inc = _normalize_teams_folders(incoming)
+    if not inc:
+        return base, False
+    by_key = {"/".join(f["path"]).lower(): dict(f) for f in base}
+    order = ["/".join(f["path"]).lower() for f in base]
+    changed = False
+    for f in inc:
+        k = "/".join(f["path"]).lower()
+        if k in by_key:
+            ex = by_key[k]
+            if f["modifiedAt"] and not ex["modifiedAt"]:
+                ex["modifiedAt"] = f["modifiedAt"]
+                changed = True
+            if f["modifiedBy"] and not ex["modifiedBy"]:
+                ex["modifiedBy"] = f["modifiedBy"]
+                changed = True
+        elif len(order) < 200:
+            by_key[k] = dict(f)
+            order.append(k)
+            changed = True
+    return [by_key[k] for k in order], changed
+
+
+def _merge_file_entries(existing_files: list, incoming_files: list) -> tuple:
+    out = [dict(f) for f in (existing_files or []) if isinstance(f, dict)]
+    by_name = {}
+    by_url = {}
+    for idx, f in enumerate(out):
+        nk = _norm_file_key(f.get("name") or "")
+        if nk:
+            by_name[nk] = idx
+        u = str(f.get("url") or "").strip()
+        if u:
+            by_url[u] = idx
+    changed = False
+    added = 0
+    for nf in (incoming_files or []):
+        if not isinstance(nf, dict):
+            continue
+        nk = _norm_file_key(nf.get("name") or "")
+        nu = str(nf.get("url") or "").strip()
+        hit = by_name.get(nk) if nk and nk in by_name else (by_url.get(nu) if nu and nu in by_url else None)
+        if hit is not None:
+            ex = out[hit]
+            old_u = str(ex.get("url") or "").strip()
+            if _url_rank(nu) > _url_rank(old_u):
+                ex["url"] = nu
+                if nu:
+                    by_url[nu] = hit
+                changed = True
+            if nf.get("localFileId") and not ex.get("localFileId"):
+                ex["localFileId"] = nf["localFileId"]
+                changed = True
+            if nf.get("driveFileId") and not ex.get("driveFileId"):
+                ex["driveFileId"] = nf["driveFileId"]
+                changed = True
+            if extract_drive_file_id(ex.get("url") or "") and ex.get("pendingDriveUpload"):
+                ex.pop("pendingDriveUpload", None)
+                changed = True
+            if int(nf.get("sizeBytes") or 0) > 0 and not int(ex.get("sizeBytes") or 0):
+                ex["sizeBytes"] = int(nf["sizeBytes"])
+                changed = True
+            continue
+        out.append(dict(nf))
+        new_idx = len(out) - 1
+        if nk:
+            by_name[nk] = new_idx
+        if nu:
+            by_url[nu] = new_idx
+        added += 1
+        changed = True
+    return out, changed, added
+
+
 def _normalize_file(rf: dict, now_iso: str):
     if not isinstance(rf, dict):
         return None
     name = str(rf.get("name") or "").strip()[:160]
     if not name:
         return None
+    safe_url = _sanitize_url(rf.get("url"))
     out = {
         "id": _safe_entity_id(rf.get("id"), "cat_pdf"),
         "name": name,
-        "url": _sanitize_url(rf.get("url")),
+        "url": safe_url,
         "mimeType": str(rf.get("mimeType") or "application/pdf").strip()[:100],
         "sizeBytes": max(0, int(rf.get("sizeBytes") or 0)) if _is_finite_num(rf.get("sizeBytes")) else 0,
         "addedAt": str(rf.get("addedAt") or now_iso).strip()[:60],
         "published": bool(rf.get("published", True)),
     }
+    raw_lfid = str(rf.get("localFileId") or "").strip()
+    if not raw_lfid:
+        m_loc = SAFE_LOCAL_FILE_URL_RE.match(safe_url)
+        if m_loc:
+            raw_lfid = m_loc.group(1)
+    if SAFE_LOCAL_FILE_ID_RE.match(raw_lfid):
+        out["localFileId"] = raw_lfid
+    raw_did = str(rf.get("driveFileId") or "").strip() or extract_drive_file_id(safe_url)
+    if SAFE_DRIVE_ID_RE.match(raw_did):
+        out["driveFileId"] = raw_did
+    if rf.get("pendingDriveUpload") and not out.get("driveFileId"):
+        out["pendingDriveUpload"] = True
     if rf.get("source"):
         out["source"] = str(rf.get("source") or "").strip()[:60]
+    raw_fp_f = rf.get("folderPath")
+    raw_f_f = str(rf.get("folder") or (raw_fp_f if isinstance(raw_fp_f, str) else "") or "")
+    f_str_f, f_path_f = sync_engine.normalize_folder_path(
+        raw_f_f,
+        raw_fp_f if isinstance(raw_fp_f, list) else None,
+    )
+    if f_path_f:
+        if f_path_f[0].lower() in ("class materials", "مواد الفئة"):
+            f_path_f = ["General", *f_path_f][:8]
+            f_str_f = " / ".join(f_path_f)[:300]
+        out["folder"] = f_str_f
+        out["folderPath"] = f_path_f
+    elif rf.get("folder"):
+        out["folder"] = _clean_ctrl(rf.get("folder"), 300)
+    if rf.get("modifiedAt"):
+        out["modifiedAt"] = _clean_ctrl(rf.get("modifiedAt"), 80)
+    if rf.get("modifiedBy"):
+        out["modifiedBy"] = _clean_ctrl(rf.get("modifiedBy"), 120)
+    ftype_f = sync_engine.sanitize_file_type(str(rf.get("fileType") or ""), name)
+    if ftype_f:
+        out["fileType"] = ftype_f
     if rf.get("studioItemId"):
         out["studioItemId"] = _safe_entity_id(rf.get("studioItemId"), "sl")
     return out
@@ -176,9 +396,36 @@ def _normalize_lecture(rl: dict, idx: int, now_iso: str):
         "published": bool(rl.get("published", True)),
         "updatedAt": str(rl.get("updatedAt") or now_iso).strip()[:60],
     }
-    for extra_k, max_len in (("type", 40), ("instructor", 120), ("folder", 120)):
+    for extra_k, max_len in (("type", 40), ("instructor", 120)):
         if rl.get(extra_k):
             out[extra_k] = str(rl.get(extra_k) or "").strip()[:max_len]
+    raw_fp_l = rl.get("folderPath")
+    raw_f_l = str(rl.get("folder") or (raw_fp_l if isinstance(raw_fp_l, str) else "") or "")
+    f_str, f_path = sync_engine.normalize_folder_path(
+        raw_f_l,
+        raw_fp_l if isinstance(raw_fp_l, list) else None,
+    )
+    if f_path:
+        if f_path[0].lower() in ("class materials", "مواد الفئة"):
+            f_path = ["General", *f_path][:8]
+            f_str = " / ".join(f_path)[:300]
+        out["folder"] = f_str
+        out["folderPath"] = f_path
+    elif rl.get("folder"):
+        out["folder"] = _clean_ctrl(rl.get("folder"), 300)
+    raw_src = str(rl.get("source") or "").strip().lower()
+    if raw_src:
+        out["source"] = sync_engine.normalize_source_id("", raw_src)
+    elif out.get("folder") or out.get("folderPath"):
+        out["source"] = "teams"
+    if rl.get("modifiedAt"):
+        out["modifiedAt"] = _clean_ctrl(rl.get("modifiedAt"), 80)
+    if rl.get("modifiedBy"):
+        out["modifiedBy"] = _clean_ctrl(rl.get("modifiedBy"), 120)
+    first_fname = files[0]["name"] if files else ""
+    ftype = sync_engine.sanitize_file_type(str(rl.get("fileType") or ""), first_fname)
+    if ftype:
+        out["fileType"] = ftype
     if "pinned" in rl:
         out["pinned"] = bool(rl.get("pinned"))
     return out
@@ -253,6 +500,7 @@ def normalize_catalog(raw) -> dict:
             "teamsChannel": str(rc.get("teamsChannel") or "").strip()[:120],
             "whatsappGroup": str(rc.get("whatsappGroup") or "").strip()[:120],
             "scheduleSummary": str(rc.get("scheduleSummary") or "").strip()[:240],
+            "teamsFolders": _normalize_teams_folders(rc.get("teamsFolders")),
             "published": bool(rc.get("published", True)),
             "version": c_ver,
             "updatedAt": str(rc.get("updatedAt") or now_iso).strip()[:60],
@@ -333,6 +581,7 @@ def _find_or_create_user_course(db: dict, cat_course: dict, sem_id: str, now_iso
             "icon": cat_course.get("icon") or COURSE_ICONS[idx % len(COURSE_ICONS)],
             "teamsChannel": cat_course.get("teamsChannel") or "",
             "whatsappGroup": cat_course.get("whatsappGroup") or "",
+            "teamsFolders": _normalize_teams_folders(cat_course.get("teamsFolders")),
             "catalogCourseId": cat_id,
             "catalogVersion": int(cat_course.get("version") or 1),
             "createdAt": now_iso,
@@ -342,6 +591,9 @@ def _find_or_create_user_course(db: dict, cat_course: dict, sem_id: str, now_iso
         return user_course, True
     user_course["catalogCourseId"] = cat_id
     user_course["catalogVersion"] = int(cat_course.get("version") or 1)
+    if cat_course.get("teamsFolders"):
+        merged_tfs, _ = _merge_catalog_folder_list(user_course.get("teamsFolders"), cat_course.get("teamsFolders"))
+        user_course["teamsFolders"] = merged_tfs
     if not user_course.get("teamsChannel") and cat_course.get("teamsChannel"):
         user_course["teamsChannel"] = cat_course["teamsChannel"]
     if not user_course.get("whatsappGroup") and cat_course.get("whatsappGroup"):
@@ -352,16 +604,55 @@ def _find_or_create_user_course(db: dict, cat_course: dict, sem_id: str, now_iso
 
 def _merge_lecture(tasks: list, user_course: dict, cat_course: dict, lec: dict, sem_id: str, now_iso: str) -> str:
     lec_id = lec.get("id") or ""
-    cat_atts = [
-        {
+    lec_folder, lec_folder_path = sync_engine.normalize_folder_path(
+        str(lec.get("folder") or ""),
+        lec.get("folderPath") if isinstance(lec.get("folderPath"), list) else None,
+    )
+    if lec_folder_path and lec_folder_path[0].lower() in ("class materials", "مواد الفئة"):
+        lec_folder_path = ["General", *lec_folder_path][:8]
+        lec_folder = " / ".join(lec_folder_path)[:300]
+    lec_source = str(lec.get("source") or "").strip().lower()
+    if not lec_source:
+        lec_source = "teams" if (lec_folder or lec_folder_path or cat_course.get("teamsFolders")) else "manual"
+    lec_source_type = "teams" if lec_source == "teams" else "catalog"
+    lec_mod_at = _clean_ctrl(lec.get("modifiedAt"), 80)
+    lec_mod_by = _clean_ctrl(lec.get("modifiedBy") or cat_course.get("instructor") or "", 120)
+
+    cat_atts = []
+    for f in (lec.get("files") or []):
+        f_url = str(f.get("url") or "").strip()
+        att_o = {
             "id": f.get("id") or _safe_id("att"),
             "name": f.get("name") or "file.pdf",
-            "originalUrl": f.get("url") or "",
+            "originalUrl": f_url,
             "mimeType": f.get("mimeType") or "application/pdf",
             "sizeBytes": int(f.get("sizeBytes") or 0),
         }
-        for f in (lec.get("files") or [])
-    ]
+        if f.get("localFileId") and SAFE_LOCAL_FILE_ID_RE.match(str(f["localFileId"])):
+            att_o["localFileId"] = str(f["localFileId"])
+        did = str(f.get("driveFileId") or extract_drive_file_id(f_url) or "").strip()
+        if did and SAFE_DRIVE_ID_RE.match(did):
+            att_o["driveFileId"] = did
+        if f.get("pendingDriveUpload") and not did:
+            att_o["pendingDriveUpload"] = True
+        ft_a = sync_engine.sanitize_file_type(str(f.get("fileType") or ""), att_o["name"])
+        if ft_a:
+            att_o["fileType"] = ft_a
+        if f.get("source"):
+            att_o["source"] = sync_engine.normalize_source_id("", str(f.get("source") or ""))
+        if f.get("folder"):
+            att_o["folder"] = _clean_ctrl(f.get("folder"), 300)
+        if isinstance(f.get("folderPath"), list) and f.get("folderPath"):
+            att_o["folderPath"] = list(f["folderPath"])[:8]
+        if f.get("modifiedAt"):
+            att_o["modifiedAt"] = _clean_ctrl(f.get("modifiedAt"), 80)
+        if f.get("modifiedBy"):
+            att_o["modifiedBy"] = _clean_ctrl(f.get("modifiedBy"), 120)
+        cat_atts.append(att_o)
+
+    first_att_name = cat_atts[0]["name"] if cat_atts else ""
+    lec_file_type = sync_engine.sanitize_file_type(str(lec.get("fileType") or ""), first_att_name)
+
     existing = None
     for t in tasks:
         if not isinstance(t, dict):
@@ -373,29 +664,71 @@ def _merge_lecture(tasks: list, user_course: dict, cat_course: dict, lec: dict, 
         ):
             existing = t
             break
+
+    def _merge_atts_upgrade(ex_atts: list, in_atts: list):
+        by_name = {}
+        for idx_a, a in enumerate(ex_atts):
+            if isinstance(a, dict):
+                nk = _norm_file_key(a.get("name") or "")
+                if nk:
+                    by_name[nk] = idx_a
+        for na in in_atts:
+            nk = _norm_file_key(na.get("name") or "")
+            if nk and nk in by_name:
+                ex_a = ex_atts[by_name[nk]]
+                if _url_rank(na.get("originalUrl") or "") > _url_rank(ex_a.get("originalUrl") or ""):
+                    ex_a["originalUrl"] = na["originalUrl"]
+                if na.get("localFileId") and not ex_a.get("localFileId"):
+                    ex_a["localFileId"] = na["localFileId"]
+                if na.get("driveFileId") and not ex_a.get("driveFileId"):
+                    ex_a["driveFileId"] = na["driveFileId"]
+                if extract_drive_file_id(ex_a.get("originalUrl") or ""):
+                    ex_a.pop("pendingDriveUpload", None)
+                if int(na.get("sizeBytes") or 0) > 0 and not int(ex_a.get("sizeBytes") or 0):
+                    ex_a["sizeBytes"] = int(na["sizeBytes"])
+            else:
+                ex_atts.append(na)
+                if nk:
+                    by_name[nk] = len(ex_atts) - 1
+
     if existing is not None:
         existing["catalogCourseId"] = cat_course["id"]
         existing["catalogItemId"] = lec_id
         existing["title"] = lec.get("title") or existing.get("title") or ""
         if lec.get("notes") and not existing.get("notes"):
             existing["notes"] = lec["notes"]
+        if lec_source and (not existing.get("source") or lec_source == "teams"):
+            existing["source"] = lec_source
+        if lec_folder_path:
+            ex_f_str, ex_f_path = sync_engine.normalize_folder_path(
+                str(existing.get("folder") or ""),
+                existing.get("folderPath") if isinstance(existing.get("folderPath"), list) else None,
+            )
+            if not ex_f_path or len(lec_folder_path) >= len(ex_f_path) or ex_f_str.lower() == "general":
+                existing["folder"] = lec_folder
+                existing["folderPath"] = lec_folder_path
+        if lec_mod_at:
+            existing["modifiedAt"] = lec_mod_at
+        if lec_mod_by and not existing.get("modifiedBy"):
+            existing["modifiedBy"] = lec_mod_by
+        if lec_file_type and not existing.get("fileType"):
+            existing["fileType"] = lec_file_type
         atts = existing.setdefault("attachments", [])
-        seen_keys = {a.get("originalUrl") or a.get("name") for a in atts if isinstance(a, dict)}
-        for att in cat_atts:
-            key = att.get("originalUrl") or att.get("name")
-            if key and key not in seen_keys:
-                atts.append(att)
-                seen_keys.add(key)
+        _merge_atts_upgrade(atts, cat_atts)
         existing["updatedAt"] = now_iso
         return "updated"
 
-    src_name = f"كتالوج {cat_course.get('code') or cat_course.get('name')}"
+    src_name = (
+        f"{cat_course.get('name')} · Shared/{lec_folder}"
+        if (lec_source == "teams" and lec_folder)
+        else f"كتالوج {cat_course.get('code') or cat_course.get('name')}"
+    )
     tasks.append({
         "id": _safe_id("tsk"),
         "semesterId": user_course.get("semesterId") or sem_id,
         "courseId": user_course["id"],
         "title": lec.get("title") or "",
-        "author": cat_course.get("instructor") or "كتالوج مسار",
+        "author": lec_mod_by or cat_course.get("instructor") or "كتالوج مسار",
         "type": "material",
         "status": "todo",
         "priority": "low",
@@ -405,13 +738,19 @@ def _merge_lecture(tasks: list, user_course: dict, cat_course: dict, lec: dict, 
         "reviewed": False,
         "notes": lec.get("notes") or "",
         "originalMessage": "",
-        "sourceType": "catalog",
+        "source": lec_source,
+        "sourceType": lec_source_type,
         "sourceName": src_name,
+        "folder": lec_folder,
+        "folderPath": lec_folder_path,
+        "modifiedAt": lec_mod_at,
+        "modifiedBy": lec_mod_by,
+        "fileType": lec_file_type,
         "whatsappGroup": cat_course.get("whatsappGroup") or "",
         "externalMessageId": f"catalog:{lec_id}",
         "catalogCourseId": cat_course["id"],
         "catalogItemId": lec_id,
-        "sources": [{"sourceType": "catalog", "sourceName": src_name, "capturedAt": now_iso}],
+        "sources": [{"sourceType": lec_source_type, "sourceName": src_name, "capturedAt": now_iso}],
         "requirements": [],
         "attachments": cat_atts,
         "studyBlocks": [],
@@ -737,6 +1076,7 @@ def import_extension_courses_to_catalog(
                 "teamsChannel": str(raw_course.get("teamsChannel") or raw_name).strip()[:120],
                 "whatsappGroup": "",
                 "scheduleSummary": "",
+                "teamsFolders": _normalize_teams_folders(raw_course.get("teamsFolders")),
                 "published": bool(default_published),
                 "version": 1,
                 "updatedAt": now_iso,
@@ -747,6 +1087,11 @@ def import_extension_courses_to_catalog(
             courses_created += 1
             course_created_now = True
             course_changed = True
+        elif raw_course.get("teamsFolders"):
+            merged_tfs, tfs_ch = _merge_catalog_folder_list(target.get("teamsFolders"), raw_course.get("teamsFolders"))
+            if tfs_ch:
+                target["teamsFolders"] = merged_tfs
+                course_changed = True
 
         target_lectures = target.setdefault("lectures", [])
         for raw_lec in (raw_course.get("lectures") or [])[:120]:
@@ -766,44 +1111,85 @@ def import_extension_courses_to_catalog(
                 if not safe_u:
                     continue
                 default_mime = "application/pdf" if fname.lower().endswith(".pdf") else "application/octet-stream"
-                incoming_files.append({
+                f_entry = {
                     "id": _safe_id("cat_pdf"),
                     "name": fname,
                     "url": safe_u,
                     "mimeType": str(rf.get("mimeType") or default_mime).strip()[:100],
                     "sizeBytes": max(0, int(rf.get("sizeBytes") or 0)) if _is_finite_num(rf.get("sizeBytes")) else 0,
                     "addedAt": now_iso,
-                })
+                }
+                did = extract_drive_file_id(safe_u)
+                if did:
+                    f_entry["driveFileId"] = did
+                incoming_files.append(f_entry)
+
+            f_str, f_path = sync_engine.normalize_folder_path(
+                str(raw_lec.get("folder") or ""),
+                raw_lec.get("folderPath") if isinstance(raw_lec.get("folderPath"), list) else None,
+            )
+            if f_path and f_path[0].lower() in ("class materials", "مواد الفئة"):
+                f_path = ["General", *f_path][:8]
+                f_str = " / ".join(f_path)[:300]
+            lec_src = str(raw_lec.get("source") or ("teams" if f_path else "")).strip().lower()
+            lec_mod_at = _clean_ctrl(raw_lec.get("modifiedAt"), 80)
+            lec_mod_by = _clean_ctrl(raw_lec.get("modifiedBy"), 120)
+            first_fn = incoming_files[0]["name"] if incoming_files else ""
+            lec_ftype = sync_engine.sanitize_file_type(str(raw_lec.get("fileType") or ""), first_fn)
 
             existing_lec = next(
                 (l for l in target_lectures if _norm_text(l.get("title")) == _norm_text(lec_title)),
                 None,
             )
             if existing_lec is not None:
-                lec_files = existing_lec.setdefault("files", [])
-                seen = {f.get("url") or _norm_text(f.get("name")) for f in lec_files}
-                lec_changed = False
-                for nf in incoming_files:
-                    fkey = nf.get("url") or _norm_text(nf.get("name"))
-                    if fkey not in seen:
-                        lec_files.append(nf)
-                        seen.add(fkey)
-                        pdfs_added += 1
-                        lec_changed = True
-                        course_changed = True
+                merged_f, f_ch, f_add = _merge_file_entries(existing_lec.get("files") or [], incoming_files)
+                lec_changed = f_ch
+                if f_ch:
+                    existing_lec["files"] = merged_f
+                    pdfs_added += f_add
+                    course_changed = True
+                if f_path and (not existing_lec.get("folderPath") or len(f_path) > len(existing_lec.get("folderPath") or [])):
+                    existing_lec["folder"] = f_str
+                    existing_lec["folderPath"] = f_path
+                    lec_changed = True
+                    course_changed = True
+                if lec_src and not existing_lec.get("source"):
+                    existing_lec["source"] = lec_src
+                    lec_changed = True
+                    course_changed = True
+                if lec_mod_at and not existing_lec.get("modifiedAt"):
+                    existing_lec["modifiedAt"] = lec_mod_at
+                    lec_changed = True
+                if lec_mod_by and not existing_lec.get("modifiedBy"):
+                    existing_lec["modifiedBy"] = lec_mod_by
+                    lec_changed = True
+                if lec_ftype and not existing_lec.get("fileType"):
+                    existing_lec["fileType"] = lec_ftype
+                    lec_changed = True
                 if lec_changed:
                     existing_lec["updatedAt"] = now_iso
             else:
-                folder = str(raw_lec.get("folder") or "").strip()
-                notes = str(raw_lec.get("notes") or (f"المجلد: {folder}" if folder else "")).strip()[:1000]
-                target_lectures.append({
+                notes = str(raw_lec.get("notes") or (f"المجلد: {f_str}" if f_str else "")).strip()[:1000]
+                new_lec = {
                     "id": _safe_id("cat_lec"),
                     "number": len(target_lectures) + 1,
                     "title": lec_title,
                     "notes": notes,
                     "files": incoming_files,
                     "updatedAt": now_iso,
-                })
+                }
+                if f_str:
+                    new_lec["folder"] = f_str
+                    new_lec["folderPath"] = f_path
+                if lec_src:
+                    new_lec["source"] = lec_src
+                if lec_mod_at:
+                    new_lec["modifiedAt"] = lec_mod_at
+                if lec_mod_by:
+                    new_lec["modifiedBy"] = lec_mod_by
+                if lec_ftype:
+                    new_lec["fileType"] = lec_ftype
+                target_lectures.append(new_lec)
                 lectures_added += 1
                 pdfs_added += len(incoming_files)
                 course_changed = True
@@ -843,13 +1229,20 @@ def _attachment_to_catalog_file(att: dict, now_iso: str):
     name = str(att.get("name") or "").strip()[:160]
     if not name:
         return None
-    local_fid = str(att.get("localFileId") or "").strip()
-    candidate_url = f"/api/files/{local_fid}" if local_fid else str(att.get("originalUrl") or "")
-    safe_u = _sanitize_url(candidate_url) or _sanitize_url(att.get("originalUrl"))
+    raw_lfid = str(att.get("localFileId") or "").strip()
+    local_fid = raw_lfid if SAFE_LOCAL_FILE_ID_RE.match(raw_lfid) else ""
+    orig_u = _sanitize_url(att.get("originalUrl"))
+    did = str(att.get("driveFileId") or extract_drive_file_id(orig_u) or "").strip()
+    if did and orig_u:
+        safe_u = orig_u
+    elif local_fid:
+        safe_u = f"/api/files/{local_fid}"
+    else:
+        safe_u = orig_u
     if not safe_u:
         return None
     default_mime = "application/pdf" if name.lower().endswith(".pdf") else "application/octet-stream"
-    return {
+    out = {
         "id": _safe_id("cat_pdf"),
         "name": name,
         "url": safe_u,
@@ -857,6 +1250,34 @@ def _attachment_to_catalog_file(att: dict, now_iso: str):
         "sizeBytes": max(0, int(att.get("sizeBytes") or 0)) if _is_finite_num(att.get("sizeBytes")) else 0,
         "addedAt": now_iso,
     }
+    if local_fid:
+        out["localFileId"] = local_fid
+    if did and SAFE_DRIVE_ID_RE.match(did):
+        out["driveFileId"] = did
+    raw_fp_a = att.get("folderPath")
+    raw_f_a = str(att.get("folder") or (raw_fp_a if isinstance(raw_fp_a, str) else "") or "")
+    f_str_a, f_path_a = sync_engine.normalize_folder_path(
+        raw_f_a,
+        raw_fp_a if isinstance(raw_fp_a, list) else None,
+    )
+    if f_path_a:
+        if f_path_a[0].lower() in ("class materials", "مواد الفئة"):
+            f_path_a = ["General", *f_path_a][:8]
+            f_str_a = " / ".join(f_path_a)[:300]
+        out["folder"] = f_str_a
+        out["folderPath"] = f_path_a
+    elif att.get("folder"):
+        out["folder"] = _clean_ctrl(att.get("folder"), 300)
+    if att.get("source"):
+        out["source"] = sync_engine.normalize_source_id("", str(att.get("source") or ""))
+    if att.get("modifiedAt"):
+        out["modifiedAt"] = _clean_ctrl(att.get("modifiedAt"), 80)
+    if att.get("modifiedBy"):
+        out["modifiedBy"] = _clean_ctrl(att.get("modifiedBy"), 120)
+    ftype_a = sync_engine.sanitize_file_type(str(att.get("fileType") or ""), name)
+    if ftype_a:
+        out["fileType"] = ftype_a
+    return out
 
 
 def summarize_local_courses_for_catalog(db: dict) -> list:
@@ -956,6 +1377,7 @@ def publish_local_courses_to_catalog(
                 "teamsChannel": str(uc.get("teamsChannel") or "").strip()[:120],
                 "whatsappGroup": str(uc.get("whatsappGroup") or "").strip()[:120],
                 "scheduleSummary": "",
+                "teamsFolders": _normalize_teams_folders(uc.get("teamsFolders")),
                 "published": bool(published),
                 "version": 1,
                 "updatedAt": now_iso,
@@ -969,6 +1391,12 @@ def publish_local_courses_to_catalog(
         elif bool(target.get("published", True)) != bool(published):
             target["published"] = bool(published)
             changed = True
+
+        if uc.get("teamsFolders"):
+            merged_tfs, tfs_ch = _merge_catalog_folder_list(target.get("teamsFolders"), uc.get("teamsFolders"))
+            if tfs_ch:
+                target["teamsFolders"] = merged_tfs
+                changed = True
 
         uc["catalogCourseId"] = target["id"]
         target_lecs = target.setdefault("lectures", [])
@@ -991,33 +1419,73 @@ def publish_local_courses_to_catalog(
                     cf for cf in (_attachment_to_catalog_file(a, now_iso) for a in atts[:12])
                     if cf is not None
                 ]
+                t_f_str, t_f_path = sync_engine.normalize_folder_path(
+                    str(t.get("folder") or ""),
+                    t.get("folderPath") if isinstance(t.get("folderPath"), list) else None,
+                )
+                if t_f_path and t_f_path[0].lower() in ("class materials", "مواد الفئة"):
+                    t_f_path = ["General", *t_f_path][:8]
+                    t_f_str = " / ".join(t_f_path)[:300]
+                t_src = str(t.get("source") or "").strip().lower()
+                if not t_src:
+                    t_src = "teams" if (t_f_path or str(t.get("sourceType") or "").lower() == "teams") else str(t.get("sourceType") or "manual").lower()
+                t_src = sync_engine.normalize_source_id("", t_src)
+                t_mod_at = _clean_ctrl(t.get("modifiedAt"), 80)
+                t_mod_by = _clean_ctrl(t.get("modifiedBy") or t.get("author") or "", 120)
+                first_cf_name = cat_files[0]["name"] if cat_files else ""
+                t_ftype = sync_engine.sanitize_file_type(str(t.get("fileType") or ""), first_cf_name)
+
                 existing_lec = next(
                     (l for l in target_lecs if _norm_text(l.get("title")) == _norm_text(title)),
                     None,
                 )
                 if existing_lec is not None:
-                    lec_files = existing_lec.setdefault("files", [])
-                    seen_f = {f.get("url") or _norm_text(f.get("name")) for f in lec_files}
-                    lec_changed = False
-                    for cf in cat_files:
-                        fkey = cf.get("url") or _norm_text(cf.get("name"))
-                        if fkey not in seen_f:
-                            lec_files.append(cf)
-                            seen_f.add(fkey)
-                            pdfs_added += 1
-                            lec_changed = True
-                            changed = True
+                    merged_f, f_ch, f_add = _merge_file_entries(existing_lec.get("files") or [], cat_files)
+                    lec_changed = f_ch
+                    if f_ch:
+                        existing_lec["files"] = merged_f
+                        pdfs_added += f_add
+                        changed = True
+                    if t_f_path and (not existing_lec.get("folderPath") or len(t_f_path) > len(existing_lec.get("folderPath") or [])):
+                        existing_lec["folder"] = t_f_str
+                        existing_lec["folderPath"] = t_f_path
+                        lec_changed = True
+                        changed = True
+                    if t_src and existing_lec.get("source") != t_src and (not existing_lec.get("source") or t_src == "teams"):
+                        existing_lec["source"] = t_src
+                        lec_changed = True
+                        changed = True
+                    if t_mod_at and not existing_lec.get("modifiedAt"):
+                        existing_lec["modifiedAt"] = t_mod_at
+                        lec_changed = True
+                    if t_mod_by and not existing_lec.get("modifiedBy"):
+                        existing_lec["modifiedBy"] = t_mod_by
+                        lec_changed = True
+                    if t_ftype and not existing_lec.get("fileType"):
+                        existing_lec["fileType"] = t_ftype
+                        lec_changed = True
                     if lec_changed:
                         existing_lec["updatedAt"] = now_iso
                 else:
-                    target_lecs.append({
+                    new_lec = {
                         "id": _safe_id("cat_lec"),
                         "number": len(target_lecs) + 1,
                         "title": title,
                         "notes": str(t.get("notes") or "").strip()[:2000],
                         "files": cat_files,
+                        "source": t_src,
                         "updatedAt": now_iso,
-                    })
+                    }
+                    if t_f_str:
+                        new_lec["folder"] = t_f_str
+                        new_lec["folderPath"] = t_f_path
+                    if t_mod_at:
+                        new_lec["modifiedAt"] = t_mod_at
+                    if t_mod_by:
+                        new_lec["modifiedBy"] = t_mod_by
+                    if t_ftype:
+                        new_lec["fileType"] = t_ftype
+                    target_lecs.append(new_lec)
                     lectures_added += 1
                     pdfs_added += len(cat_files)
                     changed = True
@@ -1079,6 +1547,294 @@ def publish_local_courses_to_catalog(
         "lecturesAdded": lectures_added,
         "pdfsAdded": pdfs_added,
         "scheduleAdded": schedule_added,
+        "catalogVersion": int(catalog.get("version") or 1),
+    }
+
+
+def _normalize_general_rel_parts(rel_path: str) -> list:
+    raw = str(rel_path or "").replace("\\", "/")
+    parts = [p.strip() for p in raw.split("/") if p.strip() and p.strip() != "."]
+    if not parts or any(p == ".." or ":" in p for p in parts):
+        return []
+    if parts[0].lower() in ("__macosx",):
+        return []
+    return parts
+
+
+def _strip_general_wrapper_prefix(folder_parts_list: list) -> str:
+    """Finds a single redundant outer wrapper folder (e.g. 'OneDrive_1_12-25') to strip."""
+    if not folder_parts_list:
+        return ""
+    firsts = {fp[0] for fp in folder_parts_list if fp}
+    if len(firsts) == 1:
+        sole = next(iter(firsts))
+        if sole.lower() not in KNOWN_TEAMS_TOP_FOLDERS and sole.lower() not in ("documents", "shared documents", "المستندات"):
+            return sole
+    return ""
+
+
+def _build_general_folder_path(dir_parts: list, wrapper_prefix: str) -> tuple:
+    segs = list(dir_parts or [])
+    if wrapper_prefix and segs and segs[0] == wrapper_prefix:
+        segs = segs[1:]
+    while segs and segs[0].lower() in ("documents", "shared documents", "المستندات"):
+        segs.pop(0)
+    if not segs:
+        segs = ["General"]
+    elif segs[0].lower() not in ("general", "عامة"):
+        segs = ["General", *segs]
+    segs = [_clean_ctrl(s, 80) for s in segs if _clean_ctrl(s, 80)][:8]
+    if not segs:
+        return "General", ["General"]
+    return " / ".join(segs)[:300], segs
+
+
+def import_general_files_to_catalog(
+    db: dict,
+    course_id_or_name: str,
+    entries: list,
+    files_dir: Path,
+    published: bool = True,
+    extra_folders: list = None,
+) -> dict:
+    """
+    Imports a downloaded Microsoft Teams 'General' folder/ZIP directly into DB['catalog']
+    WITHOUT modifying the Admin's personal Student Mode courses/tasks/enrollments.
+    Deduplicates bytes via SHA-256 into files_dir & db['filesMeta'].
+    """
+    now_iso = _iso_now()
+    files_dir = Path(files_dir)
+    files_dir.mkdir(parents=True, exist_ok=True)
+    catalog = db.setdefault("catalog", default_catalog())
+    cat_courses = catalog.setdefault("courses", [])
+    files_meta = db.setdefault("filesMeta", {})
+    drive_map = (db.get("settings") or {}).get("driveCatalogFileMap") or {}
+
+    target_key = _clean_ctrl(course_id_or_name, 120)
+    if not target_key:
+        return {"ok": False, "error": "يرجى اختيار مادة أو كتابة اسم مادة جديدة."}
+
+    target = next((c for c in cat_courses if isinstance(c, dict) and str(c.get("id") or "") == target_key), None)
+    if target is None:
+        m_code = COURSE_CODE_RE.search(target_key)
+        guess_code = re.sub(r"\s+", "", m_code.group(1)).upper() if m_code else ""
+        target = _match_catalog_course(cat_courses, target_key, guess_code)
+
+    created_course = False
+    if target is None:
+        idx = len(cat_courses)
+        m_code = COURSE_CODE_RE.search(target_key)
+        code = re.sub(r"\s+", "", m_code.group(1)).upper() if m_code else f"CRS{100 + idx}"
+        cid = f"cat_{re.sub(r'[^a-z0-9]+', '', code.lower())}_{secrets.token_hex(2)}" if m_code else _safe_id("cat")
+        target = {
+            "id": cid,
+            "code": code[:24],
+            "name": target_key,
+            "instructor": "",
+            "department": "استيراد مجلد General",
+            "color": COURSE_COLORS[idx % len(COURSE_COLORS)],
+            "icon": COURSE_ICONS[idx % len(COURSE_ICONS)],
+            "teamsChannel": target_key,
+            "whatsappGroup": "",
+            "scheduleSummary": "",
+            "teamsFolders": [],
+            "published": bool(published),
+            "version": 1,
+            "updatedAt": now_iso,
+            "lectures": [],
+            "schedule": [],
+        }
+        cat_courses.append(target)
+        created_course = True
+
+    # Build index of existing files by (sha256, originalName) for dedup
+    sha_index = {}
+    for fid_k, meta_v in files_meta.items():
+        if isinstance(meta_v, dict) and meta_v.get("sha256") and meta_v.get("originalName"):
+            stored = str(meta_v.get("storedFileName") or "").strip()
+            if stored and Path(stored).name == stored and (files_dir / stored).is_file():
+                sha_index[(meta_v["sha256"], meta_v["originalName"])] = fid_k
+
+    # Collect relative parts to detect a redundant single wrapper prefix
+    raw_dir_lists = []
+    for e in (entries or []):
+        if isinstance(e, dict):
+            rp = _normalize_general_rel_parts(e.get("relPath") or "")
+            if len(rp) >= 2:
+                raw_dir_lists.append(rp[:-1])
+    for ef in (extra_folders or []):
+        rp = _normalize_general_rel_parts(ef)
+        if rp:
+            raw_dir_lists.append(rp)
+    wrapper = _strip_general_wrapper_prefix(raw_dir_lists)
+
+    discovered_folders = []
+    for ef in (extra_folders or [])[:200]:
+        rp = _normalize_general_rel_parts(ef)
+        if not rp:
+            continue
+        f_str, f_path = _build_general_folder_path(rp, wrapper)
+        discovered_folders.append({"folder": f_str, "path": f_path, "modifiedAt": "", "modifiedBy": ""})
+
+    files_imported = 0
+    files_deduplicated = 0
+    skipped_unsupported = 0
+    skipped_oversized = 0
+    folders_before = len(_normalize_teams_folders(target.get("teamsFolders")))
+    course_changed = created_course
+    target_lecs = target.setdefault("lectures", [])
+
+    for e in (entries or [])[:GENERAL_IMPORT_MAX_FILES]:
+        if not isinstance(e, dict):
+            continue
+        rp = _normalize_general_rel_parts(e.get("relPath") or "")
+        if not rp:
+            skipped_unsupported += 1
+            continue
+        fname = _clean_ctrl(rp[-1], 160)
+        if not fname or fname.startswith((".", "~$")) or fname.lower() in ("thumbs.db", "desktop.ini"):
+            skipped_unsupported += 1
+            continue
+        ext = Path(fname).suffix.lower()
+        if ext not in GENERAL_IMPORT_ALLOWED_EXTS:
+            skipped_unsupported += 1
+            continue
+        raw_bytes = e.get("fileBytes")
+        if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+            skipped_unsupported += 1
+            continue
+        raw_bytes = bytes(raw_bytes)
+        if len(raw_bytes) > GENERAL_IMPORT_MAX_FILE_BYTES:
+            skipped_oversized += 1
+            continue
+        if ext == ".pdf" and not raw_bytes.startswith(b"%PDF-"):
+            skipped_unsupported += 1
+            continue
+
+        f_str, f_path = _build_general_folder_path(rp[:-1], wrapper)
+        mod_at = _clean_ctrl(e.get("modifiedAt"), 80)
+        mod_by = _clean_ctrl(e.get("modifiedBy"), 120)
+        discovered_folders.append({"folder": f_str, "path": f_path, "modifiedAt": mod_at, "modifiedBy": mod_by})
+
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        existing_fid = sha_index.get((digest, fname))
+        if existing_fid:
+            fid = existing_fid
+            files_deduplicated += 1
+        else:
+            fid = f"f_{secrets.token_hex(10)}"
+            stored = f"{fid}{ext}"
+            (files_dir / stored).write_bytes(raw_bytes)
+            raw_mime_e = str(e.get("mimeType") or "").strip()[:100]
+            valid_mime_e = raw_mime_e if re.fullmatch(r"[A-Za-z0-9.+\-]+/[A-Za-z0-9.+\-]+", raw_mime_e) else ""
+            mime_t = valid_mime_e or mimetypes.guess_type(fname)[0] or "application/octet-stream"
+            files_meta[fid] = {
+                "id": fid,
+                "originalName": fname,
+                "mimeType": mime_t,
+                "sizeBytes": len(raw_bytes),
+                "storedFileName": stored,
+                "sha256": digest,
+                "uploadedAt": now_iso,
+            }
+            sha_index[(digest, fname)] = fid
+
+        drive_url = str(drive_map.get(fid) or "").strip()
+        did = extract_drive_file_id(drive_url) if drive_url else ""
+        file_url = drive_url if did else f"/api/files/{fid}"
+        mime_t = str(files_meta[fid].get("mimeType") or mimetypes.guess_type(fname)[0] or "application/octet-stream")
+        f_entry = {
+            "id": _safe_id("cat_pdf"),
+            "name": fname,
+            "url": file_url,
+            "localFileId": fid,
+            "mimeType": mime_t,
+            "sizeBytes": len(raw_bytes),
+            "addedAt": now_iso,
+            "published": bool(published),
+        }
+        if did:
+            f_entry["driveFileId"] = did
+
+        stem = re.sub(r"\.[A-Za-z0-9]{1,6}$", "", fname)
+        clean_title = re.sub(r"[_\-]+", " ", stem).strip() or fname
+        clean_title = re.sub(r"\s+", " ", clean_title)[:180]
+        f_type = sync_engine.sanitize_file_type("", fname)
+
+        existing_lec = next(
+            (l for l in target_lecs if _norm_text(l.get("title")) == _norm_text(clean_title) and _norm_text(l.get("folder") or "") == _norm_text(f_str)),
+            None,
+        ) or (
+            next(
+                (l for l in target_lecs if _norm_text(l.get("title")) == _norm_text(clean_title) and _norm_text(l.get("folder") or "") in ("", "general")),
+                None,
+            )
+            if _norm_text(f_str) not in ("", "general")
+            else None
+        )
+        if existing_lec is not None:
+            merged_f, f_ch, _ = _merge_file_entries(existing_lec.get("files") or [], [f_entry])
+            if f_ch:
+                existing_lec["files"] = merged_f
+                files_imported += 1
+                course_changed = True
+            if f_path and (not existing_lec.get("folderPath") or len(f_path) > len(existing_lec.get("folderPath") or [])):
+                if existing_lec.get("folder") != f_str or existing_lec.get("folderPath") != f_path:
+                    existing_lec["folder"] = f_str
+                    existing_lec["folderPath"] = f_path
+                    course_changed = True
+            if existing_lec.get("source") != "teams":
+                existing_lec["source"] = "teams"
+                course_changed = True
+            if mod_at and not existing_lec.get("modifiedAt"):
+                existing_lec["modifiedAt"] = mod_at
+            if mod_by and not existing_lec.get("modifiedBy"):
+                existing_lec["modifiedBy"] = mod_by
+            if f_type and not existing_lec.get("fileType"):
+                existing_lec["fileType"] = f_type
+            existing_lec["updatedAt"] = now_iso
+        else:
+            target_lecs.append({
+                "id": _safe_id("cat_lec"),
+                "number": len(target_lecs) + 1,
+                "title": clean_title,
+                "notes": f"مجلد Teams (General): {f_str}",
+                "source": "teams",
+                "folder": f_str,
+                "folderPath": f_path,
+                "modifiedAt": mod_at,
+                "modifiedBy": mod_by,
+                "fileType": f_type,
+                "files": [f_entry],
+                "published": bool(published),
+                "updatedAt": now_iso,
+            })
+            files_imported += 1
+            course_changed = True
+
+    merged_tfs, tfs_ch = _merge_catalog_folder_list(target.get("teamsFolders"), discovered_folders)
+    target["teamsFolders"] = merged_tfs
+    if tfs_ch:
+        course_changed = True
+    folders_added = max(0, len(merged_tfs) - folders_before)
+
+    if course_changed:
+        if not created_course:
+            target["version"] = int(target.get("version") or 1) + 1
+        target["updatedAt"] = now_iso
+        catalog["version"] = int(catalog.get("version") or 1) + 1
+        catalog["updatedAt"] = now_iso
+
+    return {
+        "ok": True,
+        "courseId": target["id"],
+        "courseName": target["name"],
+        "createdCourse": created_course,
+        "foldersAdded": folders_added,
+        "filesImported": files_imported,
+        "filesDeduplicated": files_deduplicated,
+        "skippedUnsupported": skipped_unsupported,
+        "skippedOversized": skipped_oversized,
         "catalogVersion": int(catalog.get("version") or 1),
     }
 

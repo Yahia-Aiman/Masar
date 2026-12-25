@@ -590,6 +590,57 @@
       raw.settings = (raw.settings && typeof raw.settings === 'object') ? raw.settings : {};
       raw.settings.updatedAt = now;
 
+      const normFileKey = (nm) => String(nm || '').trim().toLowerCase().replace(/[\s_\-]+/g, '');
+      const isDriveHost = (u) => {
+        try {
+          const h = new URL(String(u || '').trim()).hostname.toLowerCase();
+          return h === 'drive.google.com' || h === 'docs.google.com';
+        } catch { return false; }
+      };
+      const urlRank = (u) => {
+        const s = String(u || '').trim();
+        if (!s) return 0;
+        if (isDriveHost(s)) return 4;
+        try {
+          const h = new URL(s).hostname.toLowerCase();
+          if (h === 'sharepoint.com' || h.endsWith('.sharepoint.com') || h === 'onedrive.live.com' || h.endsWith('.onedrive.live.com')) return 3;
+        } catch {}
+        if (/^https?:\/\//i.test(s)) return 2;
+        if (/^\/api\/files\//.test(s)) return 1;
+        return 0;
+      };
+      const mergeTeamsFolders = (exFolders, inFolders) => {
+        const out = [];
+        const byKey = new Map();
+        const pushOne = (tf) => {
+          if (!tf || typeof tf !== 'object') return;
+          const rawPath = Array.isArray(tf.path) ? tf.path : (Array.isArray(tf.folderPath) ? tf.folderPath : String(tf.folder || '').split(/[/\\]+/));
+          let segs = rawPath.map((s) => String(s || '').trim()).filter((s) => s && s !== '.' && s !== '..');
+          while (segs.length && /^(documents|shared documents|المستندات)$/i.test(segs[0])) segs.shift();
+          if (segs.length && /^(class materials|مواد الفئة)$/i.test(segs[0])) segs = ['General', ...segs];
+          segs = segs.slice(0, 8);
+          if (!segs.length) return;
+          const key = segs.join('/').toLowerCase();
+          if (byKey.has(key)) {
+            const prev = byKey.get(key);
+            if (!prev.modifiedAt && tf.modifiedAt) prev.modifiedAt = String(tf.modifiedAt).slice(0, 80);
+            if (!prev.modifiedBy && tf.modifiedBy) prev.modifiedBy = String(tf.modifiedBy).slice(0, 120);
+            return;
+          }
+          const rec = {
+            folder: segs.join(' / ').slice(0, 300),
+            path: segs,
+            modifiedAt: String(tf.modifiedAt || '').slice(0, 80),
+            modifiedBy: String(tf.modifiedBy || '').slice(0, 120),
+          };
+          byKey.set(key, rec);
+          out.push(rec);
+        };
+        (Array.isArray(exFolders) ? exFolders : []).forEach(pushOne);
+        (Array.isArray(inFolders) ? inFolders : []).forEach(pushOne);
+        return out.slice(0, 200);
+      };
+
       for (const cat of courses) {
         if (!enrolledSet.has(cat.id)) continue;
         let crs = raw.courses.find(
@@ -608,6 +659,7 @@
             icon: cat.icon || 'code',
             teamsChannel: cat.teamsChannel || '',
             whatsappGroup: cat.whatsappGroup || '',
+            teamsFolders: mergeTeamsFolders([], cat.teamsFolders),
             catalogCourseId: cat.id,
             catalogVersion: cat.version || 1,
             createdAt: now,
@@ -618,27 +670,75 @@
         } else {
           crs.catalogCourseId = cat.id;
           crs.catalogVersion = cat.version || 1;
+          if (Array.isArray(cat.teamsFolders) && cat.teamsFolders.length) {
+            crs.teamsFolders = mergeTeamsFolders(crs.teamsFolders, cat.teamsFolders);
+          }
           crs.updatedAt = now;
         }
         if (crs.id) delete raw.deletedIds[crs.id];
 
         for (const lec of cat.lectures || []) {
-          const atts = (lec.files || []).map((f) => ({
-            id: f.id,
-            name: f.name,
-            originalUrl: f.url,
-            mimeType: f.mimeType || 'application/pdf',
-            sizeBytes: f.sizeBytes || 0,
-          }));
+          const lecFolderPath = Array.isArray(lec.folderPath) && lec.folderPath.length
+            ? lec.folderPath.slice(0, 8)
+            : (typeof lec.folder === 'string' && lec.folder.trim()
+              ? lec.folder.split(/[/\\]+/).map((s) => s.trim()).filter(Boolean).slice(0, 8)
+              : []);
+          let normFp = lecFolderPath.slice();
+          while (normFp.length && /^(documents|shared documents|المستندات)$/i.test(normFp[0])) normFp.shift();
+          if (normFp.length && /^(class materials|مواد الفئة)$/i.test(normFp[0])) normFp = ['General', ...normFp].slice(0, 8);
+          const lecFolder = normFp.length ? normFp.join(' / ').slice(0, 300) : String(lec.folder || '').trim();
+          const hasTeamsTree = Boolean(lecFolder || normFp.length || (Array.isArray(cat.teamsFolders) && cat.teamsFolders.length));
+          const lecSource = String(lec.source || (hasTeamsTree ? 'teams' : 'manual')).trim().toLowerCase();
+          const lecSourceType = lecSource === 'teams' ? 'teams' : 'catalog';
+          const lecModAt = String(lec.modifiedAt || '').trim();
+          const lecModBy = String(lec.modifiedBy || cat.instructor || '').trim();
+          const lecFileType = String(lec.fileType || '').trim();
+          const atts = (lec.files || []).map((f) => {
+            const ao = {
+              id: f.id,
+              name: f.name,
+              originalUrl: f.url || '',
+              mimeType: f.mimeType || 'application/pdf',
+              sizeBytes: f.sizeBytes || 0,
+            };
+            if (f.driveFileId) ao.driveFileId = String(f.driveFileId);
+            if (f.pendingDriveUpload && !f.driveFileId) ao.pendingDriveUpload = true;
+            return ao;
+          });
+          const srcName = (lecSource === 'teams' && lecFolder)
+            ? `${cat.name} · Shared/${lecFolder}`
+            : `كتالوج ${cat.code || cat.name}`;
           const ex = raw.tasks.find((t) => t.catalogItemId === lec.id);
           if (ex) {
             if (ex.id) delete raw.deletedIds[ex.id];
             ex.title = lec.title;
             if (lec.notes && !ex.notes) ex.notes = lec.notes;
-            const urls = new Set((ex.attachments || []).map((a) => a.originalUrl || a.name));
-            ex.attachments = ex.attachments || [];
+            if (lecSource && (!ex.source || lecSource === 'teams')) ex.source = lecSource;
+            if (lecSource === 'teams' && ex.sourceType === 'catalog') ex.sourceType = 'teams';
+            if (normFp.length && (!Array.isArray(ex.folderPath) || normFp.length >= ex.folderPath.length || String(ex.folder || '').toLowerCase() === 'general')) {
+              ex.folder = lecFolder;
+              ex.folderPath = normFp;
+            }
+            if (lecModAt) ex.modifiedAt = lecModAt;
+            if (lecModBy && !ex.modifiedBy) ex.modifiedBy = lecModBy;
+            if (lecFileType && !ex.fileType) ex.fileType = lecFileType;
+            ex.attachments = Array.isArray(ex.attachments) ? ex.attachments : [];
+            const byName = new Map();
+            ex.attachments.forEach((a, idx) => {
+              const k = normFileKey(a && a.name);
+              if (k) byName.set(k, idx);
+            });
             for (const a of atts) {
-              if (!urls.has(a.originalUrl || a.name)) ex.attachments.push(a);
+              const k = normFileKey(a.name);
+              if (k && byName.has(k)) {
+                const prev = ex.attachments[byName.get(k)];
+                if (urlRank(a.originalUrl) > urlRank(prev.originalUrl)) prev.originalUrl = a.originalUrl;
+                if (a.driveFileId && !prev.driveFileId) prev.driveFileId = a.driveFileId;
+                if (isDriveHost(prev.originalUrl || '')) delete prev.pendingDriveUpload;
+              } else {
+                ex.attachments.push(a);
+                if (k) byName.set(k, ex.attachments.length - 1);
+              }
             }
             ex.updatedAt = now;
           } else {
@@ -649,7 +749,7 @@
               semesterId: crs.semesterId || semId,
               courseId: crs.id,
               title: lec.title,
-              author: cat.instructor || 'كتالوج مسار',
+              author: lecModBy || cat.instructor || 'كتالوج مسار',
               type: 'material',
               status: 'todo',
               priority: 'low',
@@ -659,13 +759,19 @@
               reviewed: false,
               notes: lec.notes || '',
               originalMessage: '',
-              sourceType: 'catalog',
-              sourceName: `كتالوج ${cat.code || cat.name}`,
+              source: lecSource,
+              sourceType: lecSourceType,
+              sourceName: srcName,
+              folder: lecFolder,
+              folderPath: normFp,
+              modifiedAt: lecModAt,
+              modifiedBy: lecModBy,
+              fileType: lecFileType,
               whatsappGroup: cat.whatsappGroup || '',
               externalMessageId: `catalog:${lec.id}`,
               catalogCourseId: cat.id,
               catalogItemId: lec.id,
-              sources: [{ sourceType: 'catalog', sourceName: `كتالوج ${cat.code || cat.name}`, capturedAt: now }],
+              sources: [{ sourceType: lecSourceType, sourceName: srcName, capturedAt: now }],
               requirements: [],
               attachments: atts,
               studyBlocks: [],
@@ -2520,10 +2626,33 @@
     }
   }
 
+  function syncEnrolledFromCatalog() {
+    if (!isMobileApp()) return { added: 0, removedCourses: 0, removedItems: 0 };
+    try {
+      const raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null');
+      if (!raw || typeof raw !== 'object') return { added: 0, removedCourses: 0, removedItems: 0 };
+      const courses = (raw.catalog && Array.isArray(raw.catalog.courses)) ? raw.catalog.courses : (state.catalog.courses || []);
+      const enrolled = Array.isArray(raw.enrolledCourseIds) ? raw.enrolledCourseIds : Array.from(state.enrolledIds);
+      if (!courses.length || !enrolled.length) return { added: 0, removedCourses: 0, removedItems: 0 };
+      const res = mergeCatalogIntoMobileLocalStorage(courses, enrolled);
+      state.catalog = {
+        version: Number(raw.catalog?.version || state.catalog.version || 1),
+        updatedAt: raw.catalog?.updatedAt || state.catalog.updatedAt || '',
+        courses,
+      };
+      state.enrolledIds = new Set(enrolled);
+      try { window.dispatchEvent(new CustomEvent('masar:catalog-updated', { detail: res })); } catch {}
+      return res;
+    } catch {
+      return { added: 0, removedCourses: 0, removedItems: 0 };
+    }
+  }
+
   window.MasarCatalog = {
     open: openCatalogDialog,
     syncNow: () => runAutoDeltaSync(false),
     loadCatalog,
+    syncEnrolledFromCatalog,
   };
 
   if (document.readyState === 'loading') {

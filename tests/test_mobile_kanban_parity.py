@@ -24,7 +24,7 @@ class TestMobileKanbanParity(unittest.TestCase):
     def test_mobile_js_has_dashboard_timeline_kanban_and_handlers(self):
         js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
         self.assertIn("const APP_VERSION = '4.0.0';", js)
-        self.assertIn("const APP_BUILD = '2026.12.25.25';", js)
+        self.assertIn("const APP_BUILD = '2026.12.25.26';", js)
 
         for sym in (
             "isInProgress",
@@ -103,11 +103,11 @@ class TestMobileKanbanParity(unittest.TestCase):
 
     def test_sw_cache_v17_and_version_json_synced(self):
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("const CACHE_NAME = 'masar-pwa-v25';", sw)
+        self.assertIn("const CACHE_NAME = 'masar-pwa-v26';", sw)
 
         ver_json = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_json.get("version"), "4.0.0")
-        self.assertEqual(ver_json.get("build"), "2026.12.25.25")
+        self.assertEqual(ver_json.get("build"), "2026.12.25.26")
         self.assertEqual(ver_json, fhd.LOCAL_VERSION_INFO)
 
 

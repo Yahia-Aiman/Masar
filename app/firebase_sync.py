@@ -851,10 +851,18 @@ def build_public_catalog_snapshot(db: dict) -> dict:
             if not isinstance(lec, dict) or lec.get("published") is False:
                 continue
             cl = dict(lec)
-            cl["files"] = [
-                f for f in (lec.get("files") or [])
-                if isinstance(f, dict) and f.get("published") is not False
-            ]
+            clean_files = []
+            for f in (lec.get("files") or []):
+                if not isinstance(f, dict) or f.get("published") is False:
+                    continue
+                cf = dict(f)
+                cf.pop("localFileId", None)
+                cf_url = str(cf.get("url") or "").strip()
+                if cf_url.startswith("/api/files/"):
+                    cf["url"] = ""
+                    cf["pendingDriveUpload"] = True
+                clean_files.append(cf)
+            cl["files"] = clean_files
             clean_lecs.append(cl)
         clean_c["lectures"] = clean_lecs
         clean_c["schedule"] = [
@@ -957,7 +965,17 @@ def build_per_student_grade_payloads(db: dict, target_student_ids=None) -> dict:
     NEVER includes any other student's ID, name, score, or raw sheet data.
     """
     grade_sheets = (db or {}).get("gradeSheets") or []
-    courses = (db or {}).get("courses") or []
+    combined_courses = []
+    seen_cids = set()
+    for src_list in ((db or {}).get("courses") or [], (((db or {}).get("catalog") or {}).get("courses") or [])):
+        for c in src_list:
+            if not isinstance(c, dict):
+                continue
+            cid = str(c.get("id") or "").strip()
+            if cid and cid not in seen_cids:
+                seen_cids.add(cid)
+                combined_courses.append(c)
+    courses = combined_courses
     if target_student_ids is not None:
         raw_ids = target_student_ids
     else:
