@@ -2147,8 +2147,19 @@ function plannerToolsDialog() {
 function profileMenuDialog() {
   const sem = activeSemester();
   const display = String(currentUser?.displayName || '').trim();
+  const email = String(currentUser?.email || '').trim();
+  const statusTxt = currentUser
+    ? ('متصل بحساب Google ✓' + (email ? (' (' + esc(email) + ')') : ''))
+    : 'غير مسجل الدخول بحساب Google (العمل على هذا الجهاز)';
   const html = '<div class="stack">' +
-    '<p class="sub">' + esc(sem?.name || 'الفصل الدراسي الحالي') + ' · ' + (currentUser ? 'متصل بالسحابة ✓' : 'العمل على هذا الجهاز') + '</p>' +
+    '<p class="sub">' + esc(sem?.name || 'الفصل الدراسي الحالي') + ' · ' + statusTxt + '</p>' +
+    (currentUser
+      ? '<button type="button" class="soft" data-act="syncNow">' + icon('sync', '', 18) + 'مزامنة الآن</button>' +
+        '<button type="button" class="outline" data-act="googleLogin">' + icon('bolt', '', 18) + 'تغيير حساب Google</button>'
+      : '<button type="button" class="primary" data-act="' + (fbConfig ? 'googleLogin' : 'cloudSync') + '">' + icon('bolt', '', 18) + 'تسجيل الدخول بحساب Google</button>') +
+    '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 18) + 'كتالوج المواد (اختيار موادي ومواعيدي)</button>' +
+    '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 18) + 'لوحة الإدارة المتكاملة (Admin Studio)</button>' +
+    '<div class="sep"></div>' +
     '<button type="button" class="outline" data-act="courses">' + icon('books', '', 18) + 'إدارة المواد الدراسية</button>' +
     '<button type="button" class="outline" data-act="overviewStats">' + icon('chart', '', 18) + 'إحصائيات الفصل</button>' +
     '<button type="button" class="outline" data-act="cloudSync">' + icon('sync', '', 18) + 'حالة المزامنة السحابية</button>' +
@@ -3267,6 +3278,8 @@ async function action(a, v) {
     case 'restoreUiPrefs': saveUiPrefs(defaultUiPrefs()); render(); appearanceDrawer(); break;
     case 'plannerTools': plannerToolsDialog(); break;
     case 'profileMenu': profileMenuDialog(); break;
+    case 'openCatalogPicker': close(); window.MasarCatalog?.open?.('picker'); break;
+    case 'openAdminStudio': close(); window.MasarAdminStudio?.open?.(); break;
     case 'overviewStats': overviewStatsDialog(); break;
     case 'study':
       if (screen !== 'study') { studyState.returnScreen = screen; studyState.returnScroll = window.scrollY || 0; }

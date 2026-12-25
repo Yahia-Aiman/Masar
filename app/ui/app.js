@@ -1280,7 +1280,19 @@ function renderPlannerHome() {
     miniTimerBtn;
 
   const gridCls = !hasSide ? 'grid single' : (uiPrefs.flip ? 'grid flip' : 'grid');
+  const isCloudConn = Boolean(dbState.settings?.cloudConnected);
+  const hasFbCfg = Boolean(dbState.settings?.firebaseConfig?.projectId);
+  const quickStartBar = !isCloudConn
+    ? '<section class="panel" style="margin-bottom:14px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
+      '<span class="sub" style="margin:0">سجّل الدخول بحساب Google لمزامنة جدولك وموادك، أو اختر موادك من الكتالوج.</span>' +
+      '<div class="row" style="gap:8px;flex-wrap:wrap">' +
+      '<button type="button" class="primary" data-act="' + (hasFbCfg ? 'cloudGoogleLogin' : 'cloudSync') + '">' + icon('bolt', '', 16) + '<span>تسجيل الدخول بحساب Google</span></button>' +
+      '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 16) + '<span>اختيار موادي من الكتالوج</span></button>' +
+      '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 16) + '<span>لوحة الإدارة</span></button>' +
+      '</div></section>'
+    : '';
   return renderWelcomeRow(greet, C.formatArabicDate(today(), true), actionsHtml) +
+    quickStartBar +
     '<div class="' + gridCls + '">' + renderPlanner() + (hasSide ? '<aside class="stack">' + widgets.join('') + '</aside>' : '') + '</div>';
 }
 
@@ -1451,9 +1463,21 @@ function plannerToolsDialog() {
 function profileMenuDialog() {
   const sem = activeSemester();
   const connected = Boolean(dbState.settings?.cloudConnected);
+  const fbEmail = String(dbState.settings?.firebaseEmail || '').trim();
+  const hasFbCfg = Boolean(dbState.settings?.firebaseConfig?.projectId);
   const display = String(dbState.settings?.displayName || '').trim();
+  const statusTxt = connected
+    ? ('متصل بحساب Google ✓' + (fbEmail ? (' (' + esc(fbEmail) + ')') : ''))
+    : 'غير مسجل الدخول بحساب Google (العمل على هذا الجهاز)';
   const html = '<div class="stack">' +
-    '<p class="sub">' + esc(sem?.name || 'الفصل الدراسي الحالي') + ' · ' + (connected ? 'متصل بالسحابة ✓' : 'العمل على هذا الجهاز') + '</p>' +
+    '<p class="sub">' + esc(sem?.name || 'الفصل الدراسي الحالي') + ' · ' + statusTxt + '</p>' +
+    (connected
+      ? '<button type="button" class="soft" data-act="cloudSyncNow">' + icon('sync', '', 18) + 'مزامنة السحابة الآن</button>' +
+        '<button type="button" class="outline" data-act="cloudGoogleLogin">' + icon('bolt', '', 18) + 'تغيير حساب Google</button>'
+      : '<button type="button" class="primary" data-act="' + (hasFbCfg ? 'cloudGoogleLogin' : 'cloudSync') + '">' + icon('bolt', '', 18) + 'تسجيل الدخول بحساب Google</button>') +
+    '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 18) + 'كتالوج المواد (اختيار موادي ومواعيدي)</button>' +
+    '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 18) + 'لوحة الإدارة المتكاملة (Admin Studio)</button>' +
+    '<div class="sep"></div>' +
     '<button type="button" class="outline" data-act="semesters">' + icon('cal', '', 18) + 'تبديل وإدارة الفصول</button>' +
     '<button type="button" class="outline" data-act="courses">' + icon('books', '', 18) + 'إدارة المواد الدراسية</button>' +
     '<button type="button" class="outline" data-act="overviewStats">' + icon('chart', '', 18) + 'إحصائيات الفصل</button>' +
@@ -4032,6 +4056,14 @@ async function action(a, v) {
     case 'profileMenu':
       profileMenuDialog();
       break;
+    case 'openCatalogPicker':
+      close();
+      window.MasarCatalog?.open?.('picker');
+      break;
+    case 'openAdminStudio':
+      close();
+      window.MasarAdminStudio?.open?.();
+      break;
     case 'overviewStats':
       overviewStatsDialog();
       break;
@@ -4670,6 +4702,7 @@ async function action(a, v) {
             cloudLoginIv = null;
             if (accountChanged) {
               if (popup === 'cloud') cloudSyncDialog();
+              if (popup === 'profile') profileMenuDialog();
               if (popup === 'onboarding') onboardingDialog();
               if (popup === 'setting' && settingsTab === 'account') settingsDialog();
               render();
