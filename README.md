@@ -6,15 +6,15 @@
 
 **Offline-First Arabic Study Planner, Academic Sync Hub & WhatsApp Group Chat Mirror**
 
-[![Release](https://img.shields.io/badge/release-v1.0.0-7751ce?style=flat-square)](https://github.com/Yahia-Aiman/Masar/releases)
-[![App Version](https://img.shields.io/badge/app-v4.0.0-00a884?style=flat-square)](mobile/version.json)
+[![Release](https://img.shields.io/badge/release-v4.5.3-7751ce?style=flat-square)](https://github.com/Yahia-Aiman/Masar/releases)
+[![App Version](https://img.shields.io/badge/app-v4.0.0%20(PWA%20v23)-00a884?style=flat-square)](mobile/version.json)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20(stdlib%20core)-3776AB?style=flat-square&logo=python&logoColor=white)](app/masar_server.py)
 [![Frontend](https://img.shields.io/badge/Frontend-Vanilla%20JS%20%7C%20PWA-F7DF1E?style=flat-square&logo=javascript&logoColor=111)](mobile/index.html)
-[![Extension](https://img.shields.io/badge/Extension-Manifest%20V3-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](extension/manifest.json)
-[![Tests](https://img.shields.io/badge/tests-139%20passing-16a34a?style=flat-square)](tests/)
+[![Extension](https://img.shields.io/badge/Extension-v4.5.3%20(MV3)-4285F4?style=flat-square&logo=googlechrome&logoColor=white)](extension/manifest.json)
+[![Tests](https://img.shields.io/badge/tests-183%20passing-16a34a?style=flat-square)](tests/)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
-Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored WhatsApp study groups into one fast, privacy-first RTL Arabic workspace across **Desktop**, **Chrome/Edge Extension**, and **Installable Mobile PWA**. Its core Python backend uses **zero required third-party dependencies**, keeps all data locally in JSON, and optionally syncs end-to-end with your own Firebase project.
+Masar unifies university deadlines, exams, Microsoft Teams/SharePoint lectures & `Class Materials`, privacy-first personal grades, a central course catalog, local PDFs/OCR, and monitored WhatsApp study groups into one fast, RTL Arabic workspace across **Desktop**, **Chrome/Edge/Brave Extension (`v4.5.3`)**, and **Installable Mobile PWA (`v23`)**. Its core Python backend uses **zero required third-party dependencies**, keeps all data locally in JSON, and optionally syncs end-to-end with your own Firebase project.
 
 </div>
 
@@ -51,11 +51,29 @@ Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored
 - **Study Mode (`وضع المذاكرة`):** Real document/media viewer (PDF, images, `.mp4`/`.webm`, external Drive/SharePoint embeds), dim toggle, 61-tick SVG focus timer, and per-document debounced autosaved **`studyNotes`** (conflict-safe local JSON + cloud sync).
 - **Bundled local fonts:** **Noto Sans Arabic** (`ar.ttf` / `arb.ttf`) and **Inter** (`en.ttf` / `enb.ttf`) with RTL containment, strict CSP (`media-src 'self' blob:`), zero inline `on*=` handlers, and temporary `/?legacy=1` fallback.
 
-### Chrome / Edge Auto-Sync Extension (Manifest V3)
-- Generated cleanly by `app/extension_builder.py` into `extension/`.
-- **Microsoft Teams & SharePoint (`teams-net-hook.js`, `teams-content.js`):** Read-only capture of channel posts, Assignments (due dates, status, attachments), Calendar events, and Shared/SharePoint course files.
-- **WhatsApp Web (`whatsapp-blob-hook.js`, `whatsapp-content.js`):** Safe watcher scoped to user-selected college groups and `#main header`, capturing full `chatMessages` (sender, direction, read-receipt status, quoted reply, timestamps), images, and PDFs.
-- **Inline `+ مسار` clippers, right-click Context Clipper, and background PDF download queue** with live badge counter and sync log.
+### Authentic Microsoft Teams File Explorer & Source Separation (`مكتبة المحاضرات`)
+- **Extensible source tabs:** Cleanly separates lectures by origin (**Microsoft Teams**, **WhatsApp**, and **All / Other** — structured with a `source` field ready for Outlook).
+- **1:1 Teams dark-theme replica:** Mirrors Teams' `Documents > General > Class Materials` hierarchy with a course selector sidebar, clickable breadcrumbs, quick file-type filter pills (`All Documents`, PDF, PowerPoint, Word, Excel, Videos), empty-folder preservation (`teamsFolders`), and quick actions (Preview PDF, Download, Study Progress checkmark).
+- **True mobile-responsive layout:** Replaces the desktop sidebar and wide table on viewports `< 768px` with a compact course selector, horizontally scrollable breadcrumbs, and stacked 44px touch-friendly cards with zero horizontal overflow.
+
+### Privacy-First Personal Grades Tracker (`الدرجات`)
+- **Admin Upload & Smart Parser (`app/grades_engine.py`):** Upload course grade sheets as **PDF, Excel (`.xlsx`), or CSV** (supporting both Arabic and English student tables), auto-detect/edit assessment metadata & max scores, inspect parsed rows in a **verification preview table** before publishing, and highlight failed rows.
+- **In-Place Edit (`تعديل`) for Published Sheets:** Edit sheet metadata (course name, assessment title, max score), search/filter by Student ID to adjust or add/remove individual scores inline, or upload a corrected replacement file without deleting and recreating the sheet.
+- **Lazy Student Onboarding & Strict Isolation:** Students aren't forced for their University ID at login — they enter **Full Name + University ID** the first time they open `الدرجات`. Raw full-class sheets are **never** exposed to students; the API returns only grades matching the authenticated student's ID, showing per-course running totals, percentages, progress bars, and offline PWA caching.
+
+### Central Course Catalog & Offline IndexedDB Library (`app/catalog_engine.py`)
+- **Shared Delta-Synced Catalog:** Admins can publish selected courses/materials to a central catalog (protected by `scrypt`-hashed admin passcode), choose which courses appear personally (`عندي`), publicly for classmates (`لأصحابي`), or as DB drafts — with one-click publishing from local courses or directly from the extension.
+- **Offline PDF Vault:** Students save published PDFs locally inside browser **IndexedDB** for instant offline study without re-downloading.
+
+### Chrome / Edge / Brave Auto-Sync Extension `v4.5.3` (Manifest V3)
+- Generated byte-identically by `app/extension_builder.py` into `extension/`.
+- **Direct Same-Origin SharePoint Tenant Site Resolver:** Discovers all enrolled course sites on the university SharePoint domain via `/_api/search/query`, bypassing Teams' slow/stale embedded iframes and empty `-my.sharepoint.com` shells with safe same-origin, path-confined REST crawling (`Shared Documents` + **`Class Materials`** + all nested subfolders up to depth 8).
+- **Reliable Teams Automation (`teams-net-hook.js`, `teams-scanners.js`, `teams-content.js`):** Proper `Shared ∨` tab clicking (avoiding the dropdown chevron in LTR and RTL), automatic passive REST-only deep crawl when opening `Shared` manually, merged attachment filename splitting (`The message has N attachments`), human-paced delays (`concurrency = 1`), and a persisted **`401`/`429` circuit breaker**.
+- **WhatsApp Web Mirror (`whatsapp-blob-hook.js`, `whatsapp-content.js`):** Safe watcher scoped to user-selected college groups and `#main header`, capturing full `chatMessages` (sender, direction, read-receipt status, quoted reply, timestamps), images, and PDFs with one-click group mirror & catalog publish.
+- **Resilience & Tooling:** Built-in 1-click diagnostics report (no secrets), background-job completion notifications, settings backup/restore (token-free), `storage.session` preview persistence, inline `+ مسار` clippers, right-click Context Clipper, and background PDF download queue.
+
+### OneDrive Local Folder Auto-Watcher (`app/onedrive_watcher.py`)
+- Optionally watches synced local OneDrive/SharePoint course folders and automatically imports newly added PDFs into Masar's library without browser scraping.
 
 ### Local PDF Library & Auto-Reader
 - Implemented in `app/pdf_library.py` and `app/pdf_schedule_parser.py`.
@@ -68,9 +86,11 @@ Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored
 - Extracts dates, times, requirements, URLs, and course matches from screenshots/photos, with smart immutable merge into existing tasks (tracking deadline changes without duplicating notes).
 - **Multi-row exam timetable batch extraction** (e.g., Ibn Al-Haytham student portal screenshots): extracts date, start/end time, hall/room code, and **seat number** (`location`, `seatNumber`) and merges all exams in one batch idempotently.
 
-### Mobile PWA & Bidirectional Firebase Sync
+### Mobile PWA (`masar-pwa-v23`) & Bidirectional Firebase Sync
 - Installable Android/iOS Progressive Web App in `mobile/` with offline **Service Worker** (`mobile/sw.js`) and `periodicsync` local deadline notifications.
-- Zero-dependency Python REST client (`app/firebase_sync.py`) for bidirectional Firestore sync with per-item timestamps, deletion tombstones, small-file mirroring, and a **strict 220 KB compaction budget** for `whatsappChats` to stay safely under Firestore's 1 MiB document limit.
+- **Force-Refresh Sync:** Mobile refresh button uses `getDocFromServer` to bypass stale caches, shows a live spinner with explicit Arabic success/error toasts, and immediately updates offline state (including newly edited grades).
+- **Responsive Mobile Views:** Redesigned **Finals Countdown** and **Lectures Explorer** tuned for `360px–430px` screens with zero horizontal scrolling.
+- Zero-dependency Python REST client (`app/firebase_sync.py`) for bidirectional Firestore sync with per-item timestamps, deletion tombstones, union merge of `teamsFolders`, small-file mirroring, and a **strict 220 KB compaction budget** for `whatsappChats` to stay safely under Firestore's 1 MiB document limit.
 - Zero-CLI **Firebase Hosting REST deployer** (`app/firebase_hosting_deploy.py`) with live `version.json` comparison and strict `ALLOWED_DEPLOY_FILES` allowlist.
 - Isolated per-user security rules in `mobile/firestore.rules`.
 
@@ -95,7 +115,7 @@ Masar unifies university deadlines, exams, lectures, grades, PDFs, and monitored
 | **Cloud Sync & Hosting** | Firebase Auth + Cloud Firestore REST API (`app/firebase_sync.py`) + Firebase Hosting REST API v1beta1 (`app/firebase_hosting_deploy.py`) |
 | **OCR & PDF Parsing** | Browser-side Tesseract.js v5 (`ara+eng`) + optional Python `PyMuPDF` (`pymupdf`) / `pypdf` |
 | **Windows Launcher** | Native C# WinForms System Tray launcher (`app/MasarLauncher.cs`) |
-| **Testing** | Python `unittest` (139 tests) + Node.js syntax/VM checks (`node --check`) |
+| **Testing** | Python `unittest` (183 tests) + Node.js syntax/VM checks (`node --check`) |
 
 ```mermaid
 flowchart LR
@@ -114,9 +134,12 @@ Masar/
 ├── app/
 │   ├── masar_server.py            # Main local HTTP server, REST API & background workers
 │   ├── sync_engine.py             # AR/EN academic parser, dedup & task merge engine
+│   ├── catalog_engine.py          # Central course catalog, delta sync & scrypt admin auth
+│   ├── grades_engine.py           # Privacy-first personal grades PDF/XLSX/CSV parser & editor
+│   ├── onedrive_watcher.py        # Local OneDrive/SharePoint folder auto-watcher
 │   ├── pdf_library.py             # Local PDF vault, SHA-256 dedup, text index & auto-reader
 │   ├── pdf_schedule_parser.py     # Exam timetable extraction from PDFs
-│   ├── extension_builder.py       # Generates the Manifest V3 Chrome/Edge extension
+│   ├── extension_builder.py       # Generates the Manifest V3 Chrome/Edge/Brave extension (v4.5.3)
 │   ├── firebase_sync.py           # Zero-dependency Firestore bidirectional sync
 │   ├── firebase_hosting_deploy.py # Zero-CLI Firebase Hosting REST deployer
 │   ├── release_builder.py         # Sanitized Windows ZIP & Ubuntu tar.gz packager
@@ -124,9 +147,9 @@ Masar/
 │   ├── assets/                    # App icons (masar.png, masar.ico)
 │   └── ui/                        # Desktop web UI (app.js, masar-ui-core.js, masar-redesign.css, whatsapp-chat, image-ocr, fonts, legacy fallback)
 ├── docs/                          # Feature parity matrix & screenshots
-├── extension/                     # Generated Chrome/Edge MV3 unpacked extension
-├── mobile/                        # Installable Mobile PWA + firebase.json + firestore.rules + sw.js
-└── tests/                         # 139 unittest suites (security, sync, OCR, redesign parity, WhatsApp chat, etc.)
+├── extension/                     # Generated Chrome/Edge/Brave MV3 unpacked extension (v4.5.3)
+├── mobile/                        # Installable Mobile PWA (v23) + firebase.json + firestore.rules + sw.js
+└── tests/                         # 183 unittest suites (security, sync, OCR, grades, catalog, Teams explorer, WhatsApp chat, etc.)
 ```
 
 > **Note:** Local user data and credentials (`data/`, `mobile/firebase-config.js`, `extension/masar-config.json`, `app/cloud_defaults.json`, `.ecc/`) and built binaries (`*.exe`, `*.zip`, `*.tar.gz`) are intentionally excluded via `.gitignore`.
