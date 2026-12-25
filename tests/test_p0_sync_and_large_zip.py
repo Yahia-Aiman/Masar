@@ -142,11 +142,35 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
         self.assertNotIn("localFileId", files[1])
         self.assertEqual(files[1]["url"], "")
 
-    def test_pwa_v28_and_catalog_parity(self):
-        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.28")
+    def test_deduplicate_courses_prefers_canonical_id_and_remaps_tasks(self):
+        courses = [
+            {"id": "crs_cat_cat_1", "name": "Linear Alg", "catalogCourseId": "cat_1", "teamsFolders": [{"folder": "General / Labs", "path": ["General", "Labs"]}]},
+            {"id": "crs_orig", "name": "Linear Alg", "catalogCourseId": "cat_1", "teamsFolders": [{"folder": "General", "path": ["General"]}]},
+        ]
+        tasks = [{"id": "t1", "courseId": "crs_cat_cat_1", "title": "Lec 1"}]
+        deleted = {"crs_orig": "2026-12-25T10:00:00Z"}
+        deduped, changed = fsync._deduplicate_courses_by_catalog_id(courses, tasks, deleted)
+        self.assertTrue(changed)
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0]["id"], "crs_orig")
+        self.assertEqual(tasks[0]["courseId"], "crs_orig")
+        self.assertNotIn("crs_orig", deleted)
+        folder_names = {f["folder"] for f in deduped[0]["teamsFolders"]}
+        self.assertIn("General / Labs", folder_names)
+        self.assertIn("General", folder_names)
+
+    def test_passive_mobile_sync_never_emits_tombstones(self):
+        cat_js = (ROOT / "app" / "ui" / "masar-catalog.js").read_text(encoding="utf-8")
+        self.assertIn("const allowRemovals = Boolean(explicitEdit || (opts && opts.reconcileRemovals));", cat_js)
+        self.assertIn("if (allowRemovals) {", cat_js)
+        mob_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
+        self.assertIn("syncEnrolledFromCatalog({ reconcileRemovals: false })", mob_js)
+
+    def test_pwa_v29_and_catalog_parity(self):
+        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.29")
         ver = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(ver["build"], "2026.12.25.28")
-        self.assertIn("masar-pwa-v28", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(ver["build"], "2026.12.25.29")
+        self.assertIn("masar-pwa-v29", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
         self.assertEqual(
             (ROOT / "app" / "ui" / "masar-catalog.js").read_bytes(),
             (ROOT / "mobile" / "masar-catalog.js").read_bytes(),

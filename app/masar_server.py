@@ -9337,11 +9337,23 @@ def main():
     global SERVER_INSTANCE, SYNC_VERSION
     ensure_sync_token_and_extension()
     with DB_LOCK:
+        dirty_startup = False
+        deduped_courses, dedup_changed = firebase_sync._deduplicate_courses_by_catalog_id(
+            DB.get("courses") or [], DB.get("tasks") or [], DB.get("deletedIds")
+        )
+        if dedup_changed:
+            DB["courses"] = deduped_courses
+            dirty_startup = True
+        if DB.get("enrolledCourseIds") and not str(DB.get("enrolledUpdatedAt") or "").strip():
+            DB["enrolledUpdatedAt"] = iso_now()
+            dirty_startup = True
         if DB.get("enrolledCourseIds") and ((DB.get("catalog") or {}).get("courses") or []):
             rec_stats = _merge_enrolled_catalog_if_needed(DB)
             if rec_stats and (int(rec_stats.get("coursesAdded") or 0) + int(rec_stats.get("itemsAdded") or 0) > 0):
-                SYNC_VERSION += 1
-                save_db(DB, trigger_cloud=False)
+                dirty_startup = True
+        if dirty_startup:
+            SYNC_VERSION += 1
+            save_db(DB, trigger_cloud=True)
         od_auto = bool(DB["settings"].get("oneDriveAutoSync"))
         od_path = str(DB["settings"].get("oneDriveWatchPath") or "").strip()
     if od_path:

@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.28';
+const APP_BUILD = '2026.12.25.29';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -710,13 +710,48 @@ function mergeCloudSnapshot(cloudSnap, opts = {}) {
       }
     }
   }
+  // Deduplicate courses sharing the same catalogCourseId (prefer non-crs_cat_ canonical ID)
+  {
+    const byCat = new Map();
+    const remap = new Map();
+    const deduped = [];
+    for (const c of (Array.isArray(dbState.courses) ? dbState.courses : [])) {
+      if (!c || typeof c !== 'object') continue;
+      const catRef = String(c.catalogCourseId || '').trim();
+      const cid = String(c.id || '').trim();
+      if (!catRef) { deduped.push(c); continue; }
+      if (!byCat.has(catRef)) {
+        byCat.set(catRef, c);
+        deduped.push(c);
+      } else {
+        const ex = byCat.get(catRef);
+        const exSyn = String(ex.id || '').startsWith('crs_cat_');
+        const curSyn = cid.startsWith('crs_cat_');
+        if (exSyn && !curSyn) {
+          remap.set(String(ex.id || ''), cid);
+          const idx = deduped.indexOf(ex);
+          if (idx >= 0) deduped[idx] = c;
+          byCat.set(catRef, c);
+        } else {
+          remap.set(cid, String(ex.id || ''));
+        }
+      }
+    }
+    if (remap.size > 0) {
+      dbState.courses = deduped;
+      dbState.tasks = (Array.isArray(dbState.tasks) ? dbState.tasks : []).map((t) => (
+        t && remap.has(String(t.courseId || '')) ? { ...t, courseId: remap.get(String(t.courseId)) } : t
+      ));
+      catNeedPush = true;
+    }
+  }
   saveLocalState(false);
   if (enrPulled) {
     try {
       window.MasarIDB?.setKV?.('enrolled_course_ids', dbState.enrolledCourseIds);
       window.MasarIDB?.setKV?.('enrolled_updated_at', dbState.enrolledUpdatedAt || '');
       if (window.MasarCatalog?.syncEnrolledFromCatalog) {
-        window.MasarCatalog.syncEnrolledFromCatalog();
+        window.MasarCatalog.syncEnrolledFromCatalog({ reconcileRemovals: true });
         dbState = loadLocalState();
       }
     } catch {}
@@ -878,7 +913,7 @@ async function pullPublicCatalogFromCloud({ forceServer = true } = {}) {
     }
     if ((pulled || forceServer) && Array.isArray(dbState.enrolledCourseIds) && dbState.enrolledCourseIds.length > 0 && window.MasarCatalog?.syncEnrolledFromCatalog) {
       try {
-        window.MasarCatalog.syncEnrolledFromCatalog();
+        window.MasarCatalog.syncEnrolledFromCatalog({ reconcileRemovals: false });
         dbState = loadLocalState();
       } catch {}
     }

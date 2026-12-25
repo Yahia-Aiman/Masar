@@ -675,6 +675,63 @@ def _merge_course_teams_folders(local_tfs, cloud_tfs) -> tuple:
     return [merged[k] for k in order], pulled, local_newer
 
 
+def _deduplicate_courses_by_catalog_id(courses: list, tasks: list, deleted_ids: dict = None) -> tuple:
+    """
+    Collapses duplicate courses sharing the same `catalogCourseId` (preferring
+    a canonical non-`crs_cat_` ID), merges their `teamsFolders`, remaps any
+    tasks pointing to the dropped duplicate ID, and removes kept IDs from
+    `deleted_ids`. Returns (deduped_courses, changed_bool).
+    """
+    by_cat = {}
+    deduped = []
+    remap = {}
+    now_iso = utc_now_iso()
+    for c in (courses or []):
+        if not isinstance(c, dict):
+            continue
+        cat_ref = str(c.get("catalogCourseId") or "").strip()
+        cid = str(c.get("id") or "").strip()
+        if not cat_ref:
+            deduped.append(c)
+            continue
+        if cat_ref not in by_cat:
+            by_cat[cat_ref] = c
+            deduped.append(c)
+            continue
+        ex = by_cat[cat_ref]
+        ex_id = str(ex.get("id") or "").strip()
+        ex_syn = ex_id.startswith("crs_cat_")
+        cur_syn = cid.startswith("crs_cat_")
+        if ex_syn and not cur_syn:
+            winner, loser = c, ex
+            idx = deduped.index(ex)
+            deduped[idx] = winner
+            by_cat[cat_ref] = winner
+        else:
+            winner, loser = ex, c
+        loser_id = str(loser.get("id") or "").strip()
+        winner_id = str(winner.get("id") or "").strip()
+        if loser_id and winner_id and loser_id != winner_id:
+            remap[loser_id] = winner_id
+        ltfs = loser.get("teamsFolders")
+        wtfs = winner.get("teamsFolders")
+        if (isinstance(ltfs, list) and ltfs) or (isinstance(wtfs, list) and wtfs):
+            merged_tfs, _, _ = _merge_course_teams_folders(wtfs, ltfs)
+            winner["teamsFolders"] = merged_tfs
+        winner["updatedAt"] = now_iso
+        if isinstance(deleted_ids, dict) and winner_id in deleted_ids:
+            deleted_ids.pop(winner_id, None)
+    if not remap:
+        return courses if isinstance(courses, list) else deduped, False
+    for t in (tasks or []):
+        if isinstance(t, dict):
+            tcid = str(t.get("courseId") or "").strip()
+            if tcid in remap:
+                t["courseId"] = remap[tcid]
+                t["updatedAt"] = now_iso
+    return deduped, True
+
+
 def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
     """
     Bidirectionally merges cloud_snap into local_db (in memory, returns new merged db).
@@ -711,6 +768,9 @@ def merge_cloud_into_local(local_db: dict, cloud_snap: dict) -> tuple:
             if tf_n and merged_tfs != (ctfs if isinstance(ctfs, list) else []):
                 n2 = True
     tasks, p3, n3 = _merge_collection_by_id(local_db.get("tasks") or [], cloud_snap.get("tasks") or [], merged_del)
+    courses, dedup_changed = _deduplicate_courses_by_catalog_id(courses, tasks, merged_del)
+    if dedup_changed:
+        n2 = True
     course_grades, p4, n4 = _merge_collection_by_id(local_db.get("courseGrades") or [], cloud_snap.get("courseGrades") or [], merged_del)
     wa_chats, p5, n5 = _merge_whatsapp_chats(local_db.get("whatsappChats") or {}, cloud_snap.get("whatsappChats") or {})
     study_notes, p6, n6 = _merge_study_notes(local_db.get("studyNotes") or {}, cloud_snap.get("studyNotes") or {})

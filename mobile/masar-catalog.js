@@ -545,6 +545,7 @@
   function mergeCatalogIntoMobileLocalStorage(courses, enrolledIds, opts) {
     if (!isMobileApp()) return { added: 0, removedCourses: 0, removedItems: 0 };
     const explicitEdit = Boolean(opts && opts.explicitEdit);
+    const allowRemovals = Boolean(explicitEdit || (opts && opts.reconcileRemovals));
     try {
       const raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null');
       if (!raw || typeof raw !== 'object') return { added: 0, removedCourses: 0, removedItems: 0 };
@@ -562,34 +563,81 @@
       let removedCourses = 0;
       let removedItems = 0;
 
-      const removedCourseIds = new Set();
-      raw.courses = raw.courses.filter((c) => {
-        if (!c || typeof c !== 'object') return false;
-        const cid = String(c.id || '');
-        const catRef = String(c.catalogCourseId || '');
-        if ((catRef && unenrolledCatIds.has(catRef)) || unenrolledHints.has(cid)) {
-          if (cid) {
-            removedCourseIds.add(cid);
-            raw.deletedIds[cid] = now;
+      // Deduplicate courses sharing the same catalogCourseId (prefer non-crs_cat_ canonical ID)
+      {
+        const byCat = new Map();
+        const remap = new Map();
+        const deduped = [];
+        for (const c of raw.courses) {
+          if (!c || typeof c !== 'object') continue;
+          const catRef = String(c.catalogCourseId || '').trim();
+          const cid = String(c.id || '').trim();
+          if (!catRef) { deduped.push(c); continue; }
+          if (!byCat.has(catRef)) {
+            byCat.set(catRef, c);
+            deduped.push(c);
+          } else {
+            const ex = byCat.get(catRef);
+            const exIsSynthetic = String(ex.id || '').startsWith('crs_cat_');
+            const curIsSynthetic = cid.startsWith('crs_cat_');
+            if (exIsSynthetic && !curIsSynthetic) {
+              remap.set(String(ex.id || ''), cid);
+              if (Array.isArray(ex.teamsFolders) && ex.teamsFolders.length) {
+                c.teamsFolders = [...(Array.isArray(c.teamsFolders) ? c.teamsFolders : []), ...ex.teamsFolders];
+              }
+              const idx = deduped.indexOf(ex);
+              if (idx >= 0) deduped[idx] = c;
+              byCat.set(catRef, c);
+            } else {
+              remap.set(cid, String(ex.id || ''));
+              if (Array.isArray(c.teamsFolders) && c.teamsFolders.length) {
+                ex.teamsFolders = [...(Array.isArray(ex.teamsFolders) ? ex.teamsFolders : []), ...c.teamsFolders];
+              }
+            }
           }
-          removedCourses += 1;
-          return false;
         }
-        return true;
-      });
-      raw.tasks = raw.tasks.filter((t) => {
-        if (!t || typeof t !== 'object') return false;
-        const tid = String(t.id || '');
-        const tCatRef = String(t.catalogCourseId || '');
-        const tCid = String(t.courseId || '');
-        if ((tCatRef && unenrolledCatIds.has(tCatRef)) || (tCid && removedCourseIds.has(tCid))) {
-          if (tid) raw.deletedIds[tid] = now;
-          removedItems += 1;
-          return false;
+        if (remap.size > 0) {
+          raw.courses = deduped;
+          raw.tasks.forEach((t) => {
+            if (t && remap.has(String(t.courseId || ''))) t.courseId = remap.get(String(t.courseId));
+          });
         }
-        return true;
-      });
-      raw.enrolledCourseIds = Array.from(enrolledSet);
+      }
+
+      const removedCourseIds = new Set();
+      if (allowRemovals) {
+        raw.courses = raw.courses.filter((c) => {
+          if (!c || typeof c !== 'object') return false;
+          const cid = String(c.id || '');
+          const catRef = String(c.catalogCourseId || '');
+          if ((catRef && unenrolledCatIds.has(catRef)) || unenrolledHints.has(cid)) {
+            if (cid) {
+              removedCourseIds.add(cid);
+              raw.deletedIds[cid] = now;
+            }
+            removedCourses += 1;
+            return false;
+          }
+          return true;
+        });
+        raw.tasks = raw.tasks.filter((t) => {
+          if (!t || typeof t !== 'object') return false;
+          const tid = String(t.id || '');
+          const tCatRef = String(t.catalogCourseId || '');
+          const tCid = String(t.courseId || '');
+          if ((tCatRef && unenrolledCatIds.has(tCatRef)) || (tCid && removedCourseIds.has(tCid))) {
+            if (tid) raw.deletedIds[tid] = now;
+            removedItems += 1;
+            return false;
+          }
+          return true;
+        });
+        raw.enrolledCourseIds = Array.from(enrolledSet);
+      } else {
+        // Passive background sync is strictly additive — never drop courses or emit deletedIds tombstones
+        const union = new Set([...prevEnrolled, ...enrolledSet]);
+        raw.enrolledCourseIds = Array.from(union);
+      }
       raw.settings = (raw.settings && typeof raw.settings === 'object') ? raw.settings : {};
       if (explicitEdit) {
         raw.enrolledUpdatedAt = now;
@@ -2660,7 +2708,7 @@
     }
   }
 
-  function syncEnrolledFromCatalog() {
+  function syncEnrolledFromCatalog(opts) {
     if (!isMobileApp()) return { added: 0, removedCourses: 0, removedItems: 0 };
     try {
       const raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null');
@@ -2668,7 +2716,7 @@
       const courses = (raw.catalog && Array.isArray(raw.catalog.courses)) ? raw.catalog.courses : (state.catalog.courses || []);
       const enrolled = Array.isArray(raw.enrolledCourseIds) ? raw.enrolledCourseIds : Array.from(state.enrolledIds);
       if (!courses.length || !enrolled.length) return { added: 0, removedCourses: 0, removedItems: 0 };
-      const res = mergeCatalogIntoMobileLocalStorage(courses, enrolled);
+      const res = mergeCatalogIntoMobileLocalStorage(courses, enrolled, { reconcileRemovals: Boolean(opts && opts.reconcileRemovals) });
       state.catalog = {
         version: Number(raw.catalog?.version || state.catalog.version || 1),
         updatedAt: raw.catalog?.updatedAt || state.catalog.updatedAt || '',
