@@ -539,18 +539,56 @@
     document.head.appendChild(style);
   }
 
-  // Non-destructive client-side merge into Mobile PWA localStorage state
+  // Non-destructive client-side merge into Mobile PWA localStorage state (also removes unenrolled catalog courses/items)
   function mergeCatalogIntoMobileLocalStorage(courses, enrolledIds) {
-    if (!isMobileApp()) return { added: 0 };
+    if (!isMobileApp()) return { added: 0, removedCourses: 0, removedItems: 0 };
     try {
       const raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null');
-      if (!raw || typeof raw !== 'object') return { added: 0 };
+      if (!raw || typeof raw !== 'object') return { added: 0, removedCourses: 0, removedItems: 0 };
       raw.courses = Array.isArray(raw.courses) ? raw.courses : [];
       raw.tasks = Array.isArray(raw.tasks) ? raw.tasks : [];
+      raw.deletedIds = (raw.deletedIds && typeof raw.deletedIds === 'object') ? raw.deletedIds : {};
       const semId = raw.settings?.activeSemesterId || raw.semesters?.[0]?.id || 'sem_current';
       const now = new Date().toISOString();
       const enrolledSet = new Set(enrolledIds);
+      const prevEnrolled = new Set(Array.isArray(raw.enrolledCourseIds) ? raw.enrolledCourseIds : []);
+      const catalogIds = new Set((courses || []).map((c) => c && c.id).filter(Boolean));
+      const unenrolledCatIds = new Set([...prevEnrolled, ...catalogIds].filter((id) => !enrolledSet.has(id)));
+      const unenrolledHints = new Set([...unenrolledCatIds].map((id) => `crs_cat_${id}`));
       let added = 0;
+      let removedCourses = 0;
+      let removedItems = 0;
+
+      const removedCourseIds = new Set();
+      raw.courses = raw.courses.filter((c) => {
+        if (!c || typeof c !== 'object') return false;
+        const cid = String(c.id || '');
+        const catRef = String(c.catalogCourseId || '');
+        if ((catRef && unenrolledCatIds.has(catRef)) || unenrolledHints.has(cid)) {
+          if (cid) {
+            removedCourseIds.add(cid);
+            raw.deletedIds[cid] = now;
+          }
+          removedCourses += 1;
+          return false;
+        }
+        return true;
+      });
+      raw.tasks = raw.tasks.filter((t) => {
+        if (!t || typeof t !== 'object') return false;
+        const tid = String(t.id || '');
+        const tCatRef = String(t.catalogCourseId || '');
+        const tCid = String(t.courseId || '');
+        if ((tCatRef && unenrolledCatIds.has(tCatRef)) || (tCid && removedCourseIds.has(tCid))) {
+          if (tid) raw.deletedIds[tid] = now;
+          removedItems += 1;
+          return false;
+        }
+        return true;
+      });
+      raw.enrolledCourseIds = Array.from(enrolledSet);
+      raw.settings = (raw.settings && typeof raw.settings === 'object') ? raw.settings : {};
+      raw.settings.updatedAt = now;
 
       for (const cat of courses) {
         if (!enrolledSet.has(cat.id)) continue;
@@ -582,6 +620,7 @@
           crs.catalogVersion = cat.version || 1;
           crs.updatedAt = now;
         }
+        if (crs.id) delete raw.deletedIds[crs.id];
 
         for (const lec of cat.lectures || []) {
           const atts = (lec.files || []).map((f) => ({
@@ -593,6 +632,7 @@
           }));
           const ex = raw.tasks.find((t) => t.catalogItemId === lec.id);
           if (ex) {
+            if (ex.id) delete raw.deletedIds[ex.id];
             ex.title = lec.title;
             if (lec.notes && !ex.notes) ex.notes = lec.notes;
             const urls = new Set((ex.attachments || []).map((a) => a.originalUrl || a.name));
@@ -602,8 +642,10 @@
             }
             ex.updatedAt = now;
           } else {
+            const newTid = `tsk_cat_${lec.id}`;
+            delete raw.deletedIds[newTid];
             raw.tasks.push({
-              id: `tsk_cat_${lec.id}`,
+              id: newTid,
               semesterId: crs.semesterId || semId,
               courseId: crs.id,
               title: lec.title,
@@ -641,13 +683,16 @@
         for (const item of cat.schedule || []) {
           const ex = raw.tasks.find((t) => t.catalogItemId === item.id);
           if (ex) {
+            if (ex.id) delete raw.deletedIds[ex.id];
             ex.title = item.title;
             if (item.dueAt) ex.dueAt = item.dueAt;
             if (item.location) ex.location = item.location;
             ex.updatedAt = now;
           } else {
+            const newTid = `tsk_cat_${item.id}`;
+            delete raw.deletedIds[newTid];
             raw.tasks.push({
-              id: `tsk_cat_${item.id}`,
+              id: newTid,
               semesterId: crs.semesterId || semId,
               courseId: crs.id,
               title: item.title,
@@ -683,9 +728,9 @@
         }
       }
       localStorage.setItem(LS_MOBILE_STATE, JSON.stringify(raw));
-      return { added };
+      return { added, removedCourses, removedItems };
     } catch {
-      return { added: 0 };
+      return { added: 0, removedCourses: 0, removedItems: 0 };
     }
   }
 
@@ -962,8 +1007,9 @@
         await IDB.setKV('catalog_course_versions', nextVersions);
       }
 
+      let mobMergeRes = { added: 0, removedCourses: 0, removedItems: 0 };
       if (isMobileApp()) {
-        mergeCatalogIntoMobileLocalStorage(state.catalog.courses, enrolledArr);
+        mobMergeRes = mergeCatalogIntoMobileLocalStorage(state.catalog.courses, enrolledArr);
       }
 
       let serverStats = null;
@@ -1001,18 +1047,32 @@
         });
       }
 
-      // Automatically cache enrolled PDFs offline into IndexedDB when online
+      // Automatically cache enrolled PDFs offline into IndexedDB when online,
+      // and remove cached catalog PDFs belonging to unenrolled courses (never personal uploads).
       const selectedCourses = state.catalog.courses.filter((c) => enrolledArr.includes(c.id));
+      if (IDB && typeof IDB.listFiles === 'function' && typeof IDB.deleteFile === 'function') {
+        try {
+          const allCached = await IDB.listFiles();
+          for (const cf of allCached) {
+            if (cf && cf.source === 'catalog' && cf.courseId && !enrolledArr.includes(cf.courseId)) {
+              await IDB.deleteFile(cf.id);
+            }
+          }
+          await refreshOfflineFiles();
+        } catch {}
+      }
       let cachedCount = 0;
       if (navigator.onLine && selectedCourses.length > 0) {
         const res = await cacheCoursePdfsOffline(selectedCourses);
         cachedCount = res.saved;
       }
 
-      const addedItems = serverStats ? serverStats.itemsAdded : 0;
-      const msg = cachedCount > 0
+      const addedItems = serverStats ? serverStats.itemsAdded : mobMergeRes.added;
+      const removedCourses = serverStats ? (serverStats.coursesRemoved || 0) : (mobMergeRes.removedCourses || 0);
+      const removedSuffix = removedCourses > 0 ? ` — أُزيلت ${removedCourses} مادة غير مسجّلة` : '';
+      const msg = (cachedCount > 0
         ? `تمت مزامنة ${enrolledArr.length} مواد وحفظ ${cachedCount} ملفات PDF أوفلاين`
-        : `تمت مزامنة ${enrolledArr.length} مواد بنجاح${addedItems ? ` (+${addedItems} عناصر جديدة)` : ''}`;
+        : `تمت مزامنة ${enrolledArr.length} مواد بنجاح${addedItems ? ` (+${addedItems} عناصر جديدة)` : ''}`) + removedSuffix;
       state.lastSyncMsg = msg;
       showToast(msg);
 

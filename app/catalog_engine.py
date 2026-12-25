@@ -520,7 +520,9 @@ def merge_catalog_into_user_state(
     sem_id = settings.get("activeSemesterId") or default_sem
     free_slots = settings.get("freeSlots") or []
 
+    prev_enrolled = set(normalize_enrolled_course_ids(db.get("enrolledCourseIds")))
     clean_enrolled = normalize_enrolled_course_ids(enrolled_course_ids)
+    enrolled_set = set(clean_enrolled)
     db["enrolledCourseIds"] = clean_enrolled
 
     catalog_by_id = {
@@ -528,7 +530,50 @@ def merge_catalog_into_user_state(
         for c in ((catalog or {}).get("courses") or [])
         if isinstance(c, dict) and c.get("id")
     }
+    unenrolled_cat_ids = (prev_enrolled | set(catalog_by_id.keys())) - enrolled_set
+    unenrolled_course_id_hints = {f"crs_cat_{cid}" for cid in unenrolled_cat_ids}
+
+    deleted_ids = db.get("deletedIds")
+    if not isinstance(deleted_ids, dict):
+        deleted_ids = {}
+        db["deletedIds"] = deleted_ids
+
+    courses_list = db.setdefault("courses", [])
+    removed_course_ids = set()
+    kept_courses = []
+    courses_removed = 0
+    for c in courses_list:
+        if not isinstance(c, dict):
+            continue
+        cid_val = str(c.get("id") or "")
+        cat_ref = str(c.get("catalogCourseId") or "")
+        if (cat_ref and cat_ref in unenrolled_cat_ids) or (cid_val in unenrolled_course_id_hints):
+            if cid_val:
+                removed_course_ids.add(cid_val)
+                deleted_ids[cid_val] = now_iso
+            courses_removed += 1
+        else:
+            kept_courses.append(c)
+    db["courses"] = kept_courses
+
     tasks = db.setdefault("tasks", [])
+    kept_tasks = []
+    items_removed = 0
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        tid_val = str(t.get("id") or "")
+        t_cat_ref = str(t.get("catalogCourseId") or "")
+        t_cid = str(t.get("courseId") or "")
+        if (t_cat_ref and t_cat_ref in unenrolled_cat_ids) or (t_cid and t_cid in removed_course_ids):
+            if tid_val:
+                deleted_ids[tid_val] = now_iso
+            items_removed += 1
+        else:
+            kept_tasks.append(t)
+    db["tasks"] = kept_tasks
+    tasks = db["tasks"]
+
     courses_added = 0
     courses_updated = 0
     items_added = 0
@@ -539,6 +584,8 @@ def merge_catalog_into_user_state(
         if not cat_course:
             continue
         user_course, created = _find_or_create_user_course(db, cat_course, sem_id, now_iso)
+        if user_course.get("id"):
+            deleted_ids.pop(str(user_course["id"]), None)
         if created:
             courses_added += 1
         else:
@@ -553,6 +600,12 @@ def merge_catalog_into_user_state(
                 if isinstance(f, dict) and f.get("published") is not False
             ]
             res = _merge_lecture(tasks, user_course, cat_course, pub_lec, sem_id, now_iso)
+            lec_id = str(pub_lec.get("id") or "")
+            if lec_id:
+                deleted_ids.pop(f"tsk_cat_{lec_id}", None)
+                for mt in tasks:
+                    if isinstance(mt, dict) and mt.get("catalogItemId") == lec_id and mt.get("id"):
+                        deleted_ids.pop(str(mt["id"]), None)
             if res == "added":
                 items_added += 1
             else:
@@ -564,16 +617,27 @@ def merge_catalog_into_user_state(
             res = _merge_schedule_item(
                 tasks, user_course, cat_course, item, sem_id, free_slots, now_iso, generate_blocks_fn
             )
+            sch_id = str(item.get("id") or "")
+            if sch_id:
+                deleted_ids.pop(f"tsk_cat_{sch_id}", None)
+                for mt in tasks:
+                    if isinstance(mt, dict) and mt.get("catalogItemId") == sch_id and mt.get("id"):
+                        deleted_ids.pop(str(mt["id"]), None)
             if res == "added":
                 items_added += 1
             else:
                 items_updated += 1
 
+    if courses_removed > 0 or items_removed > 0 or prev_enrolled != enrolled_set:
+        db.setdefault("settings", {})["updatedAt"] = now_iso
+
     return {
         "coursesAdded": courses_added,
         "coursesUpdated": courses_updated,
+        "coursesRemoved": courses_removed,
         "itemsAdded": items_added,
         "itemsUpdated": items_updated,
+        "itemsRemoved": items_removed,
         "totalEnrolled": len(clean_enrolled),
     }
 

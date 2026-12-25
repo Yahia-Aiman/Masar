@@ -126,6 +126,59 @@ class TestCatalogEngineUnit(unittest.TestCase):
         self.assertEqual(quiz["dueAt"], "2026-12-31T10:00")
         self.assertEqual(len(quiz["deadlineHistory"]), 1)
 
+    def test_unenroll_removes_course_items_and_reenroll_restores(self):
+        cat = ce.normalize_catalog({
+            "version": 1,
+            "courses": [
+                {
+                    "id": "cat_1",
+                    "code": "CS101",
+                    "name": "Course One",
+                    "published": True,
+                    "lectures": [{"id": "lec_1", "title": "L1", "files": []}],
+                    "schedule": [{"id": "sch_1", "title": "Exam 1", "type": "exam", "dueAt": "2026-12-30T10:00"}],
+                },
+                {
+                    "id": "cat_2",
+                    "code": "MA102",
+                    "name": "Course Two",
+                    "published": True,
+                    "lectures": [{"id": "lec_2", "title": "L2", "files": []}],
+                    "schedule": [{"id": "sch_2", "title": "Quiz 2", "type": "quiz", "dueAt": "2026-12-29T10:00"}],
+                },
+            ],
+        })
+        db = srv.default_db()
+        db["courses"].append({"id": "crs_manual", "name": "My Manual Course", "semesterId": "sem_current"})
+        db["tasks"].append({"id": "tsk_manual", "courseId": "crs_manual", "title": "Personal Task", "type": "assignment"})
+
+        s_in = ce.merge_catalog_into_user_state(db, cat, ["cat_1", "cat_2"])
+        self.assertEqual(s_in["coursesAdded"], 2)
+        self.assertEqual(s_in["itemsAdded"], 4)
+
+        # Unenroll cat_2 -> removes cat_2 course and all its items, keeps cat_1, manual course, and catalog intact
+        s_out = ce.merge_catalog_into_user_state(db, cat, ["cat_1"])
+        self.assertEqual(s_out["coursesRemoved"], 1)
+        self.assertEqual(s_out["itemsRemoved"], 2)
+        remaining_course_ids = {c.get("id") for c in db["courses"]}
+        remaining_cat_refs = {c.get("catalogCourseId") for c in db["courses"] if c.get("catalogCourseId")}
+        self.assertIn("crs_manual", remaining_course_ids)
+        self.assertEqual(remaining_cat_refs, {"cat_1"})
+        remaining_task_ids = {t.get("id") for t in db["tasks"]}
+        self.assertIn("tsk_manual", remaining_task_ids)
+        self.assertFalse(any(t.get("catalogCourseId") == "cat_2" for t in db["tasks"]))
+        self.assertTrue(any(k.startswith("tsk_cat_") or k in db["deletedIds"] for k in db["deletedIds"]))
+        # Catalog itself stays completely untouched for friends
+        self.assertEqual(len(cat["courses"]), 2)
+
+        # Re-enroll cat_2 -> clears tombstones and restores course + items cleanly
+        s_re = ce.merge_catalog_into_user_state(db, cat, ["cat_1", "cat_2"])
+        self.assertEqual(s_re["coursesAdded"], 1)
+        self.assertEqual(s_re["itemsAdded"], 2)
+        self.assertTrue(any(c.get("catalogCourseId") == "cat_2" for c in db["courses"]))
+        self.assertTrue(any(t.get("catalogItemId") == "lec_2" for t in db["tasks"]))
+        self.assertFalse(any(t.get("id") in db["deletedIds"] for t in db["tasks"]))
+
     def test_import_extension_courses_is_idempotent(self):
         cat = ce.default_catalog()
         incoming = [

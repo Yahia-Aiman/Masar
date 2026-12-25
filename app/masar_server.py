@@ -4889,6 +4889,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 stats = catalog_engine.merge_catalog_into_user_state(
                     DB, cat, raw_ids, generate_blocks_fn=generate_task_study_blocks
                 )
+                SYNC_VERSION += 1
                 save_db(DB)
                 self._send_json({
                     "ok": True,
