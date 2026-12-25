@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Masar Auto-Sync — Microsoft Teams & WhatsApp Web",
-  "version": "4.3.0",
+  "version": "4.4.0",
   "description": "Resilient background sync for Microsoft Teams multi-channel courses, Assignments, Calendar, Shared PDFs, WhatsApp Web & chunked diff-publish to Masar Central Catalog.",
   "permissions": [
     "storage",

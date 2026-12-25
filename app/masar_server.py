@@ -823,6 +823,37 @@ def normalize_db(data: dict) -> dict:
         active = next((s for s in semesters if s.get("status") == "active"), semesters[0])
         merged_settings["activeSemesterId"] = active["id"]
 
+    for c in courses:
+        raw_tfs = c.get("teamsFolders")
+        if not isinstance(raw_tfs, list):
+            c["teamsFolders"] = []
+            continue
+        clean_tfs = []
+        seen_tf = set()
+        for tf in raw_tfs[:200]:
+            if not isinstance(tf, dict):
+                continue
+            tf_str, tf_path = sync_engine.normalize_folder_path(
+                str(tf.get("folder") or ""),
+                tf.get("path") if isinstance(tf.get("path"), list) else tf.get("folderPath"),
+            )
+            if not tf_path:
+                continue
+            if tf_path[0].lower() in ("class materials", "مواد الفئة"):
+                tf_path = ["General", *tf_path][:8]
+                tf_str = " / ".join(tf_path)[:300]
+            tf_key = "/".join(tf_path).lower()
+            if tf_key in seen_tf:
+                continue
+            seen_tf.add(tf_key)
+            clean_tfs.append({
+                "folder": tf_str,
+                "path": tf_path,
+                "modifiedAt": re.sub(r"[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", str(tf.get("modifiedAt") or "")).strip()[:80],
+                "modifiedBy": re.sub(r"[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", str(tf.get("modifiedBy") or "")).strip()[:120],
+            })
+        c["teamsFolders"] = clean_tfs
+
     return {
         "version": 2,
         "settings": merged_settings,
@@ -2420,7 +2451,10 @@ def ingest_synced_payload(payload: dict) -> dict:
     raw_courses = [str(c).strip()[:120] for c in (payload.get("courses") or []) if str(c).strip()][:40]
     raw_items = list(payload.get("items") or [])[:35]
     raw_structured = list(payload.get("structuredItems") or [])[:40]
-    raw_shared_files = list(payload.get("sharedFiles") or [])[:600]
+    _raw_sf = payload.get("sharedFiles")
+    raw_shared_files = _raw_sf[:600] if isinstance(_raw_sf, list) else []
+    _raw_sfolders = payload.get("sharedFolders")
+    raw_shared_folders = _raw_sfolders[:300] if isinstance(_raw_sfolders, list) else []
     skip_review = bool(payload.get("skipReview", False))
     page_text = str(payload.get("pageText") or "").strip()
     page_links = [sanitize_url(str(u)) for u in (payload.get("pageLinks") or []) if sanitize_url(str(u))][:35]
@@ -2893,11 +2927,83 @@ def ingest_synced_payload(payload: dict) -> dict:
                 if len(duplicate_titles) < 10:
                     duplicate_titles.append(task_obj.get("title") or str(it.get("title") or ""))
 
+        def _clean_ctrl_bidi(raw_txt: str, max_len: int) -> str:
+            return re.sub(r"[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", str(raw_txt or "")).strip()[:max_len]
+
+        def _clean_att_display_name(raw_nm: str) -> str:
+            s = _clean_ctrl_bidi(raw_nm, 260)
+            s = re.sub(r"^the message has an attachment\.\s*", "", s, flags=re.I).strip()
+            parts = s.split()
+            if len(parts) >= 2 and len(parts) % 2 == 0:
+                half = len(parts) // 2
+                if " ".join(parts[:half]).lower() == " ".join(parts[half:]).lower():
+                    s = " ".join(parts[:half])
+            return s[:140]
+
+        def _merge_course_teams_folder(course_obj, folder_raw: str, path_raw=None, mod_at: str = "", mod_by: str = "") -> bool:
+            if not isinstance(course_obj, dict):
+                return False
+            tf_str, tf_path = sync_engine.normalize_folder_path(folder_raw, path_raw)
+            if not tf_path:
+                return False
+            if tf_path[0].lower() in ("class materials", "مواد الفئة"):
+                tf_path = ["General", *tf_path][:8]
+                tf_str = " / ".join(tf_path)[:300]
+            clean_mod_at = _clean_ctrl_bidi(mod_at, 80)
+            clean_mod_by = _clean_ctrl_bidi(mod_by, 120)
+            tfs = course_obj.get("teamsFolders")
+            if not isinstance(tfs, list):
+                tfs = []
+                course_obj["teamsFolders"] = tfs
+            tf_key = "/".join(tf_path).lower()
+            is_iso_new = bool(re.match(r"^\d{4}-\d{2}-\d{2}", clean_mod_at))
+            for ex in tfs:
+                if not isinstance(ex, dict):
+                    continue
+                ex_key = "/".join(ex.get("path") or []).lower()
+                if ex_key == tf_key:
+                    ch = False
+                    ex_mod_at = str(ex.get("modifiedAt") or "")
+                    ex_is_iso = bool(re.match(r"^\d{4}-\d{2}-\d{2}", ex_mod_at))
+                    if clean_mod_at and clean_mod_at != ex_mod_at and (not ex_mod_at or is_iso_new or not ex_is_iso):
+                        ex["modifiedAt"] = clean_mod_at
+                        ch = True
+                    if clean_mod_by and not ex.get("modifiedBy"):
+                        ex["modifiedBy"] = clean_mod_by
+                        ch = True
+                    return ch
+            if len(tfs) >= 200:
+                return False
+            tfs.append({
+                "folder": tf_str,
+                "path": tf_path,
+                "modifiedAt": clean_mod_at,
+                "modifiedBy": clean_mod_by,
+            })
+            return True
+
+        teams_folders_changed = False
+        if raw_shared_folders:
+            base_fc = find_or_create_course(active_course or (raw_courses[0] if raw_courses else ""), channel_url)
+            if base_fc:
+                for rf in raw_shared_folders:
+                    if not isinstance(rf, dict):
+                        continue
+                    rf_path = rf.get("path") if isinstance(rf.get("path"), list) else rf.get("folderPath")
+                    if _merge_course_teams_folder(
+                        base_fc,
+                        str(rf.get("folder") or ""),
+                        rf_path,
+                        str(rf.get("modifiedAt") or "").strip()[:80],
+                        str(rf.get("modifiedBy") or "").strip()[:120],
+                    ):
+                        teams_folders_changed = True
+
         # Process Teams Shared / SharePoint Files (Lectures, Labs, Sections, Sheets, Grades, etc.)
         for sf in raw_shared_files:
             if not isinstance(sf, dict):
                 continue
-            fname = str(sf.get("name") or "").strip()[:140]
+            fname = _clean_att_display_name(sf.get("name") or "")
             if not fname or fname.startswith(("~$", ".")) or fname.lower() in ("desktop.ini", "thumbs.db"):
                 continue
             folder, folder_path = sync_engine.normalize_folder_path(str(sf.get("folder") or "General"), sf.get("folderPath"))
@@ -2911,8 +3017,10 @@ def ingest_synced_payload(payload: dict) -> dict:
             matched_c = find_or_create_course(sf_course, dl_url or view_url or channel_url)
             cid = matched_c["id"] if matched_c else ""
             c_label = matched_c["name"] if matched_c else (sf_course if sf_course.lower() not in GENERIC_COURSE_NAMES else "عام")
-            mod_by = str(sf.get("modifiedBy") or "").strip()[:120]
-            mod_at = str(sf.get("modifiedAt") or "").strip()[:80]
+            mod_by = _clean_ctrl_bidi(sf.get("modifiedBy") or "", 120)
+            mod_at = _clean_ctrl_bidi(sf.get("modifiedAt") or "", 80)
+            if matched_c and _merge_course_teams_folder(matched_c, folder, folder_path, mod_at, mod_by):
+                teams_folders_changed = True
             preview_b64 = str(sf.get("previewBase64") or "").strip()
             preview_mime = str(sf.get("previewMime") or "").strip()
 
@@ -2920,6 +3028,8 @@ def ingest_synced_payload(payload: dict) -> dict:
             existing_file_owner = None
             existing_att = None
             norm_sf_name = re.sub(r"[\s_\-]+", "", fname.lower())
+            if not norm_sf_name:
+                continue
             for prefer_teams_only in (True, False):
                 for t in DB["tasks"]:
                     if t.get("semesterId") != sem_id:
@@ -2930,7 +3040,8 @@ def ingest_synced_payload(payload: dict) -> dict:
                     if prefer_teams_only and t_src != "teams":
                         continue
                     for a in (t.get("attachments") or []):
-                        if re.sub(r"[\s_\-]+", "", str(a.get("name") or "").strip().lower()) == norm_sf_name:
+                        cleaned_aname = _clean_att_display_name(a.get("name") or "")
+                        if re.sub(r"[\s_\-]+", "", cleaned_aname.lower()) == norm_sf_name:
                             existing_file_owner = t
                             existing_att = a
                             break
@@ -2943,6 +3054,32 @@ def ingest_synced_payload(payload: dict) -> dict:
                 att_changed = False
                 owner_src = str(existing_file_owner.get("source") or existing_file_owner.get("sourceType") or "").strip().lower()
                 is_teams_owner = owner_src == "teams"
+                if is_teams_owner:
+                    if str(existing_att.get("name") or "") != fname:
+                        existing_att["name"] = fname
+                        att_changed = True
+                    # Deduplicate garbage-named duplicate attachments on the same Teams task (preserving localFileId & SharePoint URL)
+                    deduped_atts = []
+                    kept_for_norm = existing_att
+                    for a in (existing_file_owner.get("attachments") or []):
+                        if a is existing_att:
+                            deduped_atts.append(a)
+                            continue
+                        a_norm = re.sub(r"[\s_\-]+", "", _clean_att_display_name(a.get("name") or "").lower())
+                        if a_norm == norm_sf_name:
+                            if a.get("localFileId") and not kept_for_norm.get("localFileId"):
+                                kept_for_norm["localFileId"] = a["localFileId"]
+                            a_url = str(a.get("originalUrl") or "")
+                            k_url = str(kept_for_norm.get("originalUrl") or "")
+                            if ("sharepoint.com" in a_url.lower() or "download.aspx" in a_url.lower()) and not ("sharepoint.com" in k_url.lower() or "download.aspx" in k_url.lower()):
+                                kept_for_norm["originalUrl"] = a_url
+                            if a.get("previewUrl") and not kept_for_norm.get("previewUrl"):
+                                kept_for_norm["previewUrl"] = a["previewUrl"]
+                            att_changed = True
+                            continue
+                        deduped_atts.append(a)
+                    if len(deduped_atts) != len(existing_file_owner.get("attachments") or []):
+                        existing_file_owner["attachments"] = deduped_atts
                 old_u = str(existing_att.get("originalUrl") or "")
                 is_old_generic = (not old_u) or bool(re.search(r"teams\.(microsoft|cloud\.microsoft|live)\.com", old_u, re.I))
                 is_new_direct = bool(best_url) and ("sharepoint.com" in best_url.lower() or "download.aspx" in best_url.lower())
@@ -3093,7 +3230,7 @@ def ingest_synced_payload(payload: dict) -> dict:
                 wa_chat_added = int(chat_stats.get("added") or 0)
                 wa_chat_dups = int(chat_stats.get("duplicates") or 0)
 
-        if courses_added > 0 or added_count > 0 or updated_count > 0 or review_queued_count > 0 or wa_chat_changes > 0:
+        if courses_added > 0 or added_count > 0 or updated_count > 0 or review_queued_count > 0 or wa_chat_changes > 0 or teams_folders_changed:
             DB["settings"]["lastSyncAt"] = now
             SYNC_VERSION += 1
             save_db(DB)

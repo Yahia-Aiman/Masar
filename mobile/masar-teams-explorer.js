@@ -129,12 +129,22 @@
     };
   }
 
-  function buildFolderTree(items) {
+  function cleanAttachmentName(raw) {
+    let s = String(raw == null ? '' : raw).replace(/[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim();
+    s = s.replace(/^the message has an attachment\.\s*/i, '').trim();
+    const parts = s.split(/\s+/);
+    if (parts.length >= 2 && parts.length % 2 === 0) {
+      const half = parts.length / 2;
+      if (parts.slice(0, half).join(' ').toLowerCase() === parts.slice(half).join(' ').toLowerCase()) {
+        s = parts.slice(0, half).join(' ');
+      }
+    }
+    return s;
+  }
+
+  function buildFolderTree(items, extraFolders) {
     const root = makeFolderNode('Documents', []);
-    const list = Array.isArray(items) ? items : [];
-    for (const task of list) {
-      if (!task || typeof task !== 'object') continue;
-      const segs = normalizeFolderSegments(task);
+    const ensurePathNode = (segs, modAt, modBy) => {
       let node = root;
       const accPath = [];
       for (const seg of segs) {
@@ -149,6 +159,25 @@
         }
         node = child;
       }
+      if (modAt && (!node.latestModified || modAt > node.latestModified)) node.latestModified = modAt;
+      if (modBy && !node.modifiedBy) node.modifiedBy = modBy;
+      return node;
+    };
+
+    const extras = Array.isArray(extraFolders) ? extraFolders : [];
+    for (const ef of extras) {
+      if (!ef || typeof ef !== 'object') continue;
+      const segs = normalizeFolderSegments({ folder: ef.folder, folderPath: ef.path || ef.folderPath });
+      if (segs.length) {
+        ensurePathNode(segs, String(ef.modifiedAt || '').trim(), String(ef.modifiedBy || '').trim());
+      }
+    }
+
+    const list = Array.isArray(items) ? items : [];
+    for (const task of list) {
+      if (!task || typeof task !== 'object') continue;
+      const segs = normalizeFolderSegments(task);
+      const node = ensurePathNode(segs, '', '');
 
       const atts = Array.isArray(task.attachments) && task.attachments.length
         ? task.attachments
@@ -156,10 +185,12 @@
       const modAt = String(task.modifiedAt || '').trim() || extractModFromNotes(task.notes);
       const modBy = String(task.modifiedBy || task.author || '').trim();
 
+      if (!node._fileIndex) node._fileIndex = new Map();
       for (const att of atts) {
-        const fname = String((att && att.name) || task.title || 'ملف').trim();
+        const fname = cleanAttachmentName((att && att.name) || task.title || 'ملف') || 'ملف';
         const ftype = detectFileType(fname, task);
-        node.files.push({
+        const normKey = fname.toLowerCase().replace(/[\s_\-]+/g, '');
+        const entry = {
           task,
           att: att || {},
           name: fname,
@@ -170,7 +201,28 @@
           originalUrl: safeHttpUrl((att && (att.originalUrl || att.previewUrl)) || ''),
           isReviewed: Boolean(task.reviewed),
           folderPath: segs.slice(),
-        });
+        };
+        const existingIdx = node._fileIndex.get(normKey);
+        if (existingIdx !== undefined) {
+          const prev = node.files[existingIdx];
+          const prevScore = (prev.localFileId ? 4 : 0) + (prev.originalUrl && prev.originalUrl.includes('sharepoint') ? 2 : (prev.originalUrl ? 1 : 0));
+          const curScore = (entry.localFileId ? 4 : 0) + (entry.originalUrl && entry.originalUrl.includes('sharepoint') ? 2 : (entry.originalUrl ? 1 : 0));
+          const best = curScore > prevScore ? entry : prev;
+          const other = curScore > prevScore ? prev : entry;
+          const bestUrl = (best.originalUrl && best.originalUrl.includes('sharepoint'))
+            ? best.originalUrl
+            : ((other.originalUrl && other.originalUrl.includes('sharepoint')) ? other.originalUrl : (best.originalUrl || other.originalUrl));
+          node.files[existingIdx] = {
+            ...best,
+            localFileId: best.localFileId || other.localFileId,
+            originalUrl: bestUrl,
+            modifiedAt: best.modifiedAt || other.modifiedAt,
+            modifiedBy: best.modifiedBy || other.modifiedBy,
+          };
+        } else {
+          node._fileIndex.set(normKey, node.files.length);
+          node.files.push(entry);
+        }
       }
     }
 
@@ -183,8 +235,8 @@
 
     function rollup(n) {
       let total = n.files.length;
-      let latest = '';
-      let author = '';
+      let latest = n.latestModified || '';
+      let author = n.modifiedBy || '';
       for (const f of n.files) {
         if (f.modifiedAt && (!latest || f.modifiedAt > latest)) latest = f.modifiedAt;
         if (f.modifiedBy && !author) author = f.modifiedBy;
@@ -300,6 +352,10 @@
       const src = getItemSource(t);
       counts[src] = (counts[src] || 0) + 1;
     }
+    if (typeof opts.teamsCountOverride === 'number' && opts.teamsCountOverride >= 0) {
+      counts.all = Math.max(0, counts.all + (opts.teamsCountOverride - counts.teams));
+      counts.teams = opts.teamsCountOverride;
+    }
     const tabList = [
       { key: 'teams', label: 'Microsoft Teams', count: counts.teams },
       { key: 'whatsapp', label: 'WhatsApp', count: counts.whatsapp },
@@ -360,13 +416,14 @@
       const cid = String(c.id || '');
       if (!cid || seenIds.has(cid)) continue;
       const cItems = byCourse.get(cid) || [];
-      if (!cItems.length && !opts.showEmptyCourses) continue;
+      const cFolders = Array.isArray(c.teamsFolders) ? c.teamsFolders : [];
+      if (!cItems.length && !cFolders.length && !opts.showEmptyCourses) continue;
       seenIds.add(cid);
       const ci = getCourseIdentity(c);
-      courseEntries.push({ id: cid, name: ci.name, color: ci.color || '#6874ee', count: cItems.length });
+      courseEntries.push({ id: cid, name: ci.name, color: ci.color || '#6874ee', count: cItems.length, teamsFolders: cFolders });
     }
     if (byCourse.has('_general')) {
-      courseEntries.push({ id: '_general', name: 'ملفات عامة', color: '#8f99ad', count: byCourse.get('_general').length });
+      courseEntries.push({ id: '_general', name: 'ملفات عامة', color: '#8f99ad', count: byCourse.get('_general').length, teamsFolders: [] });
     }
     courseEntries.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'ar'));
 
@@ -378,13 +435,13 @@
         '</div></div>';
     }
 
-    const activeCourseId = (opts.activeCourseId && byCourse.has(opts.activeCourseId))
+    const activeCourseId = (opts.activeCourseId && courseEntries.some((ce) => ce.id === opts.activeCourseId))
       ? opts.activeCourseId
       : courseEntries[0].id;
     const activeCourseObj = courseEntries.find((c) => c.id === activeCourseId) || courseEntries[0];
     const courseItems = byCourse.get(activeCourseId) || [];
 
-    const tree = buildFolderTree(courseItems);
+    const tree = buildFolderTree(courseItems, activeCourseObj.teamsFolders || []);
     const reqPath = Array.isArray(opts.currentPath) ? opts.currentPath : ['General'];
     const { node: curNode, resolvedPath } = resolveNodeByPath(tree, reqPath);
     const activeDepth = resolvedPath.length;
@@ -595,6 +652,7 @@
   global.MasarTeamsExplorer = {
     SOURCE_META,
     FILTER_TYPES,
+    cleanAttachmentName,
     getItemSource,
     getSourceLabel,
     detectFileType,

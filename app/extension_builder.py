@@ -33,7 +33,7 @@ def build_extension_files(app_url: str, sync_token: str, allowed_groups: list) -
     manifest = {
         "manifest_version": 3,
         "name": "Masar Auto-Sync — Microsoft Teams & WhatsApp Web",
-        "version": "4.3.0",
+        "version": "4.4.0",
         "description": "Resilient background sync for Microsoft Teams multi-channel courses, Assignments, Calendar, Shared PDFs, WhatsApp Web & chunked diff-publish to Masar Central Catalog.",
         "permissions": ["storage", "activeTab", "scripting", "tabs", "contextMenus", "sidePanel", "notifications"],
         "host_permissions": list(dict.fromkeys([
@@ -127,8 +127,8 @@ const MAX_SYNC_LOG = 30;
 const PDF_CONCURRENCY = 1;
 const FOLDER_MIN_DELAY_MS = 3000;
 const FOLDER_MAX_DELAY_MS = 5000;
-const MAX_CRAWL_DEPTH = 6;
-const MAX_FOLDERS_PER_COURSE = 60;
+const MAX_CRAWL_DEPTH = 8;
+const MAX_FOLDERS_PER_COURSE = 120;
 const CATALOG_CHUNK_MAX_BYTES = 6 * 1024 * 1024;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const humanDelay = (minMs = FOLDER_MIN_DELAY_MS, maxMs = FOLDER_MAX_DELAY_MS) =>
@@ -655,6 +655,14 @@ async function executePushSync(msg, sender) {
     return { ok: false, error: 'رابط خادم مسار غير مسموح به — تحقق من إعدادات الإضافة.' };
   }
   const incomingSourceType = msg.sourceType || 'teams';
+  if (incomingSourceType === 'teams') {
+    const senderUrl = String((sender && sender.url) || '').toLowerCase();
+    const fromInternal = !sender || !sender.tab;
+    const isAllowedTeamsSender = /^https:\/\/(?:[a-z0-9-]+\.)*(?:teams\.microsoft\.com|teams\.cloud\.microsoft|cloud\.microsoft|teams\.live\.com|sharepoint(?:-df)?\.com|assignments\.onenote\.com)(?:\/|$)/.test(senderUrl);
+    if (!fromInternal && !isAllowedTeamsSender) {
+      return { ok: false, error: 'مصدر غير مصرح به لبيانات Teams.' };
+    }
+  }
   if (incomingSourceType === 'whatsapp') {
     const senderUrl = String((sender && sender.url) || '');
     const fromInternal = !sender || !sender.tab;
@@ -724,6 +732,20 @@ async function executePushSync(msg, sender) {
     const fp = 'sf:' + simpleHash(normCourse(guess) + '|' + (sf.folder || '') + '|' + sf.name + '|' + (sf.downloadUrl || ''));
     return !sentSet.has(fp);
   });
+  const sanitizeCtrlBidi = (v, maxLen) => String(v || '').replace(/[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, maxLen);
+  const filteredSharedFolders = (Array.isArray(msg.sharedFolders) ? msg.sharedFolders.slice(0, 300) : [])
+    .filter((f) => f && typeof f === 'object')
+    .map((f) => {
+      const rawPath = Array.isArray(f.path) ? f.path : (Array.isArray(f.folderPath) ? f.folderPath : String(f.folder || '').split('/'));
+      const cleanPath = rawPath.map((s) => sanitizeCtrlBidi(s, 80)).filter((s) => s && s !== '.' && s !== '..').slice(0, 8);
+      return cleanPath.length ? {
+        folder: cleanPath.join(' / ').slice(0, 300),
+        path: cleanPath,
+        modifiedAt: sanitizeCtrlBidi(f.modifiedAt, 80),
+        modifiedBy: sanitizeCtrlBidi(f.modifiedBy, 120),
+      } : null;
+    })
+    .filter(Boolean);
 
   const pageText = typeof msg.pageText === 'string' ? msg.pageText.trim() : '';
   const pageLinks = Array.isArray(msg.pageLinks) ? msg.pageLinks : [];
@@ -754,7 +776,7 @@ async function executePushSync(msg, sender) {
         : [],
     }));
 
-  if (newCourses.length === 0 && filteredItems.length === 0 && filteredStructured.length === 0 && filteredSharedFiles.length === 0 && sanitizedChatMsgs.length === 0 && !shouldSendPageText) {
+  if (newCourses.length === 0 && filteredItems.length === 0 && filteredStructured.length === 0 && filteredSharedFiles.length === 0 && filteredSharedFolders.length === 0 && sanitizedChatMsgs.length === 0 && !shouldSendPageText) {
     return { ok: true, accepted: 0, addedCount: 0, updatedCount: 0, duplicateCount: 0, coursesAccepted: 0, skipped: true };
   }
 
@@ -790,6 +812,7 @@ async function executePushSync(msg, sender) {
     items: filteredItems,
     structuredItems: filteredStructured,
     sharedFiles: filteredSharedFiles,
+    sharedFolders: filteredSharedFolders,
     chatMessages: sanitizedChatMsgs,
     groupSubtitle: incomingSourceType === 'whatsapp' && typeof msg.groupSubtitle === 'string' ? msg.groupSubtitle.slice(0, 120) : '',
     membersCount: incomingSourceType === 'whatsapp' ? Math.max(0, Math.min(100000, parseInt(msg.membersCount || 0, 10) || 0)) : 0,
@@ -1298,9 +1321,9 @@ const SweepRunner = {
 
   async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = []) {
     const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || []] });
-    const files = [], folders = new Set(), folderItemsMap = new Map();
+    const files = [], folders = new Set(), folderItemsMap = new Map(), discoveredFoldersMap = new Map();
     const seenFileKeys = new Set();
-    let usedRest = false, activeCourse = courseFallback || '', channelUrl = '', siteUrl = '', sharePointFrameId = null;
+    let usedRest = false, hasClassMaterialsRest = false, activeCourse = courseFallback || '', channelUrl = '', siteUrl = '', sharePointFrameId = null;
     let circuitBroken = false, circuitStatus = 0, breadcrumbPath = [], rowSignature = '';
     for (const fr of frameResults || []) {
       const r = fr && fr.result;
@@ -1312,6 +1335,7 @@ const SweepRunner = {
       }
       if (r.usedRest) {
         usedRest = true;
+        if (r.hasClassMaterialsRest) hasClassMaterialsRest = true;
         if (typeof fr.frameId === 'number') sharePointFrameId = fr.frameId;
       }
       if (r.siteUrl && !siteUrl) {
@@ -1339,10 +1363,29 @@ const SweepRunner = {
           folderItemsMap.set(fi.name.toLowerCase(), fi);
         }
       }
+      for (const df of (r.discoveredFolders || [])) {
+        if (!df) continue;
+        const fp = Array.isArray(df.folderPath) ? df.folderPath.map((s) => String(s || '').trim()).filter(Boolean) : String(df.folder || '').split('/').map((s) => s.trim()).filter(Boolean);
+        if (!fp.length) continue;
+        const fk = fp.join('/').toLowerCase();
+        const prev = discoveredFoldersMap.get(fk);
+        if (!prev) {
+          discoveredFoldersMap.set(fk, {
+            folder: fp.join(' / '),
+            path: fp,
+            modifiedAt: String(df.modifiedAt || ''),
+            modifiedBy: String(df.modifiedBy || ''),
+          });
+        } else {
+          if (!prev.modifiedAt && df.modifiedAt) prev.modifiedAt = String(df.modifiedAt);
+          if (!prev.modifiedBy && df.modifiedBy) prev.modifiedBy = String(df.modifiedBy);
+        }
+      }
     }
     const finalCourse = activeCourse || courseFallback || '';
     return {
       usedRest,
+      hasClassMaterialsRest,
       circuitBroken,
       circuitStatus,
       siteUrl,
@@ -1354,6 +1397,7 @@ const SweepRunner = {
       files: files.map((f) => ({ ...f, courseGuess: finalCourse || f.courseGuess || '' })),
       folders: Array.from(folders),
       folderItems: Array.from(folderItemsMap.values()),
+      discoveredFolders: Array.from(discoveredFoldersMap.values()),
     };
   },
 
@@ -1430,6 +1474,30 @@ const SweepRunner = {
         }
       }
       state.allFolders.add(nextFolderLabel);
+      if (state.allFolderEntries) {
+        const parentMeta = state.folderMetaMap ? state.folderMetaMap.get(cleanFld.toLowerCase()) : null;
+        if (!state.allFolderEntries.has(pathKey)) {
+          state.allFolderEntries.set(pathKey, {
+            folder: nextFolderLabel,
+            path: [...nextPath],
+            modifiedAt: (parentMeta && parentMeta.modifiedAt) || '',
+            modifiedBy: (parentMeta && parentMeta.modifiedBy) || '',
+          });
+        }
+        for (const fi of (sub.folderItems || [])) {
+          if (!fi || !fi.name) continue;
+          const childPath = [...nextPath, String(fi.name).trim()];
+          const childKey = childPath.join('/').toLowerCase();
+          if (!state.allFolderEntries.has(childKey)) {
+            state.allFolderEntries.set(childKey, {
+              folder: childPath.join(' / '),
+              path: childPath,
+              modifiedAt: String(fi.modifiedAt || ''),
+              modifiedBy: String(fi.modifiedBy || ''),
+            });
+          }
+        }
+      }
 
       if (sub.folders.length > 0 && nextPath.length < MAX_CRAWL_DEPTH) {
         await this.crawlSharedFolderTree(tabId, resolvedCourse, nextPath, sub.folders, progressLabel, basePct, skipSiteUrls, state);
@@ -1437,8 +1505,8 @@ const SweepRunner = {
       }
 
       // Navigate cleanly back to parent folder in the exact SharePoint frame that was clicked!
-      const parentLabel = pathStack[pathStack.length - 1] || 'General';
-      const isLeavingRootReplacement = nextPath.length === 2;
+      const parentLabel = pathStack.length === 0 ? 'Documents' : (pathStack[pathStack.length - 1] || 'General');
+      const isLeavingRootReplacement = pathStack.length === 0 || nextPath.length === 2;
       const backTarget = activeFrameId !== null ? { tabId, frameIds: [activeFrameId] } : { tabId, allFrames: true };
       const backRes = await chrome.scripting.executeScript({
         target: backTarget,
@@ -1476,7 +1544,7 @@ const SweepRunner = {
       base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls);
       if (base.circuitBroken) break;
       if (base.usedRest && (base.files.length > 0 || attempt >= 2)) break;
-      if (!base.usedRest && base.files.length > 0 && attempt >= 3) break;
+      if (!base.usedRest && (base.files.length > 0 || base.folders.length > 0) && attempt >= 2) break;
     }
 
     const resolvedCourse = courseName || base.activeCourse;
@@ -1493,7 +1561,11 @@ const SweepRunner = {
       };
     }
 
-    const rootStack = ['General'];
+    const hasGeneralFolderRow = base.folders.some((f) => /^(general|عامة)$/i.test(String(f || '').trim()));
+    const isAtLibraryRoot = !base.usedRest && (hasGeneralFolderRow || (Array.isArray(base.breadcrumbPath) && base.breadcrumbPath.length === 0 && base.folders.length > 0 && base.files.length === 0));
+    const rootStack = isAtLibraryRoot
+      ? []
+      : (Array.isArray(base.breadcrumbPath) && base.breadcrumbPath.length > 0 ? [...base.breadcrumbPath] : ['General']);
     const allFiles = base.files.map((f) => {
       if (Array.isArray(f.folderPath) && f.folderPath.length > 0) return f;
       const segs = String(f.folder || 'General').split('/').map((s) => s.trim()).filter(Boolean);
@@ -1501,19 +1573,56 @@ const SweepRunner = {
     });
     const seenKeys = new Set(allFiles.map((f) => ((f.folderPath || [f.folder || 'General']).join('/') + '|' + String(f.name || '')).toLowerCase()));
     const allFolders = new Set(base.folders);
+    const allFolderEntries = new Map();
+    const folderMetaMap = new Map();
+    for (const fi of (base.folderItems || [])) {
+      if (fi && fi.name) folderMetaMap.set(String(fi.name).trim().toLowerCase(), fi);
+    }
+    const registerFolderEntry = (pathArr, modAt = '', modBy = '') => {
+      const cleanArr = (pathArr || []).map((s) => String(s || '').trim()).filter(Boolean);
+      if (!cleanArr.length) return;
+      const fk = cleanArr.join('/').toLowerCase();
+      const prev = allFolderEntries.get(fk);
+      if (!prev) {
+        allFolderEntries.set(fk, {
+          folder: cleanArr.join(' / '),
+          path: cleanArr,
+          modifiedAt: String(modAt || ''),
+          modifiedBy: String(modBy || ''),
+        });
+      } else {
+        if (!prev.modifiedAt && modAt) prev.modifiedAt = String(modAt);
+        if (!prev.modifiedBy && modBy) prev.modifiedBy = String(modBy);
+      }
+    };
+    for (const df of (base.discoveredFolders || [])) {
+      registerFolderEntry(df.path || String(df.folder || '').split('/'), df.modifiedAt, df.modifiedBy);
+    }
+    for (const fi of (base.folderItems || [])) {
+      if (!fi || !fi.name) continue;
+      registerFolderEntry([...rootStack, fi.name], fi.modifiedAt, fi.modifiedBy);
+    }
 
-    if (!base.usedRest && base.folders.length > 0) {
+    const cmFolderToCrawl = (base.usedRest && !base.hasClassMaterialsRest)
+      ? base.folders.filter((f) => /^(class materials|مواد الفئة)$/i.test(String(f || '').trim()))
+      : [];
+    const domFoldersToCrawl = !base.usedRest ? base.folders : cmFolderToCrawl;
+
+    if (domFoldersToCrawl.length > 0) {
+      const domStartStack = !base.usedRest ? rootStack : ['General'];
       const crawlState = {
         allFiles,
         allFolders,
+        allFolderEntries,
+        folderMetaMap,
         seenKeys,
-        visitedPaths: new Set(['general']),
+        visitedPaths: new Set(domStartStack.length ? [domStartStack.join('/').toLowerCase()] : []),
         foldersVisited: 0,
         lastSignature: base.rowSignature || '',
         circuitBroken: false,
         circuitStatus: 0,
       };
-      await this.crawlSharedFolderTree(tabId, resolvedCourse, rootStack, base.folders, progressLabel, basePct, skipSiteUrls, crawlState);
+      await this.crawlSharedFolderTree(tabId, resolvedCourse, domStartStack, domFoldersToCrawl, progressLabel, basePct, skipSiteUrls, crawlState);
       if (crawlState.circuitBroken || TeamsSafetyBreaker.isTripped()) {
         return {
           circuitBroken: true,
@@ -1524,6 +1633,7 @@ const SweepRunner = {
           channelUrl: base.channelUrl,
           files: allFiles,
           folders: Array.from(allFolders),
+          folderEntries: Array.from(allFolderEntries.values()),
         };
       }
     }
@@ -1536,6 +1646,7 @@ const SweepRunner = {
       channelUrl: base.channelUrl,
       files: allFiles,
       folders: Array.from(allFolders),
+      folderEntries: Array.from(allFolderEntries.values()),
     };
   },
 
@@ -1595,15 +1706,25 @@ const SweepRunner = {
     const seenSiteUrls = [];
     const collectedCourses = [];
 
-    const pushSharedInChunks = async (cname, chUrl, fileList, spFrameId) => {
+    const pushSharedInChunks = async (cname, chUrl, fileList, spFrameId, folderEntries = []) => {
       let cAdd = 0, cUpd = 0, cDup = 0;
+      if (!fileList.length && folderEntries.length) {
+        const res = await executePushSync({
+          type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: cname, activeCourse: cname,
+          sourceTabId: tabId, sharePointFrameId: spFrameId,
+          channelUrl: chUrl || '', confirmedCoursesOnly: true, courses: [cname],
+          items: [], sharedFiles: [], sharedFolders: folderEntries.slice(0, 300), force: true,
+        });
+        if (!res.ok) return { ok: false, error: res.error };
+        return { ok: true, addedCount: res.addedCount || 0, updatedCount: res.updatedCount || 0, duplicateCount: res.duplicateCount || 0 };
+      }
       for (let off = 0; off < fileList.length; off += 40) {
         const chunk = fileList.slice(off, off + 40);
         const res = await executePushSync({
           type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: cname, activeCourse: cname,
           sourceTabId: tabId, sharePointFrameId: spFrameId,
           channelUrl: chUrl || '', confirmedCoursesOnly: true, courses: [cname],
-          items: [], sharedFiles: chunk, force: true,
+          items: [], sharedFiles: chunk, sharedFolders: off === 0 ? folderEntries.slice(0, 300) : [], force: true,
         });
         if (!res.ok) return { ok: false, error: res.error };
         cAdd += res.addedCount || 0;
@@ -1639,7 +1760,7 @@ const SweepRunner = {
         totalPdfs += coursePdfCount;
         collectedCourses.push({ name: cname, teamsChannel: cname, files: shared.files, sharePointFrameId: shared.sharePointFrameId });
         if (!collectOnly) {
-          const res = await pushSharedInChunks(cname, shared.channelUrl || '', shared.files, shared.sharePointFrameId);
+          const res = await pushSharedInChunks(cname, shared.channelUrl || '', shared.files, shared.sharePointFrameId, shared.folderEntries || []);
           if (res.ok) {
             added += res.addedCount || 0;
             updated += res.updatedCount || 0;
@@ -1651,6 +1772,10 @@ const SweepRunner = {
             perCourseLog.push('✗ ' + cname + ': ' + res.error);
           }
         }
+      } else if (!collectOnly && Array.isArray(shared.folderEntries) && shared.folderEntries.length > 0) {
+        const fres = await pushSharedInChunks(cname, shared.channelUrl || '', [], shared.sharePointFrameId, shared.folderEntries);
+        if (fres.ok) perCourseLog.push('• ' + cname + ': تم مزامنة ' + shared.folderEntries.length + ' مجلد (بدون ملفات)');
+        else { errs.push(fres.error); perCourseLog.push('✗ ' + cname + ': ' + fres.error); }
       } else {
         perCourseLog.push('• ' + cname + ': لم تُرصد ملفات جديدة في Shared');
       }
@@ -1753,6 +1878,25 @@ const SweepRunner = {
               statusText: 'تم إيقاف السحب مؤقتاً لحماية حساب Teams (استجابة ' + (shared.circuitStatus || TeamsSafetyBreaker.status || 401) + '). انتظر قليلاً وتأكد أن الجلسة فعّالة ثم أعد المحاولة.',
               statusKind: 'err',
             });
+          } else if (!shared.files.length && Array.isArray(shared.folderEntries) && shared.folderEntries.length > 0) {
+            const fres = await executePushSync({
+              type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: cname, activeCourse: cname,
+              sourceTabId: tabId, sharePointFrameId: shared.sharePointFrameId,
+              channelUrl: shared.channelUrl || '', confirmedCoursesOnly: true,
+              courses: shared.activeCourse ? [shared.activeCourse] : [], items: [],
+              sharedFiles: [], sharedFolders: shared.folderEntries.slice(0, 300), force: true,
+            });
+            if (!fres.ok) {
+              await this.updateState({ running: false, pct: 0, statusText: 'فشلت مزامنة المجلدات:\n' + (fres.error || 'خطأ غير معروف'), statusKind: 'err' });
+            } else {
+              await this.updateState({
+                running: false,
+                pct: 100,
+                label: 'اكتمل',
+                statusText: 'تمت مزامنة ' + shared.folderEntries.length + ' مجلد داخل Shared لـ «' + cname + '» (لا توجد ملفات حالياً) ✓',
+                statusKind: 'ok',
+              });
+            }
           } else if (!shared.files.length) {
             await this.updateState({
               running: false,
@@ -1773,7 +1917,7 @@ const SweepRunner = {
                 type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: cname, activeCourse: cname,
                 sourceTabId: tabId, sharePointFrameId: shared.sharePointFrameId,
                 channelUrl: shared.channelUrl || '', confirmedCoursesOnly: true,
-                courses: shared.activeCourse ? [shared.activeCourse] : [], items: [], sharedFiles: chunk, force: true,
+                courses: shared.activeCourse ? [shared.activeCourse] : [], items: [], sharedFiles: chunk, sharedFolders: off === 0 ? (shared.folderEntries || []).slice(0, 300) : [], force: true,
               });
               if (!res.ok) { errMsg = res.error || 'فشلت المزامنة.'; break; }
               sentFiles += chunk.length;
@@ -2453,7 +2597,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         </svg>
       </div>
       <div>
-        <h1>مسار — المزامنة v4.3</h1>
+        <h1>مسار — المزامنة v4.4</h1>
         <small>Teams Multi-Channel · PDF · WhatsApp</small>
       </div>
     </div>
@@ -5476,8 +5620,9 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
   };
   const host = location.hostname.toLowerCase();
   const isSp = isSpHost(host) || isOneDriveHost(host);
-  const fileExtRe = /\.(pdf|docx?|pptx?|xlsx?|csv|zip|rar|7z|mp4|mkv|mov|avi|png|jpe?g|txt|java|py|cpp|c|h|ipynb|html|js)$/i;
-  const ignoreRowRe = /^(name|modified|modified by|file size|type|add column|all documents|in messages|add view|share|copy link|documents|general|microsoft teams|الاسم|تاريخ التعديل|تم التعديل بواسطة)$/i;
+  const fileExtRe = /\.(pdf|docx?|pptx?|ppsx|xlsx?|csv|zip|rar|7z|tar|gz|bz2|mp4|mkv|mov|avi|webm|mp3|m4a|wav|png|jpe?g|webp|gif|bmp|heic|svg|txt|md|rtf|odt|ods|json|xml|sql|java|py|cpp|c|h|cs|ts|tsx|jsx|ipynb|html|js|m|mat|r|rmd|pbix|apk|exe|iso)$/i;
+  const ignoreRowRe = /^(name|modified|modified by|file size|type|add column|all documents|in messages|in channels|add view|share|copy link|documents|microsoft teams|الاسم|تاريخ التعديل|تم التعديل بواسطة)$/i;
+  const cleanBidi = (s) => String(s || '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim();
   const ignoreCourseRe = /^(general|posts|shared|files|microsoft teams|all teams|teams|documents|activity|chat|عامة|الملفات|المشتركة)$/i;
   const junkFileRe = /^(~\$|\.|desktop\.ini$|thumbs\.db$)/i;
   const skipExtRe = /\.(tmp|url|lnk)$/i;
@@ -5487,6 +5632,12 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
     const ctx = window._spPageContextInfo || {};
     let siteUrl = (ctx.webAbsoluteUrl && isSpUrl(ctx.webAbsoluteUrl)) ? String(ctx.webAbsoluteUrl).replace(/\/+$/, '') : '';
     let sitePath = siteUrl && ctx.webServerRelativeUrl ? safeDecode(ctx.webServerRelativeUrl).replace(/\/+$/, '') : '';
+    if (siteUrl && !sitePath) {
+      try {
+        const spm = safeDecode(new URL(siteUrl).pathname).match(/^(\/(?:sites|teams)\/[^/?#]+)/i);
+        if (spm) sitePath = spm[1].replace(/\/+$/, '');
+      } catch {}
+    }
     let rootFolder = '';
     const webTitle = (ctx.webTitle && !ignoreCourseRe.test(clean(ctx.webTitle))) ? clean(ctx.webTitle) : '';
 
@@ -5605,7 +5756,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
     return false;
   };
 
-  const results = { usedRest: false, siteUrl: '', activeCourse: courseFallback || '', currentFolder: 'General', channelUrl: location.href, files: [], folders: [] };
+  const results = { usedRest: false, hasClassMaterialsRest: false, siteUrl: '', activeCourse: courseFallback || '', currentFolder: 'General', channelUrl: location.href, files: [], folders: [], discoveredFolders: [] };
 
   if (!isSp && !results.activeCourse) {
     const hdrSels = [
@@ -5689,8 +5840,23 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
       const collectedMeta = [];
       const seenPaths = new Set();
       const visitedFolders = new Set();
-      const REST_MAX_DEPTH = 6;
-      const REST_MAX_FOLDERS = 60;
+      const discoveredFolders = [];
+      const seenDiscFolders = new Set();
+      const recordDiscFolder = (segs, modAt = '', modBy = '') => {
+        const cleanSegs = (segs || []).map((s) => cleanBidi(String(s || '').trim())).filter(Boolean);
+        if (!cleanSegs.length) return;
+        const fk = cleanSegs.join('/').toLowerCase();
+        if (seenDiscFolders.has(fk)) return;
+        seenDiscFolders.add(fk);
+        discoveredFolders.push({
+          folder: cleanSegs.join(' / '),
+          folderPath: cleanSegs,
+          modifiedAt: String(modAt || ''),
+          modifiedBy: String(modBy || ''),
+        });
+      };
+      const REST_MAX_DEPTH = 8;
+      const REST_MAX_FOLDERS = 120;
       let restCircuitBroken = false;
       let restCircuitStatus = 0;
 
@@ -5706,8 +5872,18 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
         return 'other';
       };
 
-      const fetchSpFolder = async (folderPath, labelPrefix, depth) => {
+      const isSafeSpRelPath = (rawP, confineBase) => {
+        const p = String(rawP || '').replace(/\/+$/, '');
+        if (!p || /[\x00-\x1f\x7f\\]/.test(p) || p.split('/').some((seg) => seg === '..' || seg === '.')) return false;
+        const base = String(confineBase || '').toLowerCase().replace(/\/+$/, '');
+        if (!base) return false;
+        const pLow = p.toLowerCase();
+        return pLow === base || pLow.startsWith(base + '/');
+      };
+      const fetchSpFolder = async (folderPath, labelPrefix, depth, confineRoot = '') => {
         if (!siteUrl || restCircuitBroken || visitedFolders.size >= REST_MAX_FOLDERS) return false;
+        const effConfine = confineRoot || libRoot || sitePath;
+        if (!isSafeSpRelPath(folderPath, effConfine)) return false;
         const fpKey = String(folderPath || '').toLowerCase().replace(/\/+$/, '');
         if (!fpKey || visitedFolders.has(fpKey)) return false;
         visitedFolders.add(fpKey);
@@ -5743,10 +5919,14 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
 
         const folderSegs = (labelPrefix || 'General').split('/').map((s) => s.trim()).filter(Boolean);
         const normLabel = folderSegs.join(' / ') || 'General';
+        if (labelPrefix) {
+          recordDiscFolder(folderSegs, d.TimeLastModified ? String(d.TimeLastModified).slice(0, 10) : '', '');
+        }
         const spFiles = (d.Files && (d.Files.results || d.Files)) || [];
         for (const f of spFiles) {
           if (!f || !f.Name) continue;
-          const fname = String(f.Name);
+          const rawFname = String(f.Name);
+          const fname = cleanBidi(rawFname) || rawFname;
           if (junkFileRe.test(fname) || skipExtRe.test(fname)) continue;
           const rel = f.ServerRelativeUrl || '';
           const relKey = rel.toLowerCase() || (normLabel + '|' + fname).toLowerCase();
@@ -5780,16 +5960,18 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
         for (const sub of spFolders) {
           if (restCircuitBroken || visitedFolders.size >= REST_MAX_FOLDERS) break;
           if (!sub || !sub.Name) continue;
-          const sname = String(sub.Name);
-          if (sname === 'Forms' || sname.startsWith('_') || sname.startsWith('.')) continue;
+          const sname = cleanBidi(String(sub.Name));
+          if (!sname || sname === 'Forms' || sname.startsWith('_') || sname.startsWith('.')) continue;
           if (depth === 0 || (depth === 1 && /^general$/i.test(labelPrefix))) results.folders.push(sname);
+          const basePrefix = labelPrefix ? labelPrefix : (/^(class materials|مواد الفئة)$/i.test(sname) ? 'General' : '');
+          const nextLabel = basePrefix ? (basePrefix + ' / ' + sname) : sname;
+          const subModAt = sub.TimeLastModified ? String(sub.TimeLastModified).slice(0, 10) : '';
+          recordDiscFolder(nextLabel.split('/'), subModAt, '');
           if (depth < REST_MAX_DEPTH && sub.ServerRelativeUrl) {
-            const confinePrefix = String(libRoot || sitePath || '').toLowerCase().replace(/\/+$/, '');
+            const confinePrefix = String(confineRoot || libRoot || sitePath || '').toLowerCase().replace(/\/+$/, '');
             const subRelLow = String(sub.ServerRelativeUrl || '').toLowerCase();
             if (confinePrefix && !subRelLow.startsWith(confinePrefix + '/')) continue;
-            const basePrefix = labelPrefix ? labelPrefix : (/^class materials$/i.test(sname) ? 'General' : '');
-            const nextLabel = basePrefix ? (basePrefix + ' / ' + sname) : sname;
-            await fetchSpFolder(sub.ServerRelativeUrl, nextLabel, depth + 1);
+            await fetchSpFolder(sub.ServerRelativeUrl, nextLabel, depth + 1, confineRoot || libRoot || sitePath);
           }
         }
         return true;
@@ -5797,13 +5979,54 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
 
       let ok = false;
       if (siteUrl && libRoot) {
-        ok = await fetchSpFolder(libRoot, '', 0);
+        ok = await fetchSpFolder(libRoot, '', 0, libRoot);
       }
       if (!restCircuitBroken && (!ok || collectedMeta.length === 0) && siteUrl && rootFolder) {
-        const okGen = await fetchSpFolder(rootFolder, 'General', 1);
+        const okGen = await fetchSpFolder(rootFolder, 'General', 1, libRoot || sitePath);
         ok = ok || okGen;
-        if (!restCircuitBroken && sitePath) {
-          await fetchSpFolder(sitePath + '/Shared Documents/Class Materials', 'General / Class Materials', 1);
+      }
+
+      // CRITICAL FIX (Teams for Education): Class Materials is a SEPARATE SharePoint Document Library!
+      // Always discover & crawl it even when Shared Documents already returned files.
+      let cmLibCrawled = false;
+      if (!restCircuitBroken && siteUrl) {
+        try {
+          const listsResp = await fetch(
+            siteUrl + "/_api/web/lists?$filter=" + encodeURIComponent("BaseTemplate eq 101 and Hidden eq false") + "&$select=Title,RootFolder/ServerRelativeUrl&$expand=RootFolder",
+            { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' }
+          );
+          if (listsResp.status === 401 || listsResp.status === 429 || isSpAuthRedirect(listsResp)) {
+            restCircuitBroken = true;
+            restCircuitStatus = spFailStatus(listsResp);
+          } else if (listsResp.ok) {
+            const lData = await listsResp.json();
+            const lArr = (lData && lData.d && (lData.d.results || lData.d)) || [];
+            for (const lst of lArr) {
+              if (restCircuitBroken || visitedFolders.size >= REST_MAX_FOLDERS) break;
+              const lTitle = cleanBidi(String((lst && lst.Title) || ''));
+              const lRoot = (lst && lst.RootFolder && lst.RootFolder.ServerRelativeUrl) ? String(lst.RootFolder.ServerRelativeUrl).replace(/\/+$/, '') : '';
+              if (!lRoot) continue;
+              const isClassMaterials = /^(class materials|مواد الفئة)$/i.test(lTitle) || /\/class materials$/i.test(lRoot);
+              if (!isClassMaterials) continue;
+              if (!sitePath || !isSafeSpRelPath(lRoot, sitePath)) continue;
+              await new Promise((r) => setTimeout(r, 600 + Math.floor(Math.random() * 400)));
+              const okCm = await fetchSpFolder(lRoot, 'General / Class Materials', 1, lRoot);
+              if (okCm) { cmLibCrawled = true; ok = true; }
+            }
+          }
+        } catch {}
+      }
+      if (!restCircuitBroken && siteUrl && sitePath && !cmLibCrawled) {
+        const cmCandidates = [
+          { path: sitePath + '/Class Materials', confine: sitePath + '/Class Materials' },
+          { path: sitePath + '/Shared Documents/General/Class Materials', confine: libRoot || sitePath },
+          { path: sitePath + '/Shared Documents/Class Materials', confine: libRoot || sitePath },
+        ];
+        for (const cand of cmCandidates) {
+          if (restCircuitBroken || visitedFolders.size >= REST_MAX_FOLDERS) break;
+          if (visitedFolders.has(cand.path.toLowerCase())) continue;
+          const okCm = await fetchSpFolder(cand.path, 'General / Class Materials', 1, cand.confine);
+          if (okCm) { cmLibCrawled = true; ok = true; break; }
         }
       }
       if (restCircuitBroken) {
@@ -5830,7 +6053,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
             const buf = await blob.arrayBuffer();
             const bytes = new Uint8Array(buf);
             const isPdf = bytes.length >= 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46;
-            const isImg = ctype.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(String(dlUrl || '').split('?')[0]);
+            const isImg = (ctype.startsWith('image/') && !ctype.includes('svg')) || /\.(png|jpe?g|webp|gif)$/i.test(String(dlUrl || '').split('?')[0]);
             if (!isPdf && !isImg) return null;
             const chunks = [];
             const step = 0x8000;
@@ -5871,6 +6094,12 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
         }
 
         results.files = collectedMeta;
+        results.discoveredFolders = discoveredFolders;
+        results.hasClassMaterialsRest = Boolean(
+          cmLibCrawled
+          || collectedMeta.some((f) => String(f.folder || '').toLowerCase().includes('class materials'))
+          || discoveredFolders.some((d) => String(d.folder || '').toLowerCase().includes('class materials'))
+        );
         results.usedRest = true;
         results.currentFolder = 'Shared Documents';
         return results;
@@ -5906,77 +6135,132 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls) {
   const rowSelectorB = isSp
     ? '[data-automationid="DetailsRow"], [role="row"][data-item-index], [role="row"][aria-rowindex], [role="grid"] [role="row"], [role="treegrid"] [role="row"], [data-testid="list-row"], [data-automationid="list-row"]'
     : '[data-automationid="DetailsRow"], [role="row"][data-item-index], [role="row"][aria-rowindex]';
-  const rows = Array.from(document.querySelectorAll(rowSelectorB));
   const seenNames = new Set();
-  for (const row of rows) {
-    if (row.getAttribute('aria-rowindex') === '1' || row.querySelector('[role="columnheader"]')) continue;
-    const nameEl = row.querySelector('[data-automationid="FieldRenderer-name"], [data-automationid="name"], [data-automationid="field-LinkFilename"], [data-automationid*="LinkFilename" i], [data-automationid*="heroField" i]')
-      || row.querySelector('[role="rowheader"] button, [role="rowheader"] a, [role="rowheader"] [title], [role="rowheader"]')
-      || row.querySelector('[role="gridcell"] button, [role="gridcell"] a')
-      || row.querySelector('button[title*="."], a[title*="."], span[title*="."]');
-    const rawNameAttr = nameEl ? nameEl.getAttribute('title') : '';
-    const rawNameText = nameEl ? nameEl.textContent : '';
-    const titleChild = (nameEl && !rawNameAttr && !fileExtRe.test(clean(rawNameText))) ? nameEl.querySelector('[title]') : null;
-    let name = clean(rawNameAttr || (titleChild && titleChild.getAttribute('title')) || rawNameText);
-    const cells = Array.from(row.querySelectorAll('[role="gridcell"], [data-automationid="DetailsRowCell"]')).filter((c) => !nameEl || !c.contains(nameEl)).map((c) => clean(c.textContent)).filter(Boolean);
-    if (!name && cells.length > 0) name = cells[0];
-    if (!name || name.length < 2 || name.length > 140 || ignoreRowRe.test(name) || junkFileRe.test(name) || seenNames.has(name.toLowerCase())) continue;
-    seenNames.add(name.toLowerCase());
+  const collectVisibleRows = () => {
+    let added = 0;
+    const rows = Array.from(document.querySelectorAll(rowSelectorB));
+    for (const row of rows) {
+      if (row.getAttribute('aria-rowindex') === '1' || row.querySelector('[role="columnheader"]')) continue;
+      const nameEl = row.querySelector('[data-automationid="FieldRenderer-name"], [data-automationid="name"], [data-automationid="field-LinkFilename"], [data-automationid*="LinkFilename" i], [data-automationid*="heroField" i]')
+        || row.querySelector('[role="rowheader"] button, [role="rowheader"] a, [role="rowheader"] [title], [role="rowheader"]')
+        || row.querySelector('[role="gridcell"] button, [role="gridcell"] a')
+        || row.querySelector('button[title*="."], a[title*="."], span[title*="."]');
+      const rawNameAttr = nameEl ? nameEl.getAttribute('title') : '';
+      const rawNameText = nameEl ? nameEl.textContent : '';
+      const titleChild = (nameEl && !rawNameAttr && !fileExtRe.test(clean(rawNameText))) ? nameEl.querySelector('[title]') : null;
+      let name = cleanBidi(clean(rawNameAttr || (titleChild && titleChild.getAttribute('title')) || rawNameText));
+      const cells = Array.from(row.querySelectorAll('[role="gridcell"], [data-automationid="DetailsRowCell"]')).filter((c) => !nameEl || !c.contains(nameEl)).map((c) => cleanBidi(clean(c.textContent))).filter(Boolean);
+      if (!name && cells.length > 0) name = cells[0];
+      if (!name || name.length < 2 || name.length > 140 || ignoreRowRe.test(name) || junkFileRe.test(name) || seenNames.has(name.toLowerCase())) continue;
+      seenNames.add(name.toLowerCase());
+      added++;
 
-    const linkEl = row.querySelector('a[href^="https://"]');
-    const rowUrl = linkEl ? linkEl.href : location.href;
-    const otherCells = cells.filter((c) => c !== name);
-    const looksLikeFile = fileExtRe.test(name) || Boolean(row.querySelector('[data-icon-name*="PDF" i], [data-icon-name*="Doc" i], [data-icon-name*="Video" i], [aria-label*=".pdf" i], [aria-label*="pdf" i], img[alt*="pdf" i], img[src*="pdf" i]'));
-    const looksLikeFolder = !looksLikeFile && (Boolean(row.querySelector('[data-icon-name*="Folder" i], [aria-label*="Folder" i], svg[class*="folder" i]')) || (!name.includes('.') && name.length <= 50));
+      const linkEl = row.querySelector('a[href^="https://"]');
+      const rowUrl = linkEl ? linkEl.href : location.href;
+      const otherCells = cells.filter((c) => c !== name);
+      const hasFolderIcon = Boolean(row.querySelector('[data-icon-name*="Folder" i], [aria-label*="Folder" i], [data-automationid*="folder" i], svg[class*="folder" i], img[src*="folder" i]'));
+      const hasFileIcon = Boolean(row.querySelector('[data-icon-name*="PDF" i], [data-icon-name*="Doc" i], [data-icon-name*="Video" i], [aria-label*=".pdf" i], [aria-label*="pdf" i], img[alt*="pdf" i], img[src*="pdf" i]'));
+      const looksLikeFile = !hasFolderIcon && (fileExtRe.test(name) || hasFileIcon);
+      const looksLikeFolder = hasFolderIcon || (!looksLikeFile && !name.includes('.') && name.length <= 60);
 
-    if (looksLikeFile) {
-      const derivedRel = (currentRelFolderB && name) ? (currentRelFolderB.replace(/\/+$/, '') + '/' + name) : '';
-      const safeRelB = derivedRel.replace(/'/g, "''");
-      const restValueUrlB = (siteUrlB && derivedRel)
-        ? (siteUrlB + "/_api/web/GetFileByServerRelativePath(decodedurl='" + encodeURIComponent(safeRelB) + "')/$value")
-        : '';
-      const dlUrlB = isSpUrl(rowUrl) && rowUrl !== location.href
-        ? rowUrl
-        : ((siteUrlB && derivedRel) ? (siteUrlB + '/_layouts/15/download.aspx?SourceUrl=' + encodeURIComponent(derivedRel)) : '');
-      const viewUrlB = (rowUrl !== location.href)
-        ? rowUrl
-        : (derivedRel && originB ? (originB + derivedRel) : location.href);
-      results.files.push({
-        name,
-        fileType: detectFileTypeDom(name),
-        folder: bcParts.length ? bcParts.join(' / ') : (results.currentFolder || 'General'),
-        folderPath: bcParts.length ? [...bcParts] : [results.currentFolder || 'General'],
-        courseGuess: results.activeCourse,
-        serverRelativeUrl: derivedRel,
-        restValueUrl: restValueUrlB,
-        downloadUrl: dlUrlB,
-        viewUrl: viewUrlB,
-        modifiedAt: otherCells[0] || '',
-        modifiedBy: otherCells[1] || '',
-      });
-    } else if (looksLikeFolder) {
-      results.folders.push(name);
-      results.folderItems.push({
-        name,
-        modifiedAt: otherCells[0] || '',
-        modifiedBy: otherCells[1] || '',
-      });
+      if (looksLikeFile) {
+        const isSafeDomName = Boolean(name && !/[/\\?#\x00-\x1f\x7f]/.test(name) && name !== '.' && name !== '..');
+        const derivedRel = (currentRelFolderB && isSafeDomName) ? (currentRelFolderB.replace(/\/+$/, '') + '/' + name) : '';
+        const safeRelB = derivedRel.replace(/'/g, "''");
+        const restValueUrlB = (siteUrlB && derivedRel)
+          ? (siteUrlB + "/_api/web/GetFileByServerRelativePath(decodedurl='" + encodeURIComponent(safeRelB) + "')/$value")
+          : '';
+        const dlUrlB = isSpUrl(rowUrl) && rowUrl !== location.href
+          ? rowUrl
+          : ((siteUrlB && derivedRel) ? (siteUrlB + '/_layouts/15/download.aspx?SourceUrl=' + encodeURIComponent(derivedRel)) : '');
+        const viewUrlB = (isSpUrl(rowUrl) && rowUrl !== location.href)
+          ? rowUrl
+          : (derivedRel && originB ? (originB + derivedRel) : location.href);
+        results.files.push({
+          name,
+          fileType: detectFileTypeDom(name),
+          folder: bcParts.length ? bcParts.join(' / ') : (results.currentFolder || 'General'),
+          folderPath: bcParts.length ? [...bcParts] : [results.currentFolder || 'General'],
+          courseGuess: results.activeCourse,
+          serverRelativeUrl: derivedRel,
+          restValueUrl: restValueUrlB,
+          downloadUrl: dlUrlB,
+          viewUrl: viewUrlB,
+          modifiedAt: otherCells[0] || '',
+          modifiedBy: otherCells[1] || '',
+        });
+      } else if (looksLikeFolder) {
+        results.folders.push(name);
+        results.folderItems.push({
+          name,
+          modifiedAt: otherCells[0] || '',
+          modifiedBy: otherCells[1] || '',
+        });
+        if (bcParts.length > 0) {
+          const fPath = [...bcParts, name];
+          results.discoveredFolders.push({
+            folder: fPath.join(' / '),
+            folderPath: fPath,
+            modifiedAt: otherCells[0] || '',
+            modifiedBy: otherCells[1] || '',
+          });
+        }
+      }
     }
+    return added;
+  };
+  collectVisibleRows();
+  let scrollHost = null;
+  const gridEl = document.querySelector('[role="grid"], [role="treegrid"], [data-automationid="DetailsRow"]');
+  let anc = gridEl ? gridEl.parentElement : null;
+  while (anc && anc !== document.body) {
+    if (anc.scrollHeight > anc.clientHeight + 60) { scrollHost = anc; break; }
+    anc = anc.parentElement;
+  }
+  if (!scrollHost) {
+    scrollHost = document.querySelector('.ms-ScrollablePane--contentContainer, [data-is-scrollable="true"]');
+  }
+  if (scrollHost && scrollHost.scrollHeight > scrollHost.clientHeight + 60) {
+    let staleSteps = 0;
+    const stepPx = Math.max(320, Math.floor(scrollHost.clientHeight * 0.8));
+    for (let si = 0; si < 12; si++) {
+      const prevTop = scrollHost.scrollTop;
+      scrollHost.scrollTop = Math.min(scrollHost.scrollHeight, prevTop + stepPx);
+      if (scrollHost.scrollTop === prevTop) break;
+      await new Promise((r) => setTimeout(r, 220));
+      const addedNow = collectVisibleRows();
+      if (addedNow === 0) {
+        staleSteps++;
+        if (staleSteps >= 2) break;
+      } else {
+        staleSteps = 0;
+      }
+    }
+    try { scrollHost.scrollTop = 0; } catch {}
   }
   results.rowSignature = [...results.folders, ...results.files.map((f) => f.name)].sort().join('|').slice(0, 600);
   return results;
 }
 
 function clickSharedFolderInFrame(folderName) {
-  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const norm = (s) => String(s || '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
   const target = norm(folderName);
-  for (const el of document.querySelectorAll('[data-automationid="FieldRenderer-name"], [data-automationid="name"], [data-automationid*="LinkFilename" i], [role="rowheader"] button, [role="rowheader"] a, [role="rowheader"] [title], [role="rowheader"], [role="row"] button, [role="row"] a, [role="gridcell"] button, [role="gridcell"] a')) {
-    const txt = norm(el.getAttribute('title') || el.textContent);
-    if (txt === target) {
-      const rect = el.getBoundingClientRect();
+  const rows = document.querySelectorAll('[role="row"], [data-automationid="DetailsRow"], [data-testid="list-row"], [data-automationid="list-row"]');
+  for (const row of rows) {
+    if (row.getAttribute('aria-rowindex') === '1' || row.querySelector('[role="columnheader"]')) continue;
+    if (row.closest('[role="tablist"], [role="tree"], nav, [data-automationid*="breadcrumb" i]')) continue;
+    const candidates = row.querySelectorAll('[data-automationid="FieldRenderer-name"], [data-automationid="name"], [data-automationid*="LinkFilename" i], [role="rowheader"] button, [role="rowheader"] a, [role="rowheader"] [title], [role="rowheader"], [role="gridcell"] button, [role="gridcell"] a');
+    for (const el of candidates) {
+      const txt = norm(el.getAttribute('title') || el.textContent);
+      if (txt !== target) continue;
+      const clickTarget = (el.matches('button, a') ? el : el.querySelector('button, a')) || el;
+      const rect = clickTarget.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) continue;
-      el.scrollIntoView({ block: 'center', behavior: 'instant' });
-      el.click();
+      clickTarget.scrollIntoView({ block: 'center', behavior: 'instant' });
+      clickTarget.click();
+      if (!clickTarget.matches('button, a')) {
+        try { clickTarget.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true })); } catch {}
+      }
       return { clicked: true };
     }
   }
@@ -6001,13 +6285,15 @@ function goBackToGeneralSharedInFrame() {
 function navigateBackFromSharedFolder(parentLabel, isLeavingRootReplacement = false) {
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const targetParent = norm(parentLabel);
-  const bcEls = Array.from(document.querySelectorAll('[data-automationid="breadcrumb-item"], [data-automationid*="breadcrumb" i] button, [class*="Breadcrumb"] button, [class*="breadcrumb"] a, nav[aria-label*="breadcrumb" i] button'));
+  const bcEls = Array.from(document.querySelectorAll('[data-automationid="breadcrumb-item"], [data-automationid*="breadcrumb" i] button, [class*="Breadcrumb"] button, [class*="breadcrumb"] a, nav[aria-label*="breadcrumb" i] button, button[aria-label*="Documents" i]'));
+  const elLabel = (el) => norm(el.textContent || el.getAttribute('aria-label') || '');
+  const elAria = (el) => norm(el.getAttribute('aria-label') || '');
   if (targetParent) {
     for (const el of bcEls) {
       if (el.closest('[role="tablist"], [role="tree"]')) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) continue;
-      if (norm(el.textContent) === targetParent) {
+      if (elLabel(el) === targetParent || elAria(el) === targetParent || (targetParent === 'documents' && (elLabel(el) === 'المستندات' || elAria(el).includes('documents')))) {
         el.click();
         return { navigated: true, method: 'breadcrumb' };
       }
@@ -6018,8 +6304,10 @@ function navigateBackFromSharedFolder(parentLabel, isLeavingRootReplacement = fa
       if (el.closest('[role="tablist"], [role="tree"]')) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) continue;
-      const t = norm(el.textContent);
-      if (t === 'general' || t === 'عامة' || t === 'documents' || t === 'المستندات') {
+      const t = elLabel(el);
+      const isRootDoc = t === 'documents' || t === 'المستندات';
+      const isGeneral = t === 'general' || t === 'عامة';
+      if (isRootDoc || (targetParent !== 'documents' && isGeneral)) {
         el.click();
         return { navigated: true, method: 'root_breadcrumb' };
       }

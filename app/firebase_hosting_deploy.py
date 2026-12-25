@@ -21,7 +21,7 @@ HOSTING_API = "https://firebasehosting.googleapis.com/v1beta1"
 
 LOCAL_VERSION_INFO = {
     "version": "4.0.0",
-    "build": "2026.12.25.21",
+    "build": "2026.12.25.22",
     "releasedAt": "2026-12-25T02:25:00+02:00",
     "changes": [
         "إصلاح زر التحديث ومزامنة الدرجات الفورية على الموبايل (getDocFromServer + spinner + توست واضح) وإضافة تعديل شيتات الدرجات المنشورة للأدمن",

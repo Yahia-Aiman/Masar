@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.21';
+const APP_BUILD = '2026.12.25.22';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   return /^https?:\/\//i.test(s) ? s : '';
@@ -2486,10 +2486,19 @@ function specialListView(kind) {
     ? '<div class="panel rev-progress"><div class="between"><span>تقدّم المراجعة</span><strong>' + allSemPool.filter((x) => x.reviewed).length + ' / ' + allSemPool.length + '</strong></div></div>'
     : '';
   if (Explorer) {
-    const teamsMats = allSemPool.filter((t) => Explorer.getItemSource(t) === 'teams');
+    const teamsMats = semesterTasks().filter((t) => {
+      if (Explorer.getItemSource(t) !== 'teams') return false;
+      if (isMaterial(t)) return true;
+      const hasAtt = Array.isArray(t.attachments) && t.attachments.length > 0;
+      const hasSharedFolder = Boolean(String(t.folder || '').trim())
+        || (Array.isArray(t.folderPath) && t.folderPath.length > 0)
+        || String(t.sourceName || '').toLowerCase().includes('shared/');
+      return hasAtt && hasSharedFolder;
+    });
     const waMats = allSemPool.filter((t) => Explorer.getItemSource(t) === 'whatsapp');
-    const activeSource = matSourceFilter || (teamsMats.length ? 'teams' : (waMats.length ? 'whatsapp' : 'all'));
-    const sourceTabsHtml = Explorer.renderSourceTabs({ allMaterials: allSemPool, activeSource });
+    const hasTeamsFolders = semesterCourses().some((c) => Array.isArray(c.teamsFolders) && c.teamsFolders.length > 0);
+    const activeSource = matSourceFilter || ((teamsMats.length || hasTeamsFolders) ? 'teams' : (waMats.length ? 'whatsapp' : 'all'));
+    const sourceTabsHtml = Explorer.renderSourceTabs({ allMaterials: allSemPool, activeSource, teamsCountOverride: teamsMats.length });
     if (activeSource === 'teams') {
       return topBanners() + revBar + sourceTabsHtml + Explorer.renderTeamsExplorer({
         courses: semesterCourses(),

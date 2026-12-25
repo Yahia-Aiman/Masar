@@ -2086,11 +2086,20 @@ function materialsView() {
     ? '<div class="panel rev-progress"><div class="between"><span>تقدّم المراجعة للفاينال</span><strong>' + revCount + ' / ' + allSemMats.length + ' (' + revPct + '%)</strong></div><div class="bar-bg"><div class="bar-fill" style="width:' + revPct + '%"></div></div></div>'
     : '');
 
-  const teamsMats = Explorer ? allSemMats.filter((t) => Explorer.getItemSource(t) === 'teams') : [];
+  const teamsMats = Explorer ? semesterTasks().filter((t) => {
+    if (Explorer.getItemSource(t) !== 'teams') return false;
+    if (isMaterial(t)) return true;
+    const hasAtt = Array.isArray(t.attachments) && t.attachments.length > 0;
+    const hasSharedFolder = Boolean(String(t.folder || '').trim())
+      || (Array.isArray(t.folderPath) && t.folderPath.length > 0)
+      || String(t.sourceName || '').toLowerCase().includes('shared/');
+    return hasAtt && hasSharedFolder;
+  }) : [];
   const waMats = Explorer ? allSemMats.filter((t) => Explorer.getItemSource(t) === 'whatsapp') : [];
-  const activeSource = matSourceFilter || (teamsMats.length ? 'teams' : (waMats.length ? 'whatsapp' : 'all'));
+  const hasTeamsFolders = semesterCourses().some((c) => Array.isArray(c.teamsFolders) && c.teamsFolders.length > 0);
+  const activeSource = matSourceFilter || ((teamsMats.length || hasTeamsFolders) ? 'teams' : (waMats.length ? 'whatsapp' : 'all'));
   const sourceTabsHtml = Explorer
-    ? Explorer.renderSourceTabs({ allMaterials: allSemMats, activeSource })
+    ? Explorer.renderSourceTabs({ allMaterials: allSemMats, activeSource, teamsCountOverride: teamsMats.length })
     : '';
 
   if (Explorer && activeSource === 'teams') {

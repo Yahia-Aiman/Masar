@@ -35,8 +35,8 @@ class TestExtensionDeepCrawlAndSafety(unittest.TestCase):
         self.assertIn("const FOLDER_MIN_DELAY_MS = 3000;", bg)
         self.assertIn("const FOLDER_MAX_DELAY_MS = 5000;", bg)
         self.assertIn("const humanDelay =", bg)
-        self.assertIn("const MAX_CRAWL_DEPTH = 6;", bg)
-        self.assertIn("const MAX_FOLDERS_PER_COURSE = 60;", bg)
+        self.assertIn("const MAX_CRAWL_DEPTH = 8;", bg)
+        self.assertIn("const MAX_FOLDERS_PER_COURSE = 120;", bg)
 
         # Shared circuit breaker on 401/429 & auth redirect
         self.assertIn("const TeamsSafetyBreaker =", bg)
@@ -47,12 +47,25 @@ class TestExtensionDeepCrawlAndSafety(unittest.TestCase):
         self.assertIn("TeamsSafetyBreaker.trip", bg)
         self.assertIn("TeamsSafetyBreaker.isTripped()", bg)
 
-        # Recursive DFS traversal & Teams Education 'Class Materials' back navigation
+        # Recursive DFS traversal & Teams Education 'Class Materials' separate library discovery
         self.assertIn("async crawlSharedFolderTree(", bg)
         self.assertIn("await this.crawlSharedFolderTree(", bg)
         self.assertIn("function navigateBackFromSharedFolder(", scanners)
         self.assertIn("navigateBackFromSharedFolder", bg)
-        self.assertIn("REST_MAX_DEPTH = 6;", scanners)
+        self.assertIn("REST_MAX_DEPTH = 8;", scanners)
+        self.assertIn("REST_MAX_FOLDERS = 120;", scanners)
+        self.assertIn("BaseTemplate eq 101", scanners)
+        self.assertIn("hasClassMaterialsRest", scanners)
+        self.assertIn("hasClassMaterialsRest", bg)
+        self.assertIn("isAtLibraryRoot", bg)
+        self.assertIn("sharedFolders:", bg)
+        self.assertIn("scrollHost", scanners)
+        self.assertIn("const rows = document.querySelectorAll('[role=\"row\"]", scanners)
+        # ignoreRowRe must NOT skip the 'General' folder row inside Documents
+        import re as _re
+        m_ign = _re.search(r"const ignoreRowRe = /(.+)/i;", scanners)
+        self.assertIsNotNone(m_ign)
+        self.assertNotIn("|general|", m_ign.group(1).lower())
         self.assertIn("folderPath:", scanners)
         self.assertIn("fileType:", scanners)
         self.assertIn("rowSignature", scanners)
@@ -209,6 +222,83 @@ class TestIngestDeepFolderAndUpgrade(_IsolatedServerMixin, unittest.TestCase):
         self.assertEqual(t["modifiedBy"], "Ahmed Fathy Tayel")
         self.assertEqual(t["fileType"], "pdf")
 
+    def test_ingest_persists_empty_teams_folders_and_cleans_duplicate_attachments(self):
+        with srv.DB_LOCK:
+            sync_tok = srv.DB["settings"]["syncToken"]
+            srv.DB["courses"].append({
+                "id": "crs_la2",
+                "semesterId": "sem_current",
+                "name": "ANU-Linear Algebra Test",
+                "code": "LA",
+                "color": "#6874ee",
+            })
+            # Existing assignment task from Posts with garbage duplicate attachments (localFileId on the 2nd one)
+            srv.DB["tasks"].append({
+                "id": "tsk_assign_la2",
+                "semesterId": "sem_current",
+                "courseId": "crs_la2",
+                "title": "Assignment(10 marks)",
+                "type": "assignment",
+                "source": "teams",
+                "sourceType": "teams",
+                "folder": "General",
+                "folderPath": ["General"],
+                "attachments": [
+                    {"id": "a_bad", "name": "The message has an attachment. Linear_Algebra_Assignment_ANU.pdf", "originalUrl": "https://teams.cloud.microsoft/x"},
+                    {"id": "a_good", "name": "\u202aLinear_Algebra_Assignment_ANU.pdf", "originalUrl": "https://example.sharepoint.com/assign.pdf", "localFileId": "fil_keep_1"},
+                ],
+                "requirements": [],
+                "studyBlocks": [],
+                "deadlineHistory": [],
+                "sentReminderKeys": [],
+                "sources": [],
+                "createdAt": "2026-12-20T00:00:00Z",
+                "updatedAt": "2026-12-20T00:00:00Z",
+            })
+
+        st, resp = self._req(
+            "POST",
+            "/api/sync/ingest",
+            {
+                "sourceType": "teams",
+                "activeCourse": "ANU-Linear Algebra Test",
+                "confirmedCoursesOnly": True,
+                "courses": ["ANU-Linear Algebra Test"],
+                "sharedFolders": [
+                    {"folder": "General / Recordings", "path": ["General", "Recordings"], "modifiedAt": "December 6", "modifiedBy": "SharePoint App"},
+                    {"folder": "General / Class Materials / Sheets", "path": ["General", "Class Materials", "Sheets"], "modifiedAt": "September 25", "modifiedBy": "Mayar Ali"},
+                ],
+                "sharedFiles": [{
+                    "name": "\u202aLinear_Algebra_Assignment_ANU.pdf",
+                    "folder": "General",
+                    "folderPath": ["General"],
+                    "modifiedAt": "December 10",
+                    "modifiedBy": "Mayar Ali",
+                    "courseGuess": "ANU-Linear Algebra Test",
+                    "downloadUrl": "https://example.sharepoint.com/sites/la/_layouts/15/download.aspx?SourceUrl=assign.pdf",
+                }],
+            },
+            headers={"Authorization": f"Bearer {sync_tok}"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(resp["updatedCount"], 1)
+
+        course = next(c for c in srv.DB["courses"] if c["id"] == "crs_la2")
+        folder_keys = [f["folder"] for f in course.get("teamsFolders", [])]
+        self.assertIn("General / Recordings", folder_keys)
+        self.assertIn("General / Class Materials / Sheets", folder_keys)
+
+        # Verify teamsFolders survives Firebase snapshot round-trip
+        snap = fsync.build_cloud_snapshot(srv.DB)
+        snap_c = next(c for c in snap["courses"] if c["id"] == "crs_la2")
+        self.assertEqual(len(snap_c.get("teamsFolders") or []), len(course["teamsFolders"]))
+
+        # Verify duplicate attachment cleaned while preserving localFileId
+        task = next(t for t in srv.DB["tasks"] if t["id"] == "tsk_assign_la2")
+        self.assertEqual(len(task["attachments"]), 1)
+        self.assertEqual(task["attachments"][0]["name"], "Linear_Algebra_Assignment_ANU.pdf")
+        self.assertEqual(task["attachments"][0]["localFileId"], "fil_keep_1")
+
 
 class TestMasarTeamsExplorerNodeVM(unittest.TestCase):
     def test_explorer_tree_breadcrumbs_filters_sources_and_xss(self):
@@ -321,6 +411,43 @@ const htmlWord = E.renderTeamsExplorer({
 });
 assert.ok(htmlWord.includes('Sheet1.docx'));
 assert.ok(!htmlWord.includes('LinearAlgebra_Lec00_Overview.pdf'));
+
+// Empty folder from course.teamsFolders renders with modifiedAt/modifiedBy
+const coursesWithEmpty = [{
+  id: 'c1', name: 'ANU-Linear Algebra', color: '#6874ee',
+  teamsFolders: [{ folder: 'General / Recordings', path: ['General', 'Recordings'], modifiedAt: 'December 6', modifiedBy: 'SharePoint App' }],
+}];
+const htmlWithEmpty = E.renderTeamsExplorer({
+  courses: coursesWithEmpty, items: teamsOnly, activeCourseId: 'c1', currentPath: ['General'],
+  fileTypeFilter: 'all', searchQuery: '', isMobile: false,
+});
+assert.ok(htmlWithEmpty.includes('Recordings'), 'Empty folder Recordings missing');
+assert.ok(htmlWithEmpty.includes('SharePoint App'), 'Empty folder modifiedBy missing');
+
+// Clean bidi chars, "The message has an attachment." prefix, and deduplicate preferring localFileId
+const messyItems = [{
+  id: 'tm1', courseId: 'c1', type: 'assignment', source: 'teams',
+  folder: 'General', folderPath: ['General'], modifiedAt: 'December 10', modifiedBy: 'Mayar Ali',
+  title: 'Assignment',
+  attachments: [
+    { id: 'x1', name: 'The message has an attachment. Linear_Algebra_Assignment_ANU.pdf', originalUrl: '' },
+    { id: 'x2', name: '\u202aLinear_Algebra_Assignment_ANU.pdf Linear_Algebra_Assignment_ANU.pdf', originalUrl: 'https://example.sharepoint.com/a.pdf', localFileId: 'fil_1' },
+  ],
+}];
+const treeClean = E.buildFolderTree(messyItems, []);
+const genNode = treeClean.folders.get('General');
+assert.strictEqual(genNode.files.length, 1, 'Duplicate attachment should collapse to 1 row');
+assert.strictEqual(genNode.files[0].name, 'Linear_Algebra_Assignment_ANU.pdf');
+assert.strictEqual(genNode.files[0].localFileId, 'fil_1');
+
+// Teams assignment/project/announcement items with Shared folder render inside Explorer
+const htmlAssign = E.renderTeamsExplorer({
+  courses: [{ id: 'c1', name: 'LA', color: '#6874ee' }],
+  items: messyItems, activeCourseId: 'c1', currentPath: ['General'],
+  fileTypeFilter: 'all', searchQuery: '', isMobile: false,
+});
+assert.ok(htmlAssign.includes('Linear_Algebra_Assignment_ANU.pdf'));
+assert.ok(!htmlAssign.includes('The message has an attachment.'));
 
 console.log('EXPLORER_VM_OK');
 """
