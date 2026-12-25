@@ -209,11 +209,62 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
         self.assertEqual(by_item["lec_1"]["source"], "teams")
         self.assertEqual(by_item["lec_1"]["sourceType"], "teams")
 
-    def test_pwa_v29_and_catalog_parity(self):
-        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.29")
+    def test_enroll_skips_past_overdue_schedule_items(self):
+        db = {
+            "settings": {"activeSemesterId": "sem_current"},
+            "semesters": [{"id": "sem_current", "name": "Fall 2026"}],
+            "courses": [],
+            "tasks": [{
+                "id": "tsk_existing_past",
+                "semesterId": "sem_current",
+                "courseId": "crs_tmp",
+                "title": "Existing Old Quiz",
+                "type": "quiz",
+                "dueAt": "2020-01-01T10:00:00Z",
+                "catalogCourseId": "cat_ov",
+                "catalogItemId": "sch_existing",
+            }],
+            "enrolledCourseIds": [],
+            "deletedIds": {},
+        }
+        cat = {
+            "version": 1,
+            "updatedAt": "2026-12-25T19:00:00Z",
+            "courses": [{
+                "id": "cat_ov",
+                "name": "Discrete",
+                "code": "DM1",
+                "published": True,
+                "lectures": [],
+                "schedule": [
+                    {"id": "sch_past", "title": "Expired Assignment", "type": "assignment", "dueAt": "2020-05-01T10:00:00Z"},
+                    {"id": "sch_future", "title": "Upcoming Exam", "type": "exam", "dueAt": "2030-01-15T10:00:00Z"},
+                    {"id": "sch_undated", "title": "Undated Project", "type": "project", "dueAt": ""},
+                    {"id": "sch_existing", "title": "Existing Old Quiz Updated", "type": "quiz", "dueAt": "2020-01-02T10:00:00Z"},
+                ],
+            }],
+        }
+        stats = catalog_engine.merge_catalog_into_user_state(db, cat, ["cat_ov"])
+        item_ids = {t.get("catalogItemId") for t in db["tasks"]}
+        self.assertNotIn("sch_past", item_ids)
+        self.assertIn("sch_future", item_ids)
+        self.assertIn("sch_undated", item_ids)
+        self.assertIn("sch_existing", item_ids)
+        self.assertEqual(stats["itemsAdded"], 2)
+        self.assertEqual(stats["itemsUpdated"], 1)
+
+    def test_undated_items_separated_in_desktop_and_mobile_views(self):
+        for rel in ("app/ui/app.js", "mobile/mobile-app.js"):
+            txt = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("['undated', 'بدون موعد (' + undatedActive.length + ')']", txt, rel)
+            self.assertIn('data-act="allDue" data-v="undated"', txt, rel)
+            self.assertIn("const datedActive = all.filter((t) => !isDone(t) && taskLocalParts(t).hasDate);", txt, rel)
+
+    def test_pwa_v30_and_catalog_parity(self):
+        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.30")
         ver = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(ver["build"], "2026.12.25.29")
-        self.assertIn("masar-pwa-v29", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(ver["build"], "2026.12.25.30")
+        self.assertIn("masar-pwa-v30", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
         self.assertEqual(
             (ROOT / "app" / "ui" / "masar-catalog.js").read_bytes(),
             (ROOT / "mobile" / "masar-catalog.js").read_bytes(),

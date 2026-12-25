@@ -35,7 +35,7 @@ class TestArabicTypographyAndLayout(unittest.TestCase):
         self.assertNotIn("arabic.woff2", fhd.ALLOWED_DEPLOY_FILES)
 
         sw = (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("const CACHE_NAME = 'masar-pwa-v29';", sw)
+        self.assertIn("const CACHE_NAME = 'masar-pwa-v30';", sw)
         for fname in ("ar.ttf", "arb.ttf", "en.ttf", "enb.ttf", "evening.svg", "masar-redesign.css", "masar-ui-core.js"):
             self.assertIn(fname, fhd.ALLOWED_DEPLOY_FILES)
             self.assertIn(f"'./{fname}'", sw)
@@ -43,13 +43,13 @@ class TestArabicTypographyAndLayout(unittest.TestCase):
 
         ver_json = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_json.get("version"), "4.0.0")
-        self.assertEqual(ver_json.get("build"), "2026.12.25.29")
+        self.assertEqual(ver_json.get("build"), "2026.12.25.30")
         self.assertEqual(ver_json, fhd.LOCAL_VERSION_INFO)
 
         mobile_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
         m_build = re.search(r"const APP_BUILD = '([^']+)';", mobile_js)
         self.assertIsNotNone(m_build)
-        self.assertEqual(m_build.group(1), "2026.12.25.29")
+        self.assertEqual(m_build.group(1), "2026.12.25.30")
 
     def test_style_css_declares_ibm_plex_and_removes_negative_letter_spacing(self):
         for css_path in (ROOT / "app" / "ui" / "style.css", ROOT / "mobile" / "style.css"):

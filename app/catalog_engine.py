@@ -836,6 +836,13 @@ def _merge_schedule_item(
         existing["updatedAt"] = now_iso
         return "updated"
 
+    due_raw = str(item.get("dueAt") or "").strip()
+    if due_raw:
+        due_ts = _parse_iso_ts(due_raw)
+        now_ts = _parse_iso_ts(now_iso)
+        if due_ts > 0 and now_ts > 0 and due_ts < now_ts:
+            return "skipped_overdue"
+
     item_type = item.get("type") or "assignment"
     prio = item.get("priority") or ("high" if item_type in ("exam", "quiz") else "medium")
     src_name = f"كتالوج {cat_course.get('code') or cat_course.get('name')}"
@@ -993,6 +1000,8 @@ def merge_catalog_into_user_state(
             res = _merge_schedule_item(
                 tasks, user_course, cat_course, item, sem_id, free_slots, now_iso, generate_blocks_fn
             )
+            if res == "skipped_overdue":
+                continue
             sch_id = str(item.get("id") or "")
             if sch_id:
                 deleted_ids.pop(f"tsk_cat_{sch_id}", None)
@@ -1001,7 +1010,7 @@ def merge_catalog_into_user_state(
                         deleted_ids.pop(str(mt["id"]), None)
             if res == "added":
                 items_added += 1
-            else:
+            elif res == "updated":
                 items_updated += 1
 
     if courses_removed > 0 or items_removed > 0 or prev_enrolled != enrolled_set:

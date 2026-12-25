@@ -878,6 +878,8 @@
             if (item.location) ex.location = item.location;
             ex.updatedAt = now;
           } else {
+            const dueMs = item.dueAt ? Date.parse(item.dueAt) : NaN;
+            if (Number.isFinite(dueMs) && dueMs < Date.now()) continue;
             const newTid = `tsk_cat_${item.id}`;
             delete raw.deletedIds[newTid];
             raw.tasks.push({

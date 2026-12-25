@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.29';
+const APP_BUILD = '2026.12.25.30';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -1958,15 +1958,22 @@ function plannerTaskRowHTML(t) {
 function plannerAgendaHTML(dayKey, isTimeline = false) {
   const C = window.MasarUiCore;
   const elig = semesterDeliverables().filter(matches);
+  const undatedActive = elig.filter((t) => !isDone(t) && !taskLocalParts(t).hasDate);
+  const datedActiveAll = elig.filter((t) => !isDone(t) && taskLocalParts(t).hasDate);
   const overdueList = C ? C.getOverdueDeliverables(semesterTasks(), nowMs()) : [];
   const filterBtnLabel = courseFilter ? (courseById(courseFilter)?.name || 'مادة') : 'كل المواد';
   const listModeToggle = '<button type="button" class="filter" data-act="listMode" title="تبديل بين عرض اليوم وكل المواعيد">' + (isTimeline ? 'عرض اليوم' : 'كل المواعيد') + '</button>';
   const headerHTML = '<div class="space aghead wrap">' +
     '<h2 class="row tight">' + (isTimeline ? 'كل المواعيد' : (dayKey === today() ? 'مهام اليوم' : (C ? C.formatArabicDate(dayKey, false) : fullDate(dayKey)))) +
-    ' <span class="count">' + (isTimeline ? elig.filter((t) => !isDone(t)).length : elig.filter((t) => taskLocalParts(t).day === dayKey && !isDone(t)).length) + '</span></h2>' +
+    ' <span class="count">' + (isTimeline ? datedActiveAll.length : elig.filter((t) => taskLocalParts(t).day === dayKey && !isDone(t)).length) + '</span></h2>' +
     '<div class="row tight">' + listModeToggle +
     '<button type="button" class="filter" data-act="filterCourseMenu">' + icon('filter', '', 17) + '<bdi>' + esc(filterBtnLabel) + '</bdi>' + icon('down', '', 14) + '</button>' +
     '<button type="button" class="ico" data-act="filter" aria-label="بحث وترتيب متقدم" title="بحث وترتيب متقدم">' + icon('adjust', '', 18) + '</button></div></div>';
+
+  const undatedStrip = undatedActive.length
+    ? '<div class="overdue-strip" style="background:rgba(187,166,255,.08);border-color:rgba(187,166,255,.25);color:var(--text)"><span>' + undatedActive.length + ' مهام بدون موعد (مفصولة عن الجدول)</span>' +
+      '<button type="button" class="link" data-act="allDue" data-v="undated">عرض بدون موعد</button></div>'
+    : '';
 
   const overdueBanner = (dayKey === today() && overdueList.length && !isTimeline)
     ? '<div class="overdue-strip"><span>لديك ' + overdueList.length + ' مهام متأخرة تحتاج متابعة</span>' +
@@ -1975,22 +1982,22 @@ function plannerAgendaHTML(dayKey, isTimeline = false) {
     : '';
 
   if (isTimeline) {
-    const activeAll = elig.filter((t) => !isDone(t)).sort(byTime);
+    const activeAll = datedActiveAll.slice().sort(byTime);
     if (sort === 'reverse') activeAll.reverse();
     const doneAll = elig.filter(isDone).sort(byTime);
     let body = '';
     if (!activeAll.length) {
-      body = '<div class="empty">لا توجد مهام نشطة مطابقة.</div>';
+      body = '<div class="empty">لا توجد مهام نشطة بموعد محدد.</div>';
     } else {
       const groups = new Map();
       for (const t of activeAll) {
         const p = taskLocalParts(t);
-        const gk = sort === 'subject' ? ('s:' + (t.courseId || '_general')) : !p.hasDate ? 'undated' : late(t) ? 'late' : p.day;
+        const gk = sort === 'subject' ? ('s:' + (t.courseId || '_general')) : late(t) ? 'late' : p.day;
         if (!groups.has(gk)) groups.set(gk, []);
         groups.get(gk).push(t);
       }
       for (const [gk, items] of groups) {
-        const gl = gk === 'late' ? 'متأخرة' : gk === 'undated' ? 'بدون موعد' : gk.startsWith('s:') ? getCourseIdentity(courseById(gk.slice(2))).name : (gk === today() ? 'اليوم' : (C ? C.formatArabicDate(gk, true) : fullDate(gk, true)));
+        const gl = gk === 'late' ? 'متأخرة' : gk.startsWith('s:') ? getCourseIdentity(courseById(gk.slice(2))).name : (gk === today() ? 'اليوم' : (C ? C.formatArabicDate(gk, true) : fullDate(gk, true)));
         body += '<div class="group-sep' + (gk === 'late' ? ' is-late' : '') + '"><bdi>' + esc(gl) + '</bdi> <span class="count">' + items.length + '</span>' +
           (gk === 'late' ? ' <button type="button" class="filter accent" style="margin-inline-start:auto" data-act="markAllOverdueDone">' + icon('check', '', 14) + 'إكمال الكل</button>' : '') +
           '</div>' + items.map(plannerTaskRowHTML).join('');
@@ -2001,7 +2008,7 @@ function plannerAgendaHTML(dayKey, isTimeline = false) {
         '<div class="row"><small>' + doneAll.length + ' من ' + elig.length + '</small><span class="progress"><i style="width:' + (elig.length ? Math.round(doneAll.length * 100 / elig.length) : 0) + '%"></i></span></div></div>' +
         (showDone ? doneAll.map(plannerTaskRowHTML).join('') : '')
       : '';
-    return headerHTML + body + doneBlock;
+    return headerHTML + body + undatedStrip + doneBlock;
   }
 
   const dayAll = elig.filter((t) => taskLocalParts(t).day === dayKey).sort(byTime);
@@ -2010,6 +2017,7 @@ function plannerAgendaHTML(dayKey, isTimeline = false) {
   const donePct = dayAll.length ? Math.round((done.length * 100) / dayAll.length) : 0;
   return headerHTML + overdueBanner +
     (active.length ? active.map(plannerTaskRowHTML).join('') : '<div class="empty">' + (done.length ? 'أنجزت كل مهامك لهذا اليوم' : 'لا توجد مهام لهذا اليوم') + '</div>') +
+    undatedStrip +
     (done.length
       ? '<div class="complete space"><button type="button" data-act="toggleShowDone">' + icon(showDone ? 'up' : 'down', '', 16) + 'المكتملة (' + done.length + ')</button>' +
         '<div class="row"><small>' + done.length + ' من ' + dayAll.length + '</small><span class="progress"><i style="width:' + donePct + '%"></i></span></div></div>' +
@@ -2065,12 +2073,14 @@ function renderTimelineCardsHTML() {
   const C = window.MasarUiCore;
   const all = semesterDeliverables().filter(matches);
   const filterBtnLabel = courseFilter ? (courseById(courseFilter)?.name || 'مادة') : 'كل المواد';
-  const activeCnt = all.filter((t) => !isDone(t)).length;
-  const doneCnt = all.filter(isDone).length;
+  const datedActive = all.filter((t) => !isDone(t) && taskLocalParts(t).hasDate);
+  const undatedActive = all.filter((t) => !isDone(t) && !taskLocalParts(t).hasDate);
+  const doneList = all.filter(isDone);
+  const activeTab = ['active', 'undated', 'done'].includes(tabState) ? tabState : 'active';
   const tb = '<div class="tl-toolbar">' +
     '<div class="seg" role="group" aria-label="حالة المهام">' +
-    [['active', 'النشطة (' + activeCnt + ')'], ['done', 'المكتملة (' + doneCnt + ')']].map(([k, lbl]) =>
-      '<button type="button" class="' + (tabState === k ? 'on' : '') + '" data-act="tab" data-v="' + k + '" aria-pressed="' + (tabState === k) + '">' + lbl + '</button>'
+    [['active', 'النشطة (' + datedActive.length + ')'], ['undated', 'بدون موعد (' + undatedActive.length + ')'], ['done', 'المكتملة (' + doneList.length + ')']].map(([k, lbl]) =>
+      '<button type="button" class="' + (activeTab === k ? 'on' : '') + '" data-act="tab" data-v="' + k + '" aria-pressed="' + (activeTab === k) + '">' + lbl + '</button>'
     ).join('') + '</div>' +
     '<div class="row tight wrap">' +
     '<button type="button" class="filter" data-act="sort">' + icon('sort', '', 16) + '<span>' + ({ time: 'حسب الوقت', subject: 'حسب المادة', reverse: 'الأبعد أولًا' })[sort] + '</span></button>' +
@@ -2078,25 +2088,23 @@ function renderTimelineCardsHTML() {
     '<button type="button" class="ico" data-act="filter" aria-label="بحث وتصفية" title="بحث وتصفية">' + icon('adjust', '', 18) + '</button>' +
     '</div></div>';
 
-  const shown = all.filter((t) => (tabState === 'done') === isDone(t)).sort(byTime);
-  if (sort === 'reverse' || (tabState === 'done' && sort === 'time')) shown.reverse();
+  const shown = (activeTab === 'done' ? doneList : (activeTab === 'undated' ? undatedActive : datedActive)).slice().sort(byTime);
+  if (sort === 'reverse' || (activeTab === 'done' && sort === 'time')) shown.reverse();
   if (!shown.length) {
-    return tb + '<div class="empty">' + (tabState === 'done' ? 'لا توجد مهام مكتملة بعد' : 'لا توجد مهام مطابقة للعرض') + '</div>';
+    return tb + '<div class="empty">' + (activeTab === 'done' ? 'لا توجد مهام مكتملة بعد' : activeTab === 'undated' ? 'لا توجد مهام بدون موعد' : 'لا توجد مهام بموعد محدد') + '</div>';
   }
-  const nearestId = tabState === 'active' ? (upcomingTasks().find((u) => shown.some((x) => x.id === u.id))?.id || '') : '';
+  const nearestId = activeTab === 'active' ? (upcomingTasks().find((u) => shown.some((x) => x.id === u.id))?.id || '') : '';
   let groups = new Map();
   for (const t of shown) {
     const p = taskLocalParts(t);
-    const gk = sort === 'subject' ? ('s:' + (t.courseId || '_general')) : !p.hasDate ? 'undated' : late(t) ? 'late' : p.day;
+    const gk = (activeTab === 'undated' || sort === 'subject') ? ('s:' + (t.courseId || '_general')) : !p.hasDate ? 'undated' : late(t) ? 'late' : p.day;
     if (!groups.has(gk)) groups.set(gk, []);
     groups.get(gk).push(t);
   }
-  if (sort === 'subject') {
+  if (activeTab === 'undated' || sort === 'subject') {
     groups = new Map([...groups].sort(([a], [b]) => getCourseIdentity(courseById(a.slice(2))).name.localeCompare(getCourseIdentity(courseById(b.slice(2))).name, 'ar')));
-  } else if (groups.has('undated')) {
-    const u = groups.get('undated'); groups.delete('undated'); groups.set('undated', u);
   }
-  let html = tb + '<div class="tl-groups">';
+  let html = tb + (activeTab === 'undated' ? '<p class="quiet" style="font-size:13px;margin:4px 0 10px">مهام بدون موعد محدد — اضغط على أي مهمة لتحديد موعدها أو إكمالها.</p>' : '') + '<div class="tl-groups">';
   for (const [gk, items] of groups) {
     const isLate = gk === 'late';
     const open = !folded.has('tl:' + gk);
@@ -2336,18 +2344,21 @@ function allDueDrawer(mode = 'all') {
   const nMs = nowMs();
   const showExams = mode === 'exams';
   const showOverdue = mode === 'overdue';
+  const showUndated = mode === 'undated';
   const fut = C ? C.getFutureDeliverables(semesterTasks(), nMs) : [];
   const ov = C ? C.getOverdueDeliverables(semesterTasks(), nMs) : [];
-  const list = showOverdue ? ov : (showExams ? fut.filter((t) => t.type === 'exam') : fut);
+  const undated = semesterDeliverables().filter((t) => !isDone(t) && !taskLocalParts(t).hasDate);
+  const list = showUndated ? undated : showOverdue ? ov : (showExams ? fut.filter((t) => t.type === 'exam') : fut);
   const tabs = '<div class="seg" style="margin-bottom:12px">' +
-    '<button type="button" class="' + (!showExams && !showOverdue ? 'on' : '') + '" data-act="allDue" data-v="all">الكل (' + fut.length + ')</button>' +
+    '<button type="button" class="' + (!showExams && !showOverdue && !showUndated ? 'on' : '') + '" data-act="allDue" data-v="all">الكل (' + fut.length + ')</button>' +
     '<button type="button" class="' + (showExams ? 'on' : '') + '" data-act="allDue" data-v="exams">الامتحانات (' + fut.filter((t) => t.type === 'exam').length + ')</button>' +
-    '<button type="button" class="' + (showOverdue ? 'on' : '') + '" data-act="allDue" data-v="overdue">المتأخرة (' + ov.length + ')</button></div>';
+    '<button type="button" class="' + (showOverdue ? 'on' : '') + '" data-act="allDue" data-v="overdue">المتأخرة (' + ov.length + ')</button>' +
+    '<button type="button" class="' + (showUndated ? 'on' : '') + '" data-act="allDue" data-v="undated">بدون موعد (' + undated.length + ')</button></div>';
   popup = 'allDue';
   const bulkOverdueBtn = (showOverdue && ov.length)
     ? '<button type="button" class="primary wide" style="margin-bottom:12px" data-act="markAllOverdueDone">' + icon('check', '', 17) + 'إكمال كل المتأخرة (' + ov.length + ')</button>'
     : '';
-  show('المواعيد القادمة', tabs + bulkOverdueBtn + (list.length ? list.map((t) => dueRowHTML(t, true)).join('') : '<p class="empty">لا توجد مواعيد في هذا القسم</p>'), true);
+  show(showUndated ? 'مهام بدون موعد' : 'المواعيد القادمة', tabs + bulkOverdueBtn + (list.length ? list.map((t) => dueRowHTML(t, true)).join('') : ('<p class="empty">' + (showUndated ? 'لا توجد مهام بدون موعد' : 'لا توجد مواعيد في هذا القسم') + '</p>')), true);
 }
 
 function courseDrawer(courseId) {
@@ -2717,7 +2728,12 @@ function agenda() {
       .sort(byTime);
     return html + kanbanBoardHTML(boardTasks);
   }
-  let ts = semesterDeliverables().filter((t) => matches(t) && isDone(t) === (tabState === 'done') && (!chosen || taskLocalParts(t).day === chosen)).sort(byTime);
+  let ts = semesterDeliverables().filter((t) => {
+    if (!matches(t)) return false;
+    if (tabState === 'done') return isDone(t) && (!chosen || taskLocalParts(t).day === chosen);
+    if (tabState === 'undated') return !isDone(t) && !taskLocalParts(t).hasDate;
+    return !isDone(t) && taskLocalParts(t).hasDate && (!chosen || taskLocalParts(t).day === chosen);
+  }).sort(byTime);
   if (sort === 'reverse' || (tabState === 'done' && sort === 'time')) ts.reverse();
   if (!ts.length) {
     const filtered = hasFilter(), completed = tabState === 'done';
