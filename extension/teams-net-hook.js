@@ -28,8 +28,9 @@
         const body = stripHtml(m.content);
         if (body.length < 10) continue;
         let files = [];
+        let props = {};
         try {
-          const props = typeof m.properties === 'string' ? JSON.parse(m.properties) : (m.properties || {});
+          props = typeof m.properties === 'string' ? JSON.parse(m.properties) : (m.properties || {});
           const rawFiles = typeof props.files === 'string' ? JSON.parse(props.files) : (props.files || []);
           if (Array.isArray(rawFiles)) {
             files = rawFiles.map((f) => ({
@@ -38,11 +39,13 @@
             })).filter((f) => f.name || f.url);
           }
         } catch {}
+        const rootId = String(m.rootMessageId || m.replyToId || (props && props.rootMessageId) || '');
         out.push({
           externalMessageId: m.id ? ('teams:msg:' + String(m.id)) : '',
           postedAt: String(m.originalarrivaltime || m.composetime || ''),
           lastModifiedAt: String(m.version || m.editedtime || m.originalarrivaltime || ''),
           author: String(m.imdisplayname || '').slice(0, 120),
+          isReply: Boolean(rootId && m.id && rootId !== String(m.id)),
           body: body.slice(0, 3000),
           attachmentMeta: files,
         });

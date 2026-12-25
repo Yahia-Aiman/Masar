@@ -856,6 +856,9 @@ def normalize_db(data: dict) -> dict:
             })
         c["teamsFolders"] = clean_tfs
 
+    for c in courses:
+        c["trustedAuthors"] = sync_engine.extract_trusted_authors_from_course(c, tasks)
+
     return {
         "version": 2,
         "settings": merged_settings,
@@ -2471,10 +2474,182 @@ def ingest_synced_payload(payload: dict) -> dict:
             if u and nm and not sync_engine.is_cryptic_name(nm):
                 captured_labels[u] = nm
 
+    generic_course_names = {
+        "microsoft teams", "teams", "whatsapp", "whatsapp web", "general",
+        "shared", "files", "documents", "posts", "all teams", "عامة", "الملفات", "المشتركة",
+    }
+
+    def _slug_alnum_ro(s: str) -> str:
+        return re.sub(r"[^a-z0-9\u0600-\u06ff]+", "", str(s or "").lower())
+
+    def _match_existing_course_readonly(c_name: str, url_hint: str, sem_courses: list):
+        clean = str(c_name or "").strip()[:120]
+        if clean.lower() in generic_course_names:
+            clean = ""
+        slug_hint = ""
+        if url_hint:
+            m_site = re.search(r"/(?:sites|teams)/([^/?#]+)", str(url_hint), re.I)
+            if m_site:
+                slug_hint = urllib.parse.unquote(m_site.group(1)).strip()
+        if slug_hint:
+            sh_slug = _slug_alnum_ro(slug_hint)
+            sh_spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", slug_hint)
+            sh_toks = {t for t in re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", sh_spaced.lower()).split() if len(t) >= 3 and t not in ("fall", "spring", "summer", "anu", "fcds", "intro", "and", "the", "2025", "2026", "2027")}
+            if len(sh_slug) >= 5:
+                for c in sem_courses:
+                    c_slug = _slug_alnum_ro(c.get("name", ""))
+                    if c_slug and (sh_slug == c_slug or sh_slug in c_slug or c_slug in sh_slug):
+                        return c
+            if sh_toks:
+                best_c = None
+                best_hits = 0
+                for c in sem_courses:
+                    c_toks = {t for t in re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", c.get("name", "").lower()).split() if len(t) >= 3 and t not in ("fall", "spring", "summer", "anu", "fcds", "intro", "and", "the", "2025", "2026", "2027")}
+                    hits = len(sh_toks & c_toks)
+                    if hits > best_hits:
+                        best_hits = hits
+                        best_c = c
+                if best_c and best_hits >= 1:
+                    return best_c
+        if clean:
+            low = clean.lower()
+            clean_slug = _slug_alnum_ro(clean)
+            for c in sem_courses:
+                cname_low = c.get("name", "").lower()
+                if cname_low == low or (c.get("teamsChannel") and c["teamsChannel"].lower() == low) or (c.get("code") and c["code"].lower() in low):
+                    return c
+                if len(low) >= 4 and (low in cname_low or cname_low in low):
+                    return c
+                if len(clean_slug) >= 6 and clean_slug == _slug_alnum_ro(cname_low):
+                    return c
+        return None
+
     with DB_LOCK:
         sem_id = DB["settings"]["activeSemesterId"]
         api_key = str(DB["settings"].get("geminiApiKey") or "").strip()
         existing_sem_courses = [c for c in DB["courses"] if c.get("semesterId") == sem_id]
+        existing_sem_tasks = [t for t in DB["tasks"] if t.get("semesterId") == sem_id]
+
+    def _add_trusted_to_map(target_map: dict, keys: list, author_raw: str):
+        clean_a = sync_engine.clean_author_display_name(author_raw)
+        if sync_engine.is_system_author(clean_a):
+            return
+        for k in keys:
+            kk = str(k or "").strip()
+            if not kk:
+                continue
+            target_map[kk] = sync_engine.merge_trusted_authors(target_map.get(kk) or [], [clean_a])
+
+    def _keys_for_course_name(c_obj, c_name_raw: str) -> list:
+        keys = []
+        if isinstance(c_obj, dict):
+            if c_obj.get("id"):
+                keys.append(str(c_obj["id"]))
+            for fld in ("name", "teamsChannel"):
+                val = str(c_obj.get(fld) or "").strip()
+                if val and val.lower() not in generic_course_names:
+                    keys.append(val.lower())
+                    sl = _slug_alnum_ro(val)
+                    if sl:
+                        keys.append(sl)
+        cn = str(c_name_raw or "").strip()
+        if cn and cn.lower() not in generic_course_names:
+            keys.append(cn.lower())
+            sl = _slug_alnum_ro(cn)
+            if sl:
+                keys.append(sl)
+        return keys
+
+    def _lookup_trusted_map(target_map: dict, c_obj, c_name_raw: str) -> list:
+        cands = []
+        for k in _keys_for_course_name(c_obj, c_name_raw):
+            if k in target_map:
+                cands.extend(target_map[k])
+        return sync_engine.merge_trusted_authors([], cands)
+
+    trusted_by_course_key = {}
+    if source_type == "teams":
+        for ec in existing_sem_courses:
+            ec_authors = sync_engine.extract_trusted_authors_from_course(ec, existing_sem_tasks)
+            if ec_authors:
+                ekeys = _keys_for_course_name(ec, "")
+                for a in ec_authors:
+                    _add_trusted_to_map(trusted_by_course_key, ekeys, a)
+
+        # Pre-harvest staff authors from incoming Shared folders & files BEFORE filtering raw_items
+        base_sf_course = active_course or (raw_courses[0] if raw_courses else "")
+        base_mc = _match_existing_course_readonly(base_sf_course, channel_url, existing_sem_courses)
+        for rf in raw_shared_folders:
+            if not isinstance(rf, dict):
+                continue
+            rf_path = rf.get("path") if isinstance(rf.get("path"), list) else rf.get("folderPath")
+            if not sync_engine.is_staff_learnable_folder(rf_path or rf.get("folder") or ""):
+                continue
+            mod_by_rf = sync_engine.clean_author_display_name(rf.get("modifiedBy") or "")
+            if not sync_engine.is_system_author(mod_by_rf):
+                _add_trusted_to_map(trusted_by_course_key, _keys_for_course_name(base_mc, base_sf_course), mod_by_rf)
+        for sf in raw_shared_files:
+            if not isinstance(sf, dict):
+                continue
+            sf_folder = sf.get("folderPath") or sf.get("folder") or ""
+            if not sync_engine.is_staff_learnable_folder(sf_folder):
+                continue
+            mod_by_sf = sync_engine.clean_author_display_name(sf.get("modifiedBy") or "")
+            if sync_engine.is_system_author(mod_by_sf):
+                continue
+            sf_c_raw = str(sf.get("courseGuess") or base_sf_course).strip()
+            sf_url = sanitize_url(str(sf.get("downloadUrl") or sf.get("viewUrl") or channel_url))
+            sf_mc = _match_existing_course_readonly(sf_c_raw, sf_url, existing_sem_courses)
+            target_keys = _keys_for_course_name(sf_mc, "") if sf_mc else _keys_for_course_name(None, sf_c_raw)
+            _add_trusted_to_map(trusted_by_course_key, target_keys, mod_by_sf)
+
+    # Filter Microsoft Teams student posts & replies using learned per-course trusted staff authors
+    filtered_student_count = 0
+    had_raw_teams_items = bool(source_type == "teams" and raw_items)
+    if source_type == "teams" and raw_items:
+        kept_raw_items = []
+        for r in raw_items:
+            if not isinstance(r, dict):
+                continue
+            if r.get("manualClip"):
+                kept_raw_items.append(r)
+                continue
+            cg = str(r.get("courseGuess") or active_course or (raw_courses[0] if raw_courses else "")).strip()
+            raw_txt = str(r.get("rawText") or "")
+            exp_author = sync_engine.clean_author_display_name(r.get("author") or "")
+            if not exp_author:
+                exp_author = sync_engine.clean_author_display_name(
+                    sync_engine.clean_teams_or_wa_post(raw_txt, cg).get("author") or ""
+                )
+            is_reply = bool(r.get("isReply", False))
+            if sync_engine.is_official_teams_assignment_card(exp_author, raw_txt, bool(r.get("isAssignmentCard")), is_reply=is_reply):
+                kept_raw_items.append(r)
+                continue
+            mc = _match_existing_course_readonly(cg, channel_url, existing_sem_courses)
+            trusted_list = _lookup_trusted_map(trusted_by_course_key, mc, cg)
+            if trusted_list:
+                if is_reply:
+                    if not exp_author or not sync_engine.is_trusted_course_author(exp_author, trusted_list):
+                        filtered_student_count += 1
+                        continue
+                elif exp_author and not sync_engine.is_trusted_course_author(exp_author, trusted_list):
+                    filtered_student_count += 1
+                    continue
+            else:
+                has_att = bool(r.get("attachmentMeta") or r.get("attachmentUrls"))
+                if is_reply and not has_att:
+                    filtered_student_count += 1
+                    continue
+            kept_raw_items.append(r)
+        raw_items = kept_raw_items
+
+    # Never pass unattributed raw Teams mainPane.innerText to Gemini/offline extraction
+    # when student posts were filtered, structured items exist, or the course already has trustedAuthors.
+    if source_type == "teams" and page_text:
+        pg_mc = _match_existing_course_readonly(active_course or (raw_courses[0] if raw_courses else ""), channel_url, existing_sem_courses)
+        pg_trusted = _lookup_trusted_map(trusted_by_course_key, pg_mc, active_course or (raw_courses[0] if raw_courses else ""))
+        if filtered_student_count > 0 or had_raw_teams_items or bool(pg_trusted):
+            page_text = ""
 
     # Build combined text for batch extraction
     post_chunks = []
@@ -2514,7 +2689,12 @@ def ingest_synced_payload(payload: dict) -> dict:
 
     if not extracted_items and (raw_items or len(page_text) >= 25):
         off_batch = sync_engine.offline_extract_batch(
-            raw_items, page_text, existing_sem_courses, active_course, offline_extract_message
+            raw_items,
+            page_text,
+            existing_sem_courses,
+            active_course,
+            offline_extract_message,
+            trusted_authors_by_course=trusted_by_course_key if source_type == "teams" else None,
         )
         extracted_items = off_batch.get("items") or []
 
@@ -2690,6 +2870,29 @@ def ingest_synced_payload(payload: dict) -> dict:
                 match_hay = f"{it.get('title') or ''}\n{it.get('notes') or ''}\n{guess}"
                 matched_c = sync_engine.match_course_from_text(match_hay, sem_courses_now)
             cid = matched_c["id"] if matched_c else ""
+
+            if (
+                source_type == "teams"
+                and not bool(it.get("manualClip", False))
+                and not bool(it.get("_structured", False))
+                and not sync_engine.is_official_teams_assignment_card(
+                    str(it.get("author") or ""),
+                    str(it.get("originalMessage") or it.get("notes") or ""),
+                    bool(it.get("isAssignmentCard", False)),
+                    is_reply=bool(it.get("isReply", False)),
+                )
+            ):
+                eff_trusted = sync_engine.merge_trusted_authors(
+                    (matched_c.get("trustedAuthors") or []) if isinstance(matched_c, dict) else [],
+                    _lookup_trusted_map(trusted_by_course_key, matched_c, guess),
+                )
+                if eff_trusted:
+                    it_author = sync_engine.clean_author_display_name(it.get("author") or "")
+                    if (it.get("isReply") and (not it_author or not sync_engine.is_trusted_course_author(it_author, eff_trusted))) or (
+                        it_author and not sync_engine.is_trusted_course_author(it_author, eff_trusted)
+                    ):
+                        filtered_student_count += 1
+                        continue
 
             in_type = str(it.get("type") or "assignment")
             due_parsed = None if in_type in ("material", "grade") else parse_iso(str(it.get("dueAt") or ""))
@@ -2988,6 +3191,22 @@ def ingest_synced_payload(payload: dict) -> dict:
             course_obj["updatedAt"] = now
             return True
 
+        def _record_course_trusted_author(course_obj, raw_author: str, folder_raw=None) -> bool:
+            if not isinstance(course_obj, dict):
+                return False
+            if folder_raw is not None and not sync_engine.is_staff_learnable_folder(folder_raw):
+                return False
+            clean_a = sync_engine.clean_author_display_name(raw_author)
+            if sync_engine.is_system_author(clean_a):
+                return False
+            prev = list(course_obj.get("trustedAuthors") or [])
+            merged = sync_engine.merge_trusted_authors(prev, [clean_a])
+            if merged != prev:
+                course_obj["trustedAuthors"] = merged
+                course_obj["updatedAt"] = now
+                return True
+            return False
+
         teams_folders_changed = False
         if raw_shared_folders:
             base_fc = find_or_create_course(active_course or (raw_courses[0] if raw_courses else ""), channel_url)
@@ -2996,13 +3215,16 @@ def ingest_synced_payload(payload: dict) -> dict:
                     if not isinstance(rf, dict):
                         continue
                     rf_path = rf.get("path") if isinstance(rf.get("path"), list) else rf.get("folderPath")
+                    rf_mod_by = str(rf.get("modifiedBy") or "").strip()[:120]
                     if _merge_course_teams_folder(
                         base_fc,
                         str(rf.get("folder") or ""),
                         rf_path,
                         str(rf.get("modifiedAt") or "").strip()[:80],
-                        str(rf.get("modifiedBy") or "").strip()[:120],
+                        rf_mod_by,
                     ):
+                        teams_folders_changed = True
+                    if _record_course_trusted_author(base_fc, rf_mod_by, rf_path or rf.get("folder") or ""):
                         teams_folders_changed = True
 
         # Process Teams Shared / SharePoint Files (Lectures, Labs, Sections, Sheets, Grades, etc.)
@@ -3026,6 +3248,8 @@ def ingest_synced_payload(payload: dict) -> dict:
             mod_by = _clean_ctrl_bidi(sf.get("modifiedBy") or "", 120)
             mod_at = _clean_ctrl_bidi(sf.get("modifiedAt") or "", 80)
             if matched_c and _merge_course_teams_folder(matched_c, folder, folder_path, mod_at, mod_by):
+                teams_folders_changed = True
+            if matched_c and _record_course_trusted_author(matched_c, mod_by, folder_path or folder):
                 teams_folders_changed = True
             preview_b64 = str(sf.get("previewBase64") or "").strip()
             preview_mime = str(sf.get("previewMime") or "").strip()
@@ -3312,6 +3536,7 @@ def ingest_synced_payload(payload: dict) -> dict:
         "chatAddedCount": wa_chat_added,
         "chatDuplicateCount": wa_chat_dups,
         "reviewQueuedCount": review_queued_count,
+        "filteredStudentCount": filtered_student_count,
         "duplicateTitles": duplicate_titles,
         "coursesAccepted": courses_added,
         "syncVersion": SYNC_VERSION,

@@ -204,9 +204,19 @@ async function inlineFrameScanner(allowedGroups) {
       const postLinks = Array.from(new Set(postLinkMeta.map((m) => m.url).filter((u) => u && u !== location.href)));
       postLinks.forEach((l) => links.add(l));
       const postedAt = extractPostTimestamp(node);
+      const authorContainer = node.closest('[data-tid="channel-pane-message"], [data-tid="post-message-container"], [data-tid*="channel-message"], article, [role="listitem"]') || node;
+      const authorCandidates = Array.from(authorContainer.querySelectorAll('[data-tid="message-author-name"], [data-tid*="author-name"], [data-tid*="sender-name"]'));
+      const authorEl = authorCandidates.find((el) => !el.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) || null;
+      const author = cleanLabel(authorEl ? (authorEl.getAttribute('title') || authorEl.textContent) : '').slice(0, 120);
+      const isAssignmentCard = Boolean(
+        (node.matches && node.matches('[data-tid*="assignment"], [data-test*="assignment"], [class*="assignment-card"]'))
+        || node.querySelector('[data-tid*="assignment-card"], [data-test*="assignment"]')
+      );
       items.push({
         sourceName: activeCourse || '',
         courseGuess: activeCourse || '',
+        author,
+        isAssignmentCard,
         rawText: (postedAt ? '[Posted: ' + postedAt + ']\n' + text : text).slice(0, 3000),
         attachmentUrls: postLinks.slice(0, 8),
         attachmentMeta: postLinkMeta.slice(0, 10),

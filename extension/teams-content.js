@@ -192,8 +192,17 @@ function detectActiveCourseAndPosts() {
         postLinks.forEach((l) => links.add(l));
         const timeEl = node.querySelector('time[datetime], time, [data-tid="message-timestamp"]');
         const postedAt = timeEl ? (timeEl.getAttribute('datetime') || timeEl.getAttribute('title') || clean(timeEl.textContent)).slice(0, 60) : '';
+        const authorContainer = node.closest('[data-tid="channel-pane-message"], [data-tid="post-message-container"], [data-tid*="channel-message"], article, [role="listitem"]') || node;
+        const authorCandidates = Array.from(authorContainer.querySelectorAll('[data-tid="message-author-name"], [data-tid*="author-name"], [data-tid*="sender-name"]'));
+        const authorEl = authorCandidates.find((el) => !el.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) || null;
+        const author = clean(authorEl ? (authorEl.getAttribute('title') || authorEl.textContent) : '').slice(0, 120);
+        const isAssignmentCard = Boolean(
+          (node.matches && node.matches('[data-tid*="assignment"], [data-test*="assignment"], [class*="assignment-card"]'))
+          || node.querySelector('[data-tid*="assignment-card"], [data-test*="assignment"]')
+        );
         items.push({
           sourceName: activeCourse, courseGuess: activeCourse,
+          author, isAssignmentCard,
           rawText: (postedAt ? '[Posted: ' + postedAt + ']\n' + text : text).slice(0, 3000),
           attachmentUrls: postLinks.slice(0, 8), attachmentMeta: postLinkMeta.slice(0, 10),
           completedHint: /turned in|handed in|completed|تم التسليم|مكتمل/i.test(text),
@@ -321,7 +330,9 @@ function runTeamsAutoSyncNow() {
       lastModifiedAt: m.lastModifiedAt || '',
       sourceName: matchedCourse,
       courseGuess: matchedCourse,
-      rawText: (m.postedAt ? '[Posted: ' + m.postedAt + ']\n' : '') + (m.author ? m.author + '\n' : '') + m.body,
+      author: String(m.author || '').slice(0, 120),
+      isReply: Boolean(m.isReply),
+      rawText: (m.postedAt ? '[Posted: ' + m.postedAt + ']\n' : '') + m.body,
       attachmentMeta: m.attachmentMeta || [],
       attachmentUrls: (m.attachmentMeta || []).map((x) => x.url).filter(Boolean),
     }));

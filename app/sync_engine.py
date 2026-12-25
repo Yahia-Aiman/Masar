@@ -271,6 +271,249 @@ INLINE_FILE_MENTION_RE = re.compile(
 )
 
 
+SYSTEM_AUTHORS_LOWER = {
+    "sharepoint app",
+    "sharepoint online",
+    "system account",
+    "microsoft teams",
+    "app@sharepoint",
+    "app@sharepoint.com",
+    "teams",
+    "assignments",
+    "assignments bot",
+    "الواجبات",
+    "unknown",
+    "bot",
+    "system",
+    "admin",
+    "null",
+    "none",
+    "n/a",
+    "غير معروف",
+}
+
+NON_STAFF_SHARED_FOLDER_RE = re.compile(
+    r"\b(?:submissions?|student\s*work|uploads?|dropbox|hand[\s\-]?in|turn[\s\-]?in)\b|تسليمات|تسليم\s+الطلاب|مشاريع\s+الطلاب|ملفات\s+الطلاب",
+    re.IGNORECASE,
+)
+
+AUTHOR_TITLE_PREFIX_RE = re.compile(
+    r"^(?:(?:أ\s*\.\s*د|ا\s*\.\s*د|دكتور|دكتورة|دكتوره|مهندس|مهندسة|مهندسه|أستاذ|استاذ|د|م|dr|prof|eng|ta|mr|ms|mrs)(?:\s*[./\-]\s*|\s+))+",
+    re.IGNORECASE,
+)
+
+AUTHOR_CTRL_BIDI_RE = re.compile(r"[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+AUTHOR_HAS_LETTER_RE = re.compile(r"[A-Za-z\u0600-\u06FF]")
+
+
+def is_staff_learnable_folder(folder_raw) -> bool:
+    """Returns False for collaborative/submission folders where students upload files."""
+    if isinstance(folder_raw, list):
+        hay = " / ".join(str(x or "") for x in folder_raw)
+    else:
+        hay = str(folder_raw or "")
+    if not hay.strip():
+        return True
+    return not NON_STAFF_SHARED_FOLDER_RE.search(hay)
+
+
+def clean_author_display_name(name: str) -> str:
+    """Strips control/bidi chars, collapses whitespace, and caps author display name."""
+    s = AUTHOR_CTRL_BIDI_RE.sub("", clean_unicode_spaces(name))
+    return re.sub(r"\s+", " ", s).strip()[:120]
+
+
+def is_system_author(name: str) -> bool:
+    """Returns True for generic/system accounts, filenames, or non-person labels."""
+    clean = clean_author_display_name(name)
+    if not clean or len(clean) < 3:
+        return True
+    low = clean.lower().strip(" .:-_()[]{}")
+    if not low or low in SYSTEM_AUTHORS_LOWER:
+        return True
+    if low.endswith("@sharepoint") or low.endswith("@sharepoint.com"):
+        return True
+    if KNOWN_EXT_RE.search(clean):
+        return True
+    if not AUTHOR_HAS_LETTER_RE.search(clean):
+        return True
+    # Catch "Mr. Bot", "Assignments Bot", "Dr. X", "A. B."
+    norm = normalize_author_name(clean)
+    if not norm or norm in SYSTEM_AUTHORS_LOWER:
+        return True
+    if len(re.sub(r"\s+", "", norm)) < 3:
+        return True
+    return False
+
+
+def normalize_author_name(name: str) -> str:
+    """Normalizes Arabic/English author names for reliable staff matching."""
+    s = clean_author_display_name(name)
+    if not s:
+        return ""
+    s = re.sub(r"(?:\.{2,}|…)+\s*$", "", s).strip()
+    s = s.lower()
+    s = ARABIC_DIACRITICS_RE.sub("", s)
+    s = re.sub(r"[أإآ]", "ا", s).replace("ة", "ه").replace("ى", "ي")
+    # Iteratively strip leading academic honorifics (e.g. "Dr. ", "د. ", "أ.د. ", "Eng. ")
+    prev = None
+    while prev != s:
+        prev = s
+        s = AUTHOR_TITLE_PREFIX_RE.sub("", s).strip()
+    s = re.sub(r"[^\w\s\u0600-\u06FF]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _is_truncated_prefix_match(na: str, nt: str, raw_a_ell: bool = False, raw_t_ell: bool = False) -> bool:
+    if not na or not nt or na == nt:
+        return False
+    if not (na.startswith(nt) or nt.startswith(na)):
+        return False
+    if len(na) <= len(nt):
+        shorter, longer, short_ell = na, nt, raw_a_ell
+    else:
+        shorter, longer, short_ell = nt, na, raw_t_ell
+    toks = [w for w in shorter.split() if len(w) >= 1]
+    if short_ell:
+        return len(shorter) >= 12 or (len([w for w in toks if len(w) >= 2]) >= 2 and len(shorter) >= 8)
+    # Without an explicit ellipsis, require strong multi-token coverage so
+    # "Mohamed Ali" never matches "Mohamed Ali Hassan" and "Mohamed Ali S" never matches "Mohamed Ali Said".
+    return len(toks) >= 3 and len(shorter) >= 15 and (len(shorter) / max(1, len(longer))) >= 0.65
+
+
+def merge_trusted_authors(existing: list, candidates: list, limit: int = 40) -> list:
+    """
+    Returns a new deduplicated list of clean trusted staff display names,
+    excluding system accounts and upgrading truncated DOM prefixes to fuller names.
+    """
+    out = []
+    out_norms = []
+    out_ells = []
+    for raw in list(existing or []) + list(candidates or []):
+        disp = clean_author_display_name(raw)
+        if is_system_author(disp):
+            continue
+        cur_has_ell = disp.endswith(("...", "…"))
+        disp_cmp = re.sub(r"(?:\.{2,}|…)+\s*$", "", disp).strip()
+        n = normalize_author_name(disp_cmp)
+        if not n:
+            continue
+        matched_idx = -1
+        for idx, ex_n in enumerate(out_norms):
+            if ex_n == n or _is_truncated_prefix_match(ex_n, n, out_ells[idx], cur_has_ell):
+                matched_idx = idx
+                break
+        if matched_idx >= 0:
+            ex_has_ell = out_ells[matched_idx]
+            if (ex_has_ell and not cur_has_ell) or (
+                not cur_has_ell and len(n) > len(out_norms[matched_idx])
+            ) or (
+                n == out_norms[matched_idx] and ex_has_ell and not cur_has_ell
+            ):
+                out[matched_idx] = disp
+                out_norms[matched_idx] = n
+                out_ells[matched_idx] = cur_has_ell
+            continue
+        if len(out) < limit:
+            out.append(disp)
+            out_norms.append(n)
+            out_ells.append(cur_has_ell)
+    return out
+
+
+def extract_trusted_authors_from_course(course: dict, tasks: list = None) -> list:
+    """Extracts trusted staff authors from a course's stored list, instructor, Shared folders & Shared tasks."""
+    if not isinstance(course, dict):
+        return []
+    candidates = []
+    if isinstance(course.get("trustedAuthors"), list):
+        candidates.extend(course.get("trustedAuthors"))
+    if course.get("instructor"):
+        candidates.append(course.get("instructor"))
+    for tf in (course.get("teamsFolders") or []):
+        if isinstance(tf, dict) and tf.get("modifiedBy"):
+            if is_staff_learnable_folder(tf.get("path") or tf.get("folder") or ""):
+                candidates.append(tf.get("modifiedBy"))
+    cid = str(course.get("id") or "").strip()
+    if tasks and cid:
+        for t in tasks:
+            if not isinstance(t, dict) or str(t.get("courseId") or "").strip() != cid:
+                continue
+            src = str(t.get("source") or t.get("sourceType") or "").strip().lower()
+            if src != "teams":
+                continue
+            folder_val = t.get("folderPath") or t.get("folder") or ""
+            in_shared = bool(str(t.get("folder") or "").strip()) or "shared/" in str(t.get("sourceName") or "").lower()
+            if in_shared and is_staff_learnable_folder(folder_val) and t.get("type") in ("material", "grade"):
+                if t.get("modifiedBy"):
+                    candidates.append(t.get("modifiedBy"))
+                if t.get("author"):
+                    candidates.append(t.get("author"))
+    return merge_trusted_authors([], candidates)
+
+
+def is_trusted_course_author(author: str, trusted_authors: list) -> bool:
+    """
+    Checks whether `author` matches a trusted staff member of a course.
+    Supports Arabic/English normalization, honorific stripping, truncated DOM prefixes,
+    ordered first+last matching (for 2-token names), and >=3-token subset matching —
+    strictly rejects lone first names and common 2-word name collisions.
+    """
+    if not trusted_authors or is_system_author(author):
+        return False
+    disp_a = clean_author_display_name(author)
+    a_ell = disp_a.endswith(("...", "…"))
+    na = normalize_author_name(disp_a)
+    if not na:
+        return False
+    ord_a = [w for w in na.split() if len(w) >= 2]
+    toks_a = set(ord_a)
+    for raw_t in trusted_authors:
+        if is_system_author(raw_t):
+            continue
+        disp_t = clean_author_display_name(raw_t)
+        t_ell = disp_t.endswith(("...", "…"))
+        nt = normalize_author_name(disp_t)
+        if not nt:
+            continue
+        if na == nt:
+            return True
+        if _is_truncated_prefix_match(na, nt, a_ell, t_ell):
+            return True
+        ord_t = [w for w in nt.split() if len(w) >= 2]
+        toks_t = set(ord_t)
+        if len(toks_a) >= 2 and len(toks_t) >= 2:
+            if min(len(toks_a), len(toks_t)) >= 3 and (toks_a <= toks_t or toks_t <= toks_a):
+                return True
+            if min(len(toks_a), len(toks_t)) == 2 and ord_a[0] == ord_t[0] and ord_a[-1] == ord_t[-1]:
+                return True
+    return False
+
+
+_CARD_VIEW_LINE_RE = re.compile(r"^\s*(?:view assignment|عرض الواجب)\s*$", re.IGNORECASE | re.MULTILINE)
+_CARD_POINTS_RE = re.compile(r"(?:\b\d+\s+points?\s+possible\b|\bpoints?\s+possible\b|\d+\s+درج[ةه]\s+ممكن[ةه])", re.IGNORECASE)
+_CARD_DUE_RE = re.compile(r"(?:^\s*due\s+|\bdue\s+(?:today|tomorrow|\d{1,2}[/-]\d{1,2}|[a-z]+\s+\d{1,2})|الموعد\s+النهائي|تاريخ\s+الاستحقاق)", re.IGNORECASE | re.MULTILINE)
+
+
+def is_official_teams_assignment_card(author: str, raw_text: str, is_assignment_card: bool = False, is_reply: bool = False) -> bool:
+    """Returns True ONLY for genuine system-generated Microsoft Teams Assignment cards."""
+    if is_reply:
+        return False
+    if is_assignment_card:
+        return True
+    clean_a = clean_author_display_name(author)
+    auth_low = clean_a.lower()
+    txt = str(raw_text or "")
+    has_view_line = bool(_CARD_VIEW_LINE_RE.search(txt))
+    has_points = bool(_CARD_POINTS_RE.search(txt))
+    has_due = bool(_CARD_DUE_RE.search(txt))
+    if auth_low in ("assignments", "الواجبات"):
+        return has_view_line or has_points or has_due
+    if not clean_a or is_system_author(clean_a):
+        return (has_view_line and has_points) or (has_view_line and has_due)
+    return False
+
+
 def _norm_person_name(name: str) -> str:
     s = clean_unicode_spaces(name).lower()
     s = ARABIC_DIACRITICS_RE.sub("", s)
@@ -278,11 +521,11 @@ def _norm_person_name(name: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def clean_teams_or_wa_post(raw_text: str, course_name: str = "") -> dict:
+def clean_teams_or_wa_post(raw_text: str, course_name: str = "", explicit_author: str = "", trusted_authors=None) -> dict:
     """
     Parses a Microsoft Teams / WhatsApp thread cleanly:
     - Extracts the original post author + [Posted: ...] timestamp
-    - Keeps the original post body AND any follow-up replies sent by the SAME author
+    - Keeps the original post body AND any follow-up replies sent by the SAME author (or trusted course staff)
     - Strictly discards replies sent by students / other people!
     - Extracts any explicit file names (PDF/Word/Slides/Video/Zip) mentioned in the author's post/replies
     """
@@ -305,16 +548,25 @@ def clean_teams_or_wa_post(raw_text: str, course_name: str = "") -> dict:
     elif TEAMS_TS_LINE_RE.match(lines[0]):
         start_idx = 1
 
+    if not author and explicit_author:
+        author = clean_author_display_name(explicit_author)
+
     while start_idx < len(lines) and lines[start_idx].lower() in ("edited", "تم التعديل"):
         start_idx += 1
 
-    author_norm = _norm_person_name(author)
+    author_norm = normalize_author_name(author) if author else ""
+    if author_norm and start_idx < len(lines) and normalize_author_name(lines[start_idx]) == author_norm:
+        start_idx += 1
+        while start_idx < len(lines) and lines[start_idx].lower() in ("edited", "تم التعديل"):
+            start_idx += 1
+
+    author_person_norm = author_norm
     course_low = course_name.strip().lower()
 
-    # Segment the thread into (speaker, lines[]) blocks so ONLY original author's post & replies are kept!
+    # Segment the thread into (speaker, lines[]) blocks so ONLY original author's/staff's post & replies are kept!
     main_lines = []
     author_reply_blocks = []
-    cur_speaker_norm = author_norm
+    cur_speaker_norm = author_person_norm
     cur_bucket = main_lines
     is_original_post = True
 
@@ -323,12 +575,14 @@ def clean_teams_or_wa_post(raw_text: str, course_name: str = "") -> dict:
         ln = lines[i]
         # Detect start of a reply block: lines[i] is reply speaker, lines[i+1] is a Teams timestamp
         if i + 1 < len(lines) and TEAMS_TS_LINE_RE.match(lines[i + 1]):
-            reply_speaker_norm = _norm_person_name(ln)
+            reply_speaker_norm = normalize_author_name(ln)
             i += 2
             while i < len(lines) and lines[i].lower() in ("edited", "تم التعديل"):
                 i += 1
             is_original_post = False
-            if author_norm and reply_speaker_norm == author_norm:
+            is_same_author = bool(author_person_norm and reply_speaker_norm == author_person_norm)
+            is_staff_reply = bool(trusted_authors and is_trusted_course_author(ln, trusted_authors))
+            if is_same_author or is_staff_reply:
                 cur_speaker_norm = reply_speaker_norm
                 cur_bucket = []
                 author_reply_blocks.append(cur_bucket)
@@ -684,9 +938,9 @@ def is_study_material_post(title: str, body: str) -> bool:
     return bool(MATERIAL_CUE_RE.search(head))
 
 
-def parse_single_clean_post(raw_text: str, courses: list, active_course: str = "") -> dict:
+def parse_single_clean_post(raw_text: str, courses: list, active_course: str = "", explicit_author: str = "", trusted_authors=None) -> dict:
     """Cleans a Teams/WhatsApp/pasted message and extracts accurate title, type, date, requirements & links."""
-    cleaned = clean_teams_or_wa_post(raw_text, active_course)
+    cleaned = clean_teams_or_wa_post(raw_text, active_course, explicit_author=explicit_author, trusted_authors=trusted_authors)
     if cleaned["isNoise"]:
         return {"isAcademicRelevant": False}
 
@@ -1443,7 +1697,33 @@ def gemini_extract_batch(api_key: str, combined_text: str, courses: list, active
     return json.loads(raw_json)
 
 
-def offline_extract_batch(raw_items: list, page_text: str, courses: list, active_course: str, _unused_fn=None) -> dict:
+def _lookup_trusted_authors_for_course(course_guess: str, courses: list, trusted_authors_by_course: dict):
+    if not isinstance(trusted_authors_by_course, dict) or not trusted_authors_by_course:
+        return None
+    cand = []
+    cg = str(course_guess or "").strip()
+    if cg:
+        for k in (cg, cg.lower(), re.sub(r"[^a-z0-9\u0600-\u06ff]+", "", cg.lower())):
+            if k and k in trusted_authors_by_course:
+                cand.extend(trusted_authors_by_course.get(k) or [])
+    if cg and courses:
+        cg_low = cg.lower()
+        for c in courses:
+            if not isinstance(c, dict):
+                continue
+            cname = str(c.get("name") or "").strip().lower()
+            tch = str(c.get("teamsChannel") or "").strip().lower()
+            if (cname and (cname == cg_low or cg_low in cname or cname in cg_low)) or (tch and tch == cg_low):
+                cid = str(c.get("id") or "")
+                if cid and cid in trusted_authors_by_course:
+                    cand.extend(trusted_authors_by_course.get(cid) or [])
+                if cname and cname in trusted_authors_by_course:
+                    cand.extend(trusted_authors_by_course.get(cname) or [])
+    merged = merge_trusted_authors([], cand)
+    return merged or None
+
+
+def offline_extract_batch(raw_items: list, page_text: str, courses: list, active_course: str, _unused_fn=None, trusted_authors_by_course: dict = None) -> dict:
     """Clean, accurate offline batch parser for Microsoft Teams & WhatsApp posts."""
     out_items = []
     seen_titles = set()
@@ -1455,6 +1735,9 @@ def offline_extract_batch(raw_items: list, page_text: str, courses: list, active
             continue
         chunks.append({
             "text": txt,
+            "author": clean_author_display_name(it.get("author") or ""),
+            "isReply": bool(it.get("isReply", False)),
+            "isAssignmentCard": bool(it.get("isAssignmentCard", False)),
             "courseGuess": str(it.get("courseGuess") or active_course or "").strip(),
             "urls": list(it.get("attachmentUrls") or []),
             "attachmentMeta": list(it.get("attachmentMeta") or []),
@@ -1470,10 +1753,17 @@ def offline_extract_batch(raw_items: list, page_text: str, courses: list, active
         for block in re.split(r"\n===+\n|\n---+\n", page_text):
             b = block.strip()
             if len(b) >= 25 and ACADEMIC_SIGNAL_RE.search(b) and not TEAMS_CHROME_RE.search(b):
-                chunks.append({"text": b, "courseGuess": active_course, "urls": [], "completedHint": False})
+                chunks.append({"text": b, "author": "", "isReply": False, "isAssignmentCard": False, "courseGuess": active_course, "urls": [], "completedHint": False})
 
     for ch in chunks[:30]:
-        parsed = parse_single_clean_post(ch["text"], courses, ch["courseGuess"])
+        trusted_list = _lookup_trusted_authors_for_course(ch["courseGuess"] or active_course, courses, trusted_authors_by_course)
+        parsed = parse_single_clean_post(
+            ch["text"],
+            courses,
+            ch["courseGuess"],
+            explicit_author=ch.get("author") or "",
+            trusted_authors=trusted_list,
+        )
         if not parsed.get("isAcademicRelevant"):
             continue
         norm_t = normalize_academic_title(parsed["title"])
@@ -1483,6 +1773,9 @@ def offline_extract_batch(raw_items: list, page_text: str, courses: list, active
         merged_urls = list(dict.fromkeys([*ch["urls"], *(parsed.get("attachmentUrls") or [])]))
         out_items.append({
             **parsed,
+            "author": parsed.get("author") or ch.get("author") or "",
+            "isReply": bool(ch.get("isReply", False)),
+            "isAssignmentCard": bool(ch.get("isAssignmentCard", False)),
             "courseGuess": ch["courseGuess"] or parsed.get("courseGuess") or active_course,
             "attachmentUrls": merged_urls,
             "attachmentMeta": ch.get("attachmentMeta") or [],
