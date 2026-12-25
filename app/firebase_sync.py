@@ -27,7 +27,9 @@ import sync_engine
 SECURE_TOKEN_URL = "https://securetoken.googleapis.com/v1/token"
 FIRESTORE_BASE = "https://firestore.googleapis.com/v1"
 PUBLIC_CATALOG_DOC_PATH = "public/catalog"
+PRIVATE_CLOUD_MANIFEST_SUBPATH = "masar/drive_manifest"
 MAX_PUBLIC_CATALOG_BYTES = 900_000
+MAX_PRIVATE_MANIFEST_BYTES = 850_000
 STUDENT_GRADES_COLLECTION = "student_grades"
 MAX_STUDENT_GRADES_BYTES = 180_000
 MAX_GRADE_PUSH_STUDENTS = 400
@@ -1204,3 +1206,61 @@ def clear_cached_id_token() -> None:
         _CACHED_ID_TOKEN["expiresAt"] = 0.0
         _CACHED_ID_TOKEN["refreshToken"] = ""
         _CACHED_ID_TOKEN["rotatedRefreshToken"] = ""
+
+
+def push_private_cloud_manifest(db: dict, manifest: dict) -> dict:
+    """
+    Stores the recoverable private cloud file manifest strictly under
+    `users/{uid}/masar/drive_manifest` (NEVER in `public/catalog`).
+    """
+    settings = (db or {}).get("settings") or {}
+    cfg = settings.get("firebaseConfig") or {}
+    api_key = str(cfg.get("apiKey") or "").strip()
+    project_id = str(cfg.get("projectId") or "").strip()
+    uid = str(settings.get("firebaseUid") or "").strip()
+    refresh_token = str(settings.get("firebaseRefreshToken") or "").strip()
+    if not (api_key and project_id and uid and refresh_token):
+        return {"ok": False, "skipped": True, "error": "سجّل الدخول بحساب Google أولاً لحفظ بيان السحابة الخاص."}
+    if not isinstance(manifest, dict):
+        return {"ok": False, "error": "بيان السحابة غير صالح."}
+    payload_str = json.dumps(manifest, ensure_ascii=False)
+    if len(payload_str.encode("utf-8")) > MAX_PRIVATE_MANIFEST_BYTES:
+        return {"ok": False, "error": "حجم بيان السحابة تجاوز الحد الآمن (850 KB)."}
+    try:
+        id_token = exchange_refresh_token(api_key, refresh_token, force=False)
+        doc_path = f"users/{urllib.parse.quote(uid, safe='')}/{PRIVATE_CLOUD_MANIFEST_SUBPATH}"
+        fields = {
+            "payloadJson": {"stringValue": payload_str},
+            "manifestVersion": {"integerValue": str(int(manifest.get("manifestVersion") or 1))},
+            "updatedAt": {"stringValue": str(manifest.get("updatedAt") or utc_now_iso())[:40]},
+            "fileCount": {"integerValue": str(len(manifest.get("files") or []))},
+        }
+        firestore_patch_doc(project_id, doc_path, id_token, fields)
+        return {"ok": True, "fileCount": len(manifest.get("files") or []), "updatedAt": manifest.get("updatedAt") or ""}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:220]}
+
+
+def pull_private_cloud_manifest(db: dict) -> dict:
+    """Retrieves the user's private recoverable cloud manifest from `users/{uid}/masar/drive_manifest`."""
+    settings = (db or {}).get("settings") or {}
+    cfg = settings.get("firebaseConfig") or {}
+    api_key = str(cfg.get("apiKey") or "").strip()
+    project_id = str(cfg.get("projectId") or "").strip()
+    uid = str(settings.get("firebaseUid") or "").strip()
+    refresh_token = str(settings.get("firebaseRefreshToken") or "").strip()
+    if not (api_key and project_id and uid and refresh_token):
+        return {"ok": False, "error": "سجّل الدخول بحساب Google أولاً لاستعادة الكتالوج السحابي."}
+    try:
+        id_token = exchange_refresh_token(api_key, refresh_token, force=False)
+        doc_path = f"users/{urllib.parse.quote(uid, safe='')}/{PRIVATE_CLOUD_MANIFEST_SUBPATH}"
+        doc = firestore_get_doc(project_id, doc_path, id_token)
+        if not doc or not isinstance(doc.get("fields"), dict):
+            return {"ok": False, "notFound": True, "error": "لا يوجد بيان كتالوج سحابي محفوظ لهذا الحساب بعد."}
+        raw_json = str(((doc["fields"].get("payloadJson") or {}).get("stringValue")) or "")
+        if not raw_json.strip():
+            return {"ok": False, "notFound": True, "error": "بيان الكتالوج السحابي فارغ."}
+        manifest = json.loads(raw_json)
+        return {"ok": True, "manifest": manifest}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:220]}

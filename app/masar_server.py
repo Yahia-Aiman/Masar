@@ -44,6 +44,7 @@ import admin_studio_engine  # noqa: E402
 import auth_manager  # noqa: E402
 import backup_engine  # noqa: E402
 import catalog_engine  # noqa: E402
+import cloud_storage_engine  # noqa: E402
 import error_engine  # noqa: E402
 import extension_builder  # noqa: E402
 import firebase_hosting_deploy  # noqa: E402
@@ -911,6 +912,7 @@ def normalize_db(data: dict) -> dict:
         "systemAlerts": error_engine.normalize_system_alerts(data.get("systemAlerts")),
         "backupPrefs": backup_engine.normalize_backup_prefs(data.get("backupPrefs")),
         "syncPrefs": backup_engine.normalize_sync_prefs(data.get("syncPrefs")),
+        "cloudManifestMeta": data.get("cloudManifestMeta") if isinstance(data.get("cloudManifestMeta"), dict) else {"lastPushedAt": "", "lastRecoveredAt": "", "fileCount": 0},
         "filesMeta": files_meta,
         "deletedIds": data.get("deletedIds") if isinstance(data.get("deletedIds"), dict) else {},
         "cloudSyncedFileIds": data.get("cloudSyncedFileIds") if isinstance(data.get("cloudSyncedFileIds"), list) else [],
@@ -1024,18 +1026,32 @@ def cleanup_orphan_files(db: dict, files_dir: Path, max_age_days: int = 7) -> di
         stored = str(meta.get("storedFileName") or "").strip()
         if not stored:
             continue
+        has_cloud = (
+            bool(str(meta.get("driveFileId") or meta.get("driveUrl") or "").strip())
+            and meta.get("cloudAvailable") is not False
+            and str(meta.get("uploadStatus") or "") != "cloud_unavailable"
+        )
         fpath = safe_resolve_stored_file(stored, files_dir)
         if not fpath:
             if not (files_dir / stored).exists():
-                del files_meta[fid]
-                deleted_count += 1
+                if has_cloud:
+                    meta["storedFileName"] = ""
+                    meta["localAvailable"] = False
+                else:
+                    del files_meta[fid]
+                    deleted_count += 1
             continue
         try:
             st = fpath.stat()
             if st.st_mtime < cutoff:
                 fpath.unlink()
                 freed_bytes += st.st_size
-                del files_meta[fid]
+                if has_cloud:
+                    # NEVER delete Google Drive copy or lose cloud metadata when cleaning local disk!
+                    meta["storedFileName"] = ""
+                    meta["localAvailable"] = False
+                else:
+                    del files_meta[fid]
                 deleted_count += 1
         except Exception as exc:
             LOGGER.warning("Failed removing orphan file %s: %s", stored, exc)
@@ -5444,19 +5460,22 @@ if (!cfg.apiKey || !cfg.projectId) {{
             )
             return
 
+        if p == "/api/files/storage-status":
+            with DB_LOCK:
+                res = cloud_storage_engine.list_managed_files_status(DB, files_dir=FILES_DIR)
+            self._send_json(res)
+            return
+
         if p.startswith("/api/files/"):
             file_id = p.split("/api/files/", 1)[1].strip("/")
             if not re.match(r"^f_[a-f0-9]{12,24}$", file_id):
                 self._send_json({"error": "Invalid file ID"}, 400)
                 return
             with DB_LOCK:
-                meta = DB["filesMeta"].get(file_id)
+                meta = dict(DB["filesMeta"].get(file_id) or {}) if file_id in DB["filesMeta"] else None
+                uid_str = str((DB.get("settings") or {}).get("firebaseUid") or "")
             if not meta:
                 self._send_json({"error": "File not found"}, 404)
-                return
-            fpath = safe_resolve_stored_file(meta.get("storedFileName") or "")
-            if not fpath:
-                self._send_json({"error": "File missing on disk"}, 404)
                 return
             qs = parse_qs(parsed.query)
             mime_val = str(meta.get("mimeType") or "application/octet-stream")
@@ -5470,11 +5489,70 @@ if (!cfg.apiKey || !cfg.projectId) {{
             }
             if mime_val.split(";", 1)[0].strip().lower() != "application/pdf":
                 file_headers["Content-Security-Policy"] = "sandbox"
-            self._send_bytes(
-                fpath.read_bytes(),
-                mime_val,
-                extra_headers=file_headers,
-            )
+
+            stored_name = str(meta.get("storedFileName") or "").strip()
+            fpath = safe_resolve_stored_file(stored_name) if stored_name else None
+            if fpath:
+                self._send_bytes(fpath.read_bytes(), mime_val, extra_headers=file_headers)
+                return
+
+            # Fallback: retrieve permanently stored copy from Google Drive without requiring local file!
+            did = str(meta.get("driveFileId") or gdrive_catalog_mirror.extract_drive_file_id(str(meta.get("driveUrl") or ""))).strip()
+            if did and gdrive_catalog_mirror.DRIVE_ID_RE.fullmatch(did):
+                drive_tok = auth_manager.get_cached_drive_token(uid_str)
+                fallback_err_code = 0
+                if drive_tok:
+                    try:
+                        cloud_bytes = gdrive_catalog_mirror.download_file_from_drive(drive_tok, did)
+                        exp_sha = str(meta.get("cloudSha256") or "").strip().lower()
+                        if exp_sha and re.fullmatch(r"[a-f0-9]{64}", exp_sha):
+                            if hashlib.sha256(cloud_bytes).hexdigest() != exp_sha:
+                                self._send_json({"error": "فشل التحقق من سلامة الملف السحابي (SHA-256 غير مطابق)."}, 502)
+                                return
+                        if (qs.get("cache") or ["0"])[0] == "1":
+                            ext = Path(str(meta.get("originalName") or f"{file_id}.pdf")).suffix.lower()
+                            if ext not in cloud_storage_engine.ALLOWED_DOWNLOAD_EXTS:
+                                ext = ".pdf"
+                            stored_c = f"{file_id}{ext}"
+                            target_c = FILES_DIR / stored_c
+                            if not target_c.is_symlink() and target_c.resolve().is_relative_to(FILES_DIR.resolve()):
+                                target_c.write_bytes(cloud_bytes)
+                                with DB_LOCK:
+                                    if file_id in DB["filesMeta"]:
+                                        DB["filesMeta"][file_id].update({"storedFileName": stored_c, "localAvailable": True, "cloudAvailable": True, "sizeBytes": len(cloud_bytes), "lastVerifiedAt": iso_now()})
+                                        save_db(DB, trigger_cloud=False)
+                        self._send_bytes(cloud_bytes, mime_val, extra_headers=file_headers)
+                        return
+                    except urllib.error.HTTPError as he:
+                        fallback_err_code = he.code
+                    except Exception:
+                        pass
+                if (qs.get("cloudRedirect") or ["0"])[0] == "1" and fallback_err_code != 404:
+                    target_u = (
+                        f"https://drive.google.com/uc?export=download&id={did}"
+                        if force_dl
+                        else f"https://drive.google.com/file/d/{did}/preview"
+                    )
+                    self.send_response(302)
+                    self.send_header("Location", target_u)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if fallback_err_code == 404:
+                    self._send_json({"error": "النسخة السحابية غير متاحة أو تم حذفها من Google Drive.", "cloudAvailable": False, "driveFileId": did}, 404)
+                    return
+                self._send_json({
+                    "error": "النسخة المحلية غير موجودة، لكن الملف محفوظ على Google Drive.",
+                    "cloudAvailable": True,
+                    "needsAuth": (not bool(drive_tok)) or fallback_err_code in (401, 403),
+                    "driveFileId": did,
+                    "previewUrl": f"https://drive.google.com/file/d/{did}/preview",
+                    "downloadUrl": f"https://drive.google.com/uc?export=download&id={did}",
+                }, 404)
+                return
+
+            self._send_json({"error": "File missing on disk"}, 404)
             return
 
         # Static assets inside app/ui/ (reference fonts, CSS, JS, SVG, licenses)
@@ -8347,6 +8425,199 @@ if (!cfg.apiKey || !cfg.projectId) {{
             self._send_json({"ok": True, **res})
             return
 
+        # --- Persistent Google Drive File Storage Actions ---
+        m_fcloud = re.match(r"^/api/files/(f_[a-f0-9]{12,24})/(verify-cloud|download-cloud|free-local|update-cloud-version|delete-cloud)$", p)
+        if m_fcloud:
+            fid, sub_act = m_fcloud.group(1), m_fcloud.group(2)
+            with DB_LOCK:
+                uid_str = str((DB.get("settings") or {}).get("firebaseUid") or "")
+            drive_tok = auth_manager.get_cached_drive_token(uid_str)
+            if sub_act == "delete-cloud":
+                if is_friend_distribution():
+                    self._send_json({"ok": False, "error": "متاح لمالك النسخة (الأدمن) فقط."}, 403)
+                    return
+                client_ip = str(self.client_address[0] if self.client_address else "local")
+                with DB_LOCK:
+                    db_snap = {"settings": dict(DB.get("settings") or {})}
+                ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+                if not ok_adm:
+                    self._send_json(err_body, st_code)
+                    return
+                if not body.get("confirmed"):
+                    self._send_json({"ok": False, "error": "يلزم تأكيد الحذف السحابي صراحة."}, 400)
+                    return
+                if not drive_tok:
+                    self._send_json({"ok": False, "needsAuth": True, "error": "يلزم منح صلاحية Google Drive لإتمام الحذف السحابي."}, 401)
+                    return
+                with DB_LOCK:
+                    fm_rec = (DB.get("filesMeta") or {}).get(fid) or {}
+                    did = str(fm_rec.get("driveFileId") or gdrive_catalog_mirror.extract_drive_file_id(str(fm_rec.get("driveUrl") or ""))).strip()
+                if not did:
+                    self._send_json({"ok": False, "error": "لا توجد نسخة سحابية لهذا الملف."}, 404)
+                    return
+                try:
+                    gdrive_catalog_mirror.delete_drive_file_explicit(drive_tok, did)
+                except Exception as exc:
+                    err_info = error_engine.classify_exception(exc, operation="drive_delete")
+                    self._send_json({"ok": False, "error": err_info["userMessage"]}, 502)
+                    return
+                with DB_LOCK:
+                    if fid in (DB.get("filesMeta") or {}):
+                        DB["filesMeta"][fid]["driveFileId"] = ""
+                        DB["filesMeta"][fid]["driveUrl"] = ""
+                        DB["filesMeta"][fid]["cloudAvailable"] = False
+                        DB["filesMeta"][fid]["uploadStatus"] = "none"
+                    s_dc = DB.setdefault("settings", {})
+                    if isinstance(s_dc.get("driveCatalogFileMap"), dict):
+                        s_dc["driveCatalogFileMap"].pop(fid, None)
+                    if isinstance(s_dc.get("driveCatalogHashMap"), dict):
+                        s_dc["driveCatalogHashMap"] = {k: v for k, v in s_dc["driveCatalogHashMap"].items() if did not in str(v)}
+                    for c_dc in ((DB.get("catalog") or {}).get("courses") or []):
+                        if isinstance(c_dc, dict):
+                            for l_dc in (c_dc.get("lectures") or []):
+                                if isinstance(l_dc, dict):
+                                    for f_dc in (l_dc.get("files") or []):
+                                        if isinstance(f_dc, dict) and (f_dc.get("driveFileId") == did or gdrive_catalog_mirror._extract_local_file_id(f_dc) == fid):
+                                            f_dc.pop("driveFileId", None)
+                                            f_dc["cloudAvailable"] = False
+                    activity_engine.record_event(DB, "sync", "google_drive", "cloud_file_deleted", f"تم حذف النسخة السحابية للملف {fid} بأمر صريح من الأدمن.", severity="warning", actor="admin")
+                    SYNC_VERSION += 1
+                    save_db(DB)
+                _trigger_public_catalog_push_async()
+                _trigger_private_cloud_manifest_push_async()
+                self._send_json({"ok": True, "deletedDriveFileId": did})
+                return
+
+            if not drive_tok:
+                bound_port = getattr(self.server, "server_port", PORT) or PORT
+                st_obj = auth_manager.create_oauth_state(mode="drive", account_uid=uid_str)
+                auth_u = f"http://localhost:{bound_port}/cloud-login?mode=drive&state={urllib.parse.quote(st_obj['state'], safe='')}"
+                self._send_json({"ok": False, "needsAuth": True, "authUrl": auth_u, "error": "يلزم تأكيد صلاحية Google Drive (drive.file) لتنفيذ هذا الإجراء."}, 401)
+                return
+
+            try:
+                if sub_act == "verify-cloud":
+                    with DB_LOCK:
+                        fm_snap = dict((DB.get("filesMeta") or {}).get(fid) or {})
+                        work = {"filesMeta": {fid: fm_snap}} if fm_snap else {"filesMeta": {}}
+                    res = cloud_storage_engine.verify_single_cloud_file(work, fid, drive_tok)
+                    with DB_LOCK:
+                        if fid in (DB.get("filesMeta") or {}) and fid in work["filesMeta"]:
+                            DB["filesMeta"][fid].update(work["filesMeta"][fid])
+                            if work["filesMeta"][fid].get("driveFileId"):
+                                cloud_storage_engine._sync_catalog_file_cloud_fields(
+                                    DB, fid, work["filesMeta"][fid]["driveFileId"],
+                                    cloud_available=bool(work["filesMeta"][fid].get("cloudAvailable")),
+                                    verified_at=str(work["filesMeta"][fid].get("lastVerifiedAt") or ""),
+                                )
+                            save_db(DB, trigger_cloud=False)
+                elif sub_act == "download-cloud":
+                    with DB_LOCK:
+                        fm_snap = dict((DB.get("filesMeta") or {}).get(fid) or {})
+                        work = {"filesMeta": {fid: fm_snap}} if fm_snap else {"filesMeta": {}}
+                    res = cloud_storage_engine.download_cloud_copy_to_local(work, fid, FILES_DIR, drive_tok)
+                    if res.get("ok"):
+                        with DB_LOCK:
+                            if fid in (DB.get("filesMeta") or {}) and fid in work["filesMeta"]:
+                                DB["filesMeta"][fid].update(work["filesMeta"][fid])
+                            activity_engine.record_event(DB, "sync", "google_drive", "cloud_downloaded", f"تم تحميل نسخة محلية من Google Drive ({fid}).", severity="info", actor="user")
+                            save_db(DB, trigger_cloud=False)
+                elif sub_act == "free-local":
+                    with DB_LOCK:
+                        fm_snap = dict((DB.get("filesMeta") or {}).get(fid) or {})
+                        work = {"filesMeta": {fid: fm_snap}} if fm_snap else {"filesMeta": {}}
+                    res = cloud_storage_engine.free_local_storage(work, fid, FILES_DIR, drive_tok, confirmed=bool(body.get("confirmed")))
+                    if res.get("ok") or res.get("mutated"):
+                        with DB_LOCK:
+                            if fid in (DB.get("filesMeta") or {}) and fid in work["filesMeta"]:
+                                DB["filesMeta"][fid].update(work["filesMeta"][fid])
+                            if res.get("ok"):
+                                activity_engine.record_event(DB, "storage", "google_drive", "local_space_freed", f"تم تحرير مساحة محلية للملف {fid} مع إبقاء النسخة السحابية آمنة ✓.", severity="info", actor="user")
+                            save_db(DB, trigger_cloud=False)
+                else:  # update-cloud-version
+                    mode = "overwrite" if str(body.get("mode") or "") == "overwrite" else "new_version"
+                    if mode == "overwrite":
+                        if not body.get("confirmed"):
+                            self._send_json({"ok": False, "error": "يلزم تأكيد استبدال النسخة السحابية صراحة."}, 400)
+                            return
+                        client_ip = str(self.client_address[0] if self.client_address else "local")
+                        with DB_LOCK:
+                            db_snap = {"settings": dict(DB.get("settings") or {})}
+                        ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+                        if not ok_adm:
+                            self._send_json(err_body, st_code)
+                            return
+                    with DB_LOCK:
+                        fm_snap = dict((DB.get("filesMeta") or {}).get(fid) or {})
+                        s_snap = {
+                            "driveShareMode": (DB.get("settings") or {}).get("driveShareMode", "anyone_with_link"),
+                            "driveCatalogFolderId": (DB.get("settings") or {}).get("driveCatalogFolderId", ""),
+                            "driveCatalogFileMap": dict((DB.get("settings") or {}).get("driveCatalogFileMap") or {}),
+                            "driveCatalogHashMap": dict((DB.get("settings") or {}).get("driveCatalogHashMap") or {}),
+                        }
+                        work = {"filesMeta": {fid: fm_snap} if fm_snap else {}, "settings": s_snap, "catalog": {}}
+                    res = cloud_storage_engine.update_cloud_version(work, fid, FILES_DIR, drive_tok, mode=mode)
+                    if res.get("ok"):
+                        with DB_LOCK:
+                            if fid in (DB.get("filesMeta") or {}) and fid in work["filesMeta"]:
+                                DB["filesMeta"][fid].update(work["filesMeta"][fid])
+                            s_cur = DB.setdefault("settings", {})
+                            s_cur["driveCatalogFileMap"] = work["settings"].get("driveCatalogFileMap", {})
+                            s_cur["driveCatalogHashMap"] = work["settings"].get("driveCatalogHashMap", {})
+                            cloud_storage_engine._sync_catalog_file_cloud_fields(
+                                DB, fid, res["driveFileId"], cloud_available=True,
+                                verified_at=str(work["filesMeta"].get(fid, {}).get("lastVerifiedAt") or ""),
+                                drive_url=res["url"], sha256=str(work["filesMeta"].get(fid, {}).get("sha256") or ""),
+                            )
+                            activity_engine.record_event(DB, "sync", "google_drive", "cloud_version_updated", f"تم تحديث إصدار الملف {fid} على Google Drive ({mode}).", severity="info", actor="user")
+                            SYNC_VERSION += 1
+                            save_db(DB)
+                        _trigger_public_catalog_push_async()
+                        _trigger_private_cloud_manifest_push_async()
+                self._send_json(res, 200 if res.get("ok") else 400)
+            except Exception as exc:
+                err_info = error_engine.classify_exception(exc, operation="drive_" + sub_act)
+                self._send_json({"ok": False, "error": err_info["userMessage"], "errorInfo": err_info}, 502)
+            return
+
+        if p == "/api/cloud/manifest/push":
+            with DB_LOCK:
+                manifest = cloud_storage_engine.build_private_cloud_manifest(DB)
+                s_cur = DB.get("settings") or {}
+                fb_snap = {"settings": {"firebaseConfig": dict(s_cur.get("firebaseConfig") or {}), "firebaseUid": str(s_cur.get("firebaseUid") or ""), "firebaseRefreshToken": str(s_cur.get("firebaseRefreshToken") or "")}}
+            res = firebase_sync.push_private_cloud_manifest(fb_snap, manifest)
+            if res.get("ok"):
+                with DB_LOCK:
+                    prev_mm = dict(DB.get("cloudManifestMeta") or {})
+                    prev_mm.update({"lastPushedAt": res.get("updatedAt") or iso_now(), "fileCount": res.get("fileCount", 0)})
+                    DB["cloudManifestMeta"] = prev_mm
+                    activity_engine.record_event(DB, "sync", "google_drive", "manifest_pushed", f"تم حفظ بيان الكتالوج السحابي الخاص ({res.get('fileCount', 0)} ملف).", severity="info")
+                    save_db(DB, trigger_cloud=False)
+            self._send_json(res, 200 if res.get("ok") else 502)
+            return
+
+        if p == "/api/cloud/manifest/recover":
+            with DB_LOCK:
+                s_cur = DB.get("settings") or {}
+                fb_snap = {"settings": {"firebaseConfig": dict(s_cur.get("firebaseConfig") or {}), "firebaseUid": str(s_cur.get("firebaseUid") or ""), "firebaseRefreshToken": str(s_cur.get("firebaseRefreshToken") or "")}}
+            pulled = firebase_sync.pull_private_cloud_manifest(fb_snap)
+            if not pulled.get("ok"):
+                self._send_json(pulled, 404 if pulled.get("notFound") else 502)
+                return
+            with DB_LOCK:
+                merge_res = cloud_storage_engine.merge_recovered_cloud_manifest(DB, pulled["manifest"])
+                if merge_res.get("ok"):
+                    DB["cloudManifestMeta"] = {
+                        **(DB.get("cloudManifestMeta") or {}),
+                        "lastRecoveredAt": iso_now(),
+                        "fileCount": len(pulled["manifest"].get("files") or []),
+                    }
+                    activity_engine.record_event(DB, "sync", "google_drive", "manifest_recovered", f"تمت استعادة {merge_res.get('filesRecovered', 0)} ملف و{merge_res.get('coursesAdded', 0)} مادة من البيان السحابي الخاص بدون المساس ببياناتك الشخصية.", severity="info", actor="user")
+                    SYNC_VERSION += 1
+                    save_db(DB)
+            self._send_json(merge_res, 200 if merge_res.get("ok") else 400)
+            return
+
         if p == "/api/course-grades":
             cid = str(body.get("courseId") or "").strip()
             title = str(body.get("title") or "").strip()[:120]
@@ -8605,6 +8876,7 @@ def sync_queue_worker_loop():
                     SYNC_VERSION += 1
                     save_db(DB)
                 _trigger_public_catalog_push_async()
+                _trigger_private_cloud_manifest_push_async()
 
             def _log(cat, integ, act, summary, sev="info", op_id="", details=None):
                 with DB_LOCK:
@@ -8634,6 +8906,28 @@ def sync_queue_worker_loop():
         except Exception:
             LOGGER.exception("sync_queue_worker_loop error")
             time.sleep(10)
+
+
+def _trigger_private_cloud_manifest_push_async() -> None:
+    """Best-effort push of private recoverable cloud manifest to users/{uid}/masar/drive_manifest."""
+    def _run():
+        try:
+            with DB_LOCK:
+                s = DB.get("settings") or {}
+                if not (s.get("firebaseUid") and s.get("firebaseRefreshToken") and (s.get("firebaseConfig") or {}).get("projectId")):
+                    return
+                manifest = cloud_storage_engine.build_private_cloud_manifest(DB)
+                snap = {"settings": {"firebaseConfig": dict(s.get("firebaseConfig") or {}), "firebaseUid": str(s.get("firebaseUid") or ""), "firebaseRefreshToken": str(s.get("firebaseRefreshToken") or "")}}
+            res = firebase_sync.push_private_cloud_manifest(snap, manifest)
+            if res.get("ok"):
+                with DB_LOCK:
+                    prev_mm = dict(DB.get("cloudManifestMeta") or {})
+                    prev_mm.update({"lastPushedAt": res.get("updatedAt") or iso_now(), "fileCount": res.get("fileCount", 0)})
+                    DB["cloudManifestMeta"] = prev_mm
+                    save_db(DB, trigger_cloud=False)
+        except Exception:
+            LOGGER.exception("private cloud manifest push error")
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def studio_scheduler_loop():

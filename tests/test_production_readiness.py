@@ -354,7 +354,7 @@ class TestMigrationsBackupsHealthAndActivity(unittest.TestCase):
             migrated, rep_ok = backup_engine.run_schema_migrations(orig, db_path, bk_dir)
             self.assertTrue(rep_ok["ok"])
             self.assertTrue(rep_ok["migrated"])
-            self.assertEqual(migrated["schemaVersion"], 3)
+            self.assertEqual(migrated["schemaVersion"], backup_engine.SCHEMA_VERSION)
             self.assertEqual(migrated["courses"][0]["name"], "Algo")
 
     def test_backup_strips_secrets_verifies_sha256_and_validates_restore(self):

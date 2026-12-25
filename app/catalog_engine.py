@@ -370,6 +370,16 @@ def _normalize_file(rf: dict, now_iso: str):
         out["fileType"] = ftype_f
     if rf.get("studioItemId"):
         out["studioItemId"] = _safe_entity_id(rf.get("studioItemId"), "sl")
+    if "cloudAvailable" in rf:
+        out["cloudAvailable"] = bool(rf.get("cloudAvailable"))
+    if rf.get("driveVerifiedAt"):
+        out["driveVerifiedAt"] = _clean_ctrl(rf.get("driveVerifiedAt"), 60)
+    if rf.get("driveFolderId") and SAFE_DRIVE_ID_RE.match(str(rf.get("driveFolderId") or "").strip()):
+        out["driveFolderId"] = str(rf["driveFolderId"]).strip()
+    if rf.get("driveFolderPath"):
+        out["driveFolderPath"] = _clean_ctrl(rf.get("driveFolderPath"), 360)
+    if rf.get("contentSha256") and re.fullmatch(r"[a-f0-9]{64}", str(rf.get("contentSha256") or "").strip().lower()):
+        out["contentSha256"] = str(rf["contentSha256"]).strip().lower()
     return out
 
 

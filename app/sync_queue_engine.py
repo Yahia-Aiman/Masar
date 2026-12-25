@@ -577,8 +577,20 @@ def process_one_item(
         max_attempts = int(item.get("maxAttempts") or MAX_ATTEMPTS_DEFAULT)
         settings_snap = db.get("settings") or {}
         share_mode = "private" if settings_snap.get("driveShareMode") == "private" else "anyone_with_link"
-        existing_root_fld = str(settings_snap.get("driveCatalogFolderId") or "")
-        existing_course_fld = str((settings_snap.get("driveCatalogCourseFolders") or {}).get(course_id) or "")
+        account_uid = str(settings_snap.get("firebaseUid") or item.get("accountUid") or "").strip()
+        active_sem_id = str(settings_snap.get("activeSemesterId") or "")
+        sem_obj = next((sm for sm in (db.get("semesters") or []) if isinstance(sm, dict) and sm.get("id") == active_sem_id), None)
+        semester_name = str((sem_obj or {}).get("name") or "Current Semester")
+        hierarchy_snap = gdrive_catalog_mirror.sanitize_drive_hierarchy_map(settings_snap.get("driveHierarchyFolders"))
+        cat_folder_path = ""
+        cat_content_type = ""
+        for _cc in ((db.get("catalog") or {}).get("courses") or []):
+            if isinstance(_cc, dict) and str(_cc.get("id") or "") == course_id:
+                for _ll in (_cc.get("lectures") or []):
+                    if isinstance(_ll, dict) and any(isinstance(_ff, dict) and gdrive_catalog_mirror._extract_local_file_id(_ff) == local_fid for _ff in (_ll.get("files") or [])):
+                        cat_folder_path = _ll.get("folderPath") or _ll.get("folder") or ""
+                        cat_content_type = str(_ll.get("type") or "")
+                        break
         drive_map_snap = gdrive_catalog_mirror.sanitize_drive_file_map(settings_snap.get("driveCatalogFileMap"))
         hash_map_snap = gdrive_catalog_mirror.sanitize_drive_hash_map(settings_snap.get("driveCatalogHashMap"))
         files_meta_snap = {local_fid: dict((db.get("filesMeta") or {}).get(local_fid) or {})}
@@ -640,12 +652,19 @@ def process_one_item(
 
     # Execute remote reconciliation + upload + verification outside DB_LOCK
     try:
-        root_fld = gdrive_catalog_mirror.ensure_masar_folder(tok, existing_root_fld)
-        course_fld = gdrive_catalog_mirror.ensure_course_subfolder(tok, root_fld, course_name, existing_course_fld) if course_id else root_fld
+        work_settings = {"driveHierarchyFolders": dict(hierarchy_snap)}
+        course_fld, folder_display_path = gdrive_catalog_mirror.ensure_academic_folder_hierarchy(
+            tok, work_settings, semester_name, course_name, folder_path=cat_folder_path, content_type=cat_content_type
+        )
+        root_fld = work_settings["driveHierarchyFolders"].get("Masar", course_fld)
 
         with db_lock:
             s_cur = db.setdefault("settings", {})
-            s_cur["driveCatalogFolderId"] = root_fld
+            if root_fld:
+                s_cur["driveCatalogFolderId"] = root_fld
+            merged_h = gdrive_catalog_mirror.sanitize_drive_hierarchy_map(s_cur.get("driveHierarchyFolders"))
+            merged_h.update(gdrive_catalog_mirror.sanitize_drive_hierarchy_map(work_settings.get("driveHierarchyFolders")))
+            s_cur["driveHierarchyFolders"] = merged_h
             if course_id and course_fld:
                 cf_map = dict(s_cur.get("driveCatalogCourseFolders") or {})
                 cf_map[course_id] = course_fld
@@ -688,6 +707,7 @@ def process_one_item(
             _record_uploaded_success(
                 db, job_id, item_id, local_fid, hash_key,
                 up_res["driveFileId"], up_res["url"], sha256, file_size, verified_at,
+                drive_folder_id=course_fld, drive_folder_path=folder_display_path, account_uid=account_uid,
             )
             if save_db_fn:
                 save_db_fn()
@@ -789,6 +809,9 @@ def _record_uploaded_success(
     sha256: str,
     file_size: int,
     verified_at: str,
+    drive_folder_id: str = "",
+    drive_folder_path: str = "",
+    account_uid: str = "",
 ) -> None:
     s = db.setdefault("settings", {})
     dmap = gdrive_catalog_mirror.sanitize_drive_file_map(s.get("driveCatalogFileMap"))
@@ -800,10 +823,25 @@ def _record_uploaded_success(
     s["driveCatalogHashMap"] = hmap
     fm = db.get("filesMeta")
     if isinstance(fm, dict) and isinstance(fm.get(local_fid), dict):
-        fm[local_fid]["sha256"] = sha256
-        fm[local_fid]["driveFileId"] = drive_file_id
-        fm[local_fid]["driveUrl"] = drive_url
-        fm[local_fid]["syncState"] = "uploaded"
+        meta = fm[local_fid]
+        meta["sha256"] = sha256
+        meta["cloudSha256"] = sha256
+        meta["driveFileId"] = drive_file_id
+        meta["driveUrl"] = drive_url
+        if drive_folder_id:
+            meta["driveFolderId"] = drive_folder_id[:128]
+        if drive_folder_path:
+            meta["driveFolderPath"] = drive_folder_path[:360]
+        if account_uid:
+            meta["cloudAccountUid"] = account_uid[:160]
+        meta["sizeBytes"] = file_size
+        meta["uploadedAt"] = verified_at or _iso_now()
+        meta["lastVerifiedAt"] = verified_at or _iso_now()
+        meta["localAvailable"] = True
+        meta["cloudAvailable"] = True
+        meta["localChanged"] = False
+        meta["uploadStatus"] = "uploaded"
+        meta["syncState"] = "uploaded"
 
     _update_catalog_links_for_file(db, local_fid, drive_url, drive_file_id, sha256=sha256, verified_at=verified_at)
 

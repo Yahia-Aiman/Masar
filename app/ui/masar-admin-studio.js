@@ -64,6 +64,8 @@
     queue: null,
     health: null,
     activityEvents: [],
+    storageFiles: [],
+    storageSummary: null,
     logFilters: { q: '', severity: '', integration: '', from: '' },
     importBusy: false,
     importMsg: '',
@@ -221,6 +223,12 @@
         }
         if (state.page === 'log') {
           await loadActivityLogs();
+        } else if (state.page === 'sync' || state.page === 'files') {
+          const fsRes = await apiReq('GET', '/api/files/storage-status');
+          if (fsRes.ok && fsRes.data) {
+            state.storageFiles = Array.isArray(fsRes.data.files) ? fsRes.data.files : [];
+            state.storageSummary = fsRes.data.summary || null;
+          }
         } else if (state.page === 'health' && !state.health) {
           const hRes = await apiReq('GET', '/api/health/full');
           if (hRes.ok) state.health = hRes.data;
@@ -725,11 +733,38 @@
           )).join('') +
           '</tbody></table></div>'
         : '<p class="muted" style="margin-top:10px">لا توجد مواد في الكتالوج بعد — استورد مجلد General أو انشر موادك من نافذة الكتالوج.</p>';
-      return '<div class="mas-head"><div><h1>مركز التكاملات والربط</h1><small>حالة Google Drive و Microsoft Teams وموقع الموبايل مع تحقق فعلي للصلاحيات وطابور رفع دائم.</small></div>' +
-        '<button type="button" class="outline" data-mas="verifyAuth">اختبار كل الاتصالات</button></div>' +
+      const mFiles = Array.isArray(state.storageFiles) ? state.storageFiles : [];
+      const mFilesHtml = mFiles.length
+        ? '<div class="mas-table-wrap" style="margin-top:12px"><table class="mas-table"><thead><tr>' +
+          '<th>الملف</th><th>المادة</th><th>حالة التخزين</th><th>المسار على Drive</th><th>إجراءات</th>' +
+          '</tr></thead><tbody>' + mFiles.slice(0, 40).map((f) => {
+            const st = f.status || {};
+            const acts = [];
+            if (f.cloudAvailable && f.driveFileId) acts.push('<button type="button" class="outline" style="height:28px;padding:0 8px;font-size:11.5px" data-mas="verifyCloudFile" data-v="' + esc(f.id) + '">تحقق</button>');
+            if (!f.localAvailable && f.cloudAvailable && f.driveFileId) acts.push('<button type="button" class="soft" style="height:28px;padding:0 8px;font-size:11.5px" data-mas="downloadCloudLocal" data-v="' + esc(f.id) + '">تحميل محلي</button>');
+            if (f.localAvailable && f.cloudAvailable && f.driveFileId && !f.localChanged) acts.push('<button type="button" class="outline" style="height:28px;padding:0 8px;font-size:11.5px" data-mas="freeLocalSpace" data-v="' + esc(f.id) + '">تحرير مساحة على الجهاز</button>');
+            if (f.localAvailable && f.localChanged && f.driveFileId) acts.push('<button type="button" class="primary" style="height:28px;padding:0 8px;font-size:11.5px" data-mas="updateCloudVer" data-v="' + esc(f.id) + '">تحديث النسخة</button>');
+            return '<tr><td><bdi>' + esc(f.name) + '</bdi></td><td><bdi>' + esc(f.courseName || 'عام') + '</bdi></td>' +
+              '<td><span class="mas-state-badge ' + (st.code === 'both' || st.code === 'cloud_only' ? 'is-ok' : (st.code === 'failed' || st.code === 'cloud_unavailable' ? 'is-bad' : 'is-warn')) + '">' + esc(st.label || '') + '</span></td>' +
+              '<td><small class="muted" dir="ltr">' + esc(f.driveFolderPath || (f.driveFileId ? 'Google Drive' : '—')) + '</small></td>' +
+              '<td><div class="row tight wrap">' + acts.join('') + '</div></td></tr>';
+          }).join('') + '</tbody></table></div>'
+        : '<p class="muted" style="margin-top:8px">لا توجد ملفات مُدارة بعد.</p>';
+
+      return '<div class="mas-head"><div><h1>مركز التكاملات والربط</h1><small>حالة Google Drive و Microsoft Teams وموقع الموبايل مع تخزين سحابي دائم واستعادة الكتالوج.</small></div>' +
+        '<div class="row tight wrap">' +
+        '<button type="button" class="soft" data-mas="recoverManifest">استعادة الكتالوج السحابي</button>' +
+        '<button type="button" class="outline" data-mas="pushManifest">حفظ البيان السحابي الخاص</button>' +
+        '<button type="button" class="outline" data-mas="verifyAuth">اختبار كل الاتصالات</button>' +
+        '</div></div>' +
         integCards +
         renderQueuePanel() +
         renderCloudCommandCard() +
+        '<div class="panel pad" style="display:grid;gap:12px;margin-bottom:16px">' +
+        '<h2 style="font-size:15px;margin:0">التخزين الدائم وإدارة المساحة على الجهاز</h2>' +
+        '<small class="muted">حذف النسخة المحلية عبر «تحرير مساحة على الجهاز» لا يحذف أبداً نسخة Google Drive أو ملفات OneDrive الأصلية.</small>' +
+        mFilesHtml +
+        '</div>' +
         '<div class="panel pad" style="display:grid;gap:12px">' +
         '<h2 style="font-size:15px;margin:0">جاهزية كل مادة على Google Drive والسحابة</h2>' +
         matrixHtml +
@@ -1124,6 +1159,36 @@
     else if (act === 'verifyAuth') {
       const r = await apiReq('POST', '/api/auth/verify', {});
       showToast(r.ok ? 'تم التحقق من حالة الحساب والاتصال ✓' : 'تعذر التحقق حالياً');
+      refreshState();
+    }
+    else if (act === 'verifyCloudFile') {
+      const r = await apiReq('POST', '/api/files/' + encodeURIComponent(v) + '/verify-cloud', {});
+      showToast(r.ok ? 'النسخة السحابية موجودة ومؤكدة ✓' : ((r.data && r.data.error) || 'تعذر التحقق'));
+      refreshState();
+    }
+    else if (act === 'downloadCloudLocal') {
+      const r = await apiReq('POST', '/api/files/' + encodeURIComponent(v) + '/download-cloud', {});
+      showToast(r.ok ? 'تم تحميل النسخة المحلية وحفظها بنجاح ✓' : ((r.data && r.data.error) || 'تعذر التحميل'));
+      refreshState();
+    }
+    else if (act === 'freeLocalSpace') {
+      if (!global.confirm('سيتم التحقق من وجود نسخة مطابقة على Google Drive ثم حذف النسخة المحلية داخل مسار فقط (لن تُحذف نسخة Drive أو OneDrive). هل تريد المتابعة؟')) return;
+      const r = await apiReq('POST', '/api/files/' + encodeURIComponent(v) + '/free-local', { confirmed: true });
+      showToast(r.ok ? ('تم تحرير ' + Math.round((r.data.freedBytes || 0) / 1024) + ' KB بأمان مع إبقاء النسخة على Drive ✓') : ((r.data && r.data.error) || 'تم إلغاء العملية'));
+      refreshState();
+    }
+    else if (act === 'updateCloudVer') {
+      const r = await apiReq('POST', '/api/files/' + encodeURIComponent(v) + '/update-cloud-version', { mode: 'new_version' });
+      showToast(r.ok ? 'تم حفظ إصدار جديد على Google Drive مع الاحتفاظ بالنسخة السابقة ✓' : ((r.data && r.data.error) || 'تعذر التحديث'));
+      refreshState();
+    }
+    else if (act === 'pushManifest') {
+      const r = await apiReq('POST', '/api/cloud/manifest/push', {});
+      showToast(r.ok ? ('تم حفظ البيان السحابي الخاص (' + (r.data.fileCount || 0) + ' ملف) ✓') : ((r.data && r.data.error) || 'تعذر الحفظ'));
+    }
+    else if (act === 'recoverManifest') {
+      const r = await apiReq('POST', '/api/cloud/manifest/recover', {});
+      showToast(r.ok ? ('تمت استعادة ' + (r.data.filesRecovered || 0) + ' ملف و' + (r.data.coursesAdded || 0) + ' مادة بأمان ✓') : ((r.data && r.data.error) || 'تعذرت الاستعادة'));
       refreshState();
     }
     else if (act === 'integAct') {

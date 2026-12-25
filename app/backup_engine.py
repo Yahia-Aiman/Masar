@@ -23,7 +23,7 @@ import error_engine
 import secret_store
 import sync_queue_engine
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 BACKUP_FORMAT = "masar-backup-v1"
 SAFE_BACKUP_NAME_RE = re.compile(r"^[A-Za-z0-9._\-]{4,120}\.json$")
 
@@ -162,6 +162,32 @@ def run_schema_migrations(raw_db: dict, db_path: Path = None, backups_dir: Path 
                 integration="system",
                 action="schema_migrated",
                 summary=f"تمت ترقية بنية قاعدة البيانات تلقائياً بأمان من v{cur_ver} إلى v{SCHEMA_VERSION}.",
+                severity="info",
+                details={"fromVersion": cur_ver, "toVersion": SCHEMA_VERSION, "snapshotCreated": bool(snapshot_path)},
+            )
+        if cur_ver < 4:
+            if callable(fail_hook) and cur_ver >= 3:
+                fail_hook()
+            s = migrated.setdefault("settings", {})
+            if isinstance(s, dict):
+                s.setdefault("driveHierarchyFolders", {})
+            migrated.setdefault("cloudManifestMeta", {"lastPushedAt": "", "lastRecoveredAt": "", "fileCount": 0})
+            fm = migrated.get("filesMeta")
+            if isinstance(fm, dict):
+                for fid, meta in fm.items():
+                    if isinstance(meta, dict):
+                        has_stored = bool(str(meta.get("storedFileName") or "").strip())
+                        has_drive = bool(str(meta.get("driveFileId") or meta.get("driveUrl") or "").strip())
+                        meta.setdefault("localAvailable", has_stored)
+                        meta.setdefault("cloudAvailable", has_drive)
+                        meta.setdefault("cloudVersions", [])
+            migrated["schemaVersion"] = 4
+            activity_engine.record_event(
+                migrated,
+                category="database",
+                integration="system",
+                action="schema_migrated",
+                summary=f"تمت ترقية بنية قاعدة البيانات تلقائياً بأمان إلى v{SCHEMA_VERSION} (دعم التخزين السحابي الدائم).",
                 severity="info",
                 details={"fromVersion": cur_ver, "toVersion": SCHEMA_VERSION, "snapshotCreated": bool(snapshot_path)},
             )

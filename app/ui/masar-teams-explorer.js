@@ -591,13 +591,29 @@
             ? 'data-act="openCloudFile" data-v="' + esc(f.localFileId + '|' + f.name) + '"'
             : 'data-act="openFile" data-v="' + esc(f.localFileId) + '"')
           : '');
-      const localStat = f.localFileId && pdfStats[f.localFileId];
       const rawDriveField = a && /^[A-Za-z0-9_\-]{6,128}$/.test(String(a.driveFileId || '')) ? String(a.driveFileId) : '';
       const driveId = extractDriveId(f.originalUrl) || rawDriveField;
       const isOnDrive = Boolean(driveId);
-      const localBadge = f.localFileId
-        ? '<span class="te-local-badge" title="' + esc(localStat && localStat.pageCount ? (localStat.pageCount + ' صفحة') : 'متاح أوفلاين') + '">محمّل ✓</span>'
-        : (isOnDrive ? '<span class="te-local-badge" title="متاح للمعاينة والتحميل مباشرة عبر Google Drive">Drive ✓</span>' : '');
+      const storageMap = opts.fileStorageMap || null;
+      const smRec = (storageMap && f.localFileId) ? storageMap[f.localFileId] : null;
+      const localAvail = smRec ? Boolean(smRec.localAvailable) : Boolean(f.localFileId);
+      const cloudAvail = smRec ? Boolean(smRec.cloudAvailable) : isOnDrive;
+      const localStat = localAvail && f.localFileId && pdfStats[f.localFileId];
+      let statusLabel = '';
+      if (smRec && smRec.status && smRec.status.label) {
+        statusLabel = smRec.status.label;
+      } else if (localAvail && cloudAvail) {
+        statusLabel = 'متاح على الجهاز والسحابة';
+      } else if (!localAvail && cloudAvail) {
+        statusLabel = 'محفوظ على Google Drive';
+      } else if (localAvail) {
+        statusLabel = 'محفوظ على الجهاز';
+      } else if (f.originalUrl && !isOnDrive) {
+        statusLabel = 'رابط Microsoft Teams فقط';
+      }
+      const localBadge = statusLabel
+        ? '<span class="te-local-badge" title="' + esc(localStat && localStat.pageCount ? (localStat.pageCount + ' صفحة') : statusLabel) + '">' + esc(statusLabel) + '</span>'
+        : '';
 
       const fileMobileMeta = [f.modifiedAt, f.modifiedBy].filter(Boolean).join(' · ');
       const mobileMetaHtml = fileMobileMeta
@@ -610,8 +626,8 @@
           (f.relSubPath ? '<span class="te-subpath"><bdi>' + esc(f.relSubPath) + '</bdi></span>' : '') +
           mobileMetaHtml +
           '</span>' + localBadge + '</button>'
-        : (f.originalUrl
-          ? '<a class="te-name-btn" href="' + esc(f.originalUrl) + '" target="_blank" rel="noopener noreferrer">' +
+        : (safeHttpUrl(f.originalUrl)
+          ? '<a class="te-name-btn" href="' + esc(safeHttpUrl(f.originalUrl)) + '" target="_blank" rel="noopener noreferrer">' +
             svgFileBadge(f.fileType) +
             '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span>' +
             (f.relSubPath ? '<span class="te-subpath"><bdi>' + esc(f.relSubPath) + '</bdi></span>' : '') +
@@ -635,6 +651,12 @@
       const studyBtn = !isMobile
         ? '<button type="button" class="te-act-btn" data-act="openStudy" data-v="' + esc(t.id) + '" title="فتح في وضع المذاكرة">مذاكرة</button>'
         : '';
+      const freeBtn = (!isMobile && f.localFileId && localAvail && cloudAvail && driveId)
+        ? '<button type="button" class="te-act-btn" data-act="freeLocalSpace" data-v="' + esc(f.localFileId) + '" title="تحرير مساحة على الجهاز">تحرير مساحة</button>'
+        : '';
+      const dlCloudLocalBtn = (!isMobile && f.localFileId && !localAvail && cloudAvail && driveId)
+        ? '<button type="button" class="te-act-btn" data-act="downloadCloudLocal" data-v="' + esc(f.localFileId) + '" title="تحميل نسخة محلية">حفظ محلي</button>'
+        : '';
       const revBtn = '<button type="button" class="te-act-btn te-act-rev' + (f.isReviewed ? ' done' : '') +
         '" data-act="toggleReviewed" data-v="' + esc(t.id) + '" title="' + (f.isReviewed ? 'تمت المراجعة' : 'تحديد كمُراجَعة') + '">' +
         (f.isReviewed ? '✓' : '○') + '</button>';
@@ -645,7 +667,7 @@
         '<div class="te-cell te-col-by" role="gridcell">' +
         (f.modifiedBy ? '<span class="te-author-pill"><bdi>' + esc(f.modifiedBy) + '</bdi></span>' : '<span class="te-mod-txt">—</span>') +
         '</div>' +
-        '<div class="te-cell te-col-acts" role="gridcell">' + previewBtn + dlBtn + studyBtn + revBtn + '</div>' +
+        '<div class="te-cell te-col-acts" role="gridcell">' + previewBtn + dlBtn + dlCloudLocalBtn + freeBtn + studyBtn + revBtn + '</div>' +
         '</div>';
     }).join('');
 

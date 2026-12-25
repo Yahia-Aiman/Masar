@@ -1257,6 +1257,17 @@ function renderWelcomeRow(title, desc, actionsHtml) {
   return '<div class="space welcome wrap"><div><h1>' + title + '</h1><p class="sub">' + desc + '</p></div><div class="row tight">' + actionsHtml + '</div></div>';
 }
 
+async function refreshFileStorageMap() {
+  try {
+    const r = await api('/api/files/storage-status');
+    if (r && r.ok && Array.isArray(r.files)) {
+      const m = {};
+      for (const f of r.files) { if (f && f.id) m[f.id] = f; }
+      dbState.fileStorageMap = m;
+    }
+  } catch {}
+}
+
 function renderPersistentAlertsBarHTML() {
   const alerts = Array.isArray(dbState.activeAlerts) ? dbState.activeAlerts : [];
   if (!alerts.length) return '';
@@ -2274,6 +2285,7 @@ function materialsView() {
       buildPreview: buildAttachmentPreview,
       directFileUrl: (fid) => apiDirectUrl('/api/files/' + encodeURIComponent(fid) + '?download=1'),
       pdfStats: dbState.pdfStats || {},
+      fileStorageMap: dbState.fileStorageMap || null,
     });
     return revBar + sourceTabsHtml + explorerHtml;
   }
@@ -4037,6 +4049,7 @@ function settingsDialog(tabOverride) {
       '<div class="actions">' +
       btn('createManualBackup', 'إنشاء نسخة احتياطية الآن', 'download', 'primary') +
       btn('listBackupsModal', 'عرض السجل والاستعادة', 'reset', 'control') +
+      btn('recoverCloudManifest', 'استعادة الكتالوج السحابي من Google', 'bolt', 'control') +
       '</div></div>' +
 
       '<div class="panel secondary"><h3 class="settings-section-head">تشخيص النظام وصيانة الملفات</h3><div class="actions">' +
@@ -5027,6 +5040,41 @@ async function action(a, v) {
       try {
         const r = await api('/api/backup/create', 'POST', { reason: 'manual' });
         toast('تم إنشاء نسخة احتياطية آمنة ✓ (' + (r.fileName || '') + ')');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'recoverCloudManifest':
+      try {
+        const r = await api('/api/cloud/manifest/recover', 'POST', {});
+        await syncFromServer();
+        render();
+        toast('تمت استعادة الكتالوج السحابي ✓ (' + (r.filesRecovered || 0) + ' ملف، ' + (r.coursesAdded || 0) + ' مادة)');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'verifyCloudFile':
+      try {
+        const r = await api('/api/files/' + encodeURIComponent(v) + '/verify-cloud', 'POST', {});
+        await refreshFileStorageMap();
+        render();
+        toast(r.ok ? 'النسخة السحابية موجودة ومؤكدة ✓' : (r.error || 'تعذر التحقق'));
+      } catch (err) { toast(err.message); }
+      break;
+    case 'downloadCloudLocal':
+      try {
+        const r = await api('/api/files/' + encodeURIComponent(v) + '/download-cloud', 'POST', {});
+        await syncFromServer();
+        await refreshFileStorageMap();
+        render();
+        toast(r.ok ? 'تم تحميل نسخة محلية من Google Drive بنجاح ✓' : (r.error || 'تعذر التحميل'));
+      } catch (err) { toast(err.message); }
+      break;
+    case 'freeLocalSpace':
+      if (!confirm('سيتم التحقق من وجود نسخة مطابقة على Google Drive ثم حذف النسخة المحلية داخل مسار فقط (لن تُحذف نسخة Drive أو OneDrive). هل تريد المتابعة؟')) return;
+      try {
+        const r = await api('/api/files/' + encodeURIComponent(v) + '/free-local', 'POST', { confirmed: true });
+        await syncFromServer();
+        await refreshFileStorageMap();
+        render();
+        toast(r.ok ? ('تم تحرير ' + Math.round((r.freedBytes || 0) / 1024) + ' KB بأمان مع إبقاء النسخة السحابية ✓') : (r.error || 'تعذرت العملية'));
       } catch (err) { toast(err.message); }
       break;
     case 'listBackupsModal':

@@ -379,23 +379,161 @@ def reconcile_remote_drive_file(access_token: str, folder_id: str, local_fid: st
     return {}
 
 
+DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{6,128}$")
+DRIVE_PATCH_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
+
+CATEGORY_FOLDER_MAP = {
+    "lecture": "Lectures",
+    "lectures": "Lectures",
+    "محاضرة": "Lectures",
+    "محاضرات": "Lectures",
+    "section": "Sections",
+    "sections": "Sections",
+    "سكشن": "Sections",
+    "سكاشن": "Sections",
+    "lab": "Labs",
+    "labs": "Labs",
+    "معمل": "Labs",
+    "معامل": "Labs",
+    "assignment": "Assignments",
+    "assignments": "Assignments",
+    "quiz": "Assignments",
+    "sheet": "Assignments",
+    "تسليم": "Assignments",
+    "واجب": "Assignments",
+    "شيت": "Assignments",
+}
+
+
+def sanitize_drive_folder_segment(raw: str, fallback: str = "Other") -> str:
+    s = str(raw or "").replace("\r", " ").replace("\n", " ").replace("/", " ").replace("\\", " ").replace("\x00", "")
+    s = re.sub(r"\s+", " ", s).strip()[:100]
+    if not s or s in (".", ".."):
+        return fallback
+    return s
+
+
+def sanitize_drive_hierarchy_map(raw) -> dict:
+    """Keeps only valid slash-delimited hierarchy paths -> Google Drive folder IDs."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in list(raw.items())[:2000]:
+        ks = str(k or "").strip()[:320]
+        vs = str(v or "").strip()
+        if ks and DRIVE_ID_RE.fullmatch(vs):
+            out[ks] = vs
+    return out
+
+
 def verify_remote_drive_file(access_token: str, drive_file_id: str) -> dict:
-    """Confirms that a newly uploaded Drive file exists and is not trashed."""
+    """Confirms that a Drive file exists, is not trashed, and returns its verification metadata."""
     fid = str(drive_file_id or "").strip()
-    if not fid or not re.fullmatch(r"[A-Za-z0-9_\-]{6,128}", fid):
-        return {"ok": False, "error": "Invalid Drive file ID"}
-    url = f"{DRIVE_FILES_API}/{urllib.parse.quote(fid, safe='')}?fields=id,name,size,trashed"
+    if not fid or not DRIVE_ID_RE.fullmatch(fid):
+        return {"ok": False, "notFound": True, "error": "Invalid Drive file ID"}
+    url = f"{DRIVE_FILES_API}/{urllib.parse.quote(fid, safe='')}?fields=id,name,size,mimeType,trashed,appProperties,modifiedTime"
     try:
         meta = _drive_json_request(url, access_token, method="GET", timeout=15)
         if meta.get("id") and not meta.get("trashed"):
-            return {"ok": True, "id": str(meta["id"]), "size": int(meta.get("size") or 0) if str(meta.get("size") or "").isdigit() else 0}
-        return {"ok": False, "trashed": bool(meta.get("trashed"))}
+            return {
+                "ok": True,
+                "notFound": False,
+                "id": str(meta["id"]),
+                "name": str(meta.get("name") or ""),
+                "size": int(meta.get("size") or 0) if str(meta.get("size") or "").isdigit() else 0,
+                "mimeType": str(meta.get("mimeType") or ""),
+                "appProperties": meta.get("appProperties") if isinstance(meta.get("appProperties"), dict) else {},
+                "modifiedTime": str(meta.get("modifiedTime") or ""),
+                "trashed": False,
+            }
+        return {"ok": False, "notFound": True, "trashed": bool(meta.get("trashed"))}
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             raise
-        return {"ok": False, "httpCode": exc.code}
+        if exc.code == 404:
+            return {"ok": False, "notFound": True, "httpCode": 404}
+        return {"ok": False, "notFound": False, "httpCode": exc.code}
     except Exception as exc:
-        return {"ok": False, "error": str(exc)[:140]}
+        return {"ok": False, "notFound": False, "error": str(exc)[:140]}
+
+
+def download_file_from_drive(access_token: str, drive_file_id: str, max_bytes: int = MAX_DRIVE_UPLOAD_BYTES, timeout: int = 90) -> bytes:
+    """Streams a Google Drive file's bytes with a strict upper size bound."""
+    fid = str(drive_file_id or "").strip()
+    if not fid or not DRIVE_ID_RE.fullmatch(fid):
+        raise ValueError("معرّف ملف Google Drive غير صالح.")
+    url = f"{DRIVE_FILES_API}/{urllib.parse.quote(fid, safe='')}?alt=media"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access_token}"}, method="GET")
+    chunks = []
+    total = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        while True:
+            buf = resp.read(65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise ValueError("حجم الملف السحابي يتجاوز الحد المسموح.")
+            chunks.append(buf)
+    return b"".join(chunks)
+
+
+def update_drive_file_content(
+    access_token: str,
+    drive_file_id: str,
+    file_path: Path,
+    mime_type: str = "application/pdf",
+    app_properties: dict = None,
+) -> dict:
+    """Explicitly updates an existing Drive file's content & metadata via PATCH."""
+    fid = str(drive_file_id or "").strip()
+    if not fid or not DRIVE_ID_RE.fullmatch(fid):
+        raise ValueError("معرّف ملف Google Drive غير صالح.")
+    raw_bytes = file_path.read_bytes()
+    if len(raw_bytes) > MAX_DRIVE_UPLOAD_BYTES:
+        raise ValueError("الملف أكبر من الحد المسموح (50 MB).")
+    safe_mime = str(mime_type or "").strip() or mimetypes.guess_type(file_path.name)[0] or "application/pdf"
+    if not re.match(r"^[a-z0-9.+\-]+/[a-z0-9.+\-]+$", safe_mime, re.I):
+        safe_mime = "application/octet-stream"
+    meta = {}
+    if isinstance(app_properties, dict):
+        clean_props = {
+            str(k)[:40]: str(v)[:100]
+            for k, v in app_properties.items()
+            if k and v is not None and str(v).strip()
+        }
+        if clean_props:
+            meta["appProperties"] = clean_props
+    body, content_type = _build_multipart_body(meta, raw_bytes, safe_mime)
+    url = f"{DRIVE_PATCH_UPLOAD_API}/{urllib.parse.quote(fid, safe='')}?uploadType=multipart&fields=id,name,size,mimeType,appProperties"
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": content_type,
+        },
+        method="PATCH",
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+    return {
+        "driveFileId": str(data.get("id") or fid),
+        "url": f"https://drive.google.com/file/d/{fid}/view",
+        "sizeBytes": len(raw_bytes),
+    }
+
+
+def delete_drive_file_explicit(access_token: str, drive_file_id: str) -> dict:
+    """Deletes a Google Drive file. ONLY call from an explicit confirmed cloud-delete flow!"""
+    fid = str(drive_file_id or "").strip()
+    if not fid or not DRIVE_ID_RE.fullmatch(fid):
+        raise ValueError("معرّف ملف Google Drive غير صالح.")
+    url = f"{DRIVE_FILES_API}/{urllib.parse.quote(fid, safe='')}"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access_token}"}, method="DELETE")
+    with urllib.request.urlopen(req, timeout=20):
+        pass
+    return {"ok": True, "deletedDriveFileId": fid}
 
 
 def ensure_masar_folder(access_token: str, existing_folder_id: str = "", folder_name: str = "", parent_folder_id: str = "") -> str:
@@ -436,6 +574,56 @@ def ensure_course_subfolder(access_token: str, parent_folder_id: str, course_nam
         folder_name=str(course_name or "Course").strip()[:100] or "Course",
         parent_folder_id=parent_folder_id,
     )
+
+
+def ensure_academic_folder_hierarchy(
+    access_token: str,
+    settings: dict,
+    semester_name: str,
+    course_name: str,
+    folder_path=None,
+    content_type: str = "",
+) -> tuple:
+    """
+    Creates or reuses Masar's permanent academic folder hierarchy on Google Drive:
+      Masar / Semesters / <Semester Name> / <Course Name> / <Category or Nested Teams Subpath>
+    Caches stable folder IDs in `settings["driveHierarchyFolders"]` so restarts never
+    create duplicate folders. Returns `(leaf_folder_id, display_path)`.
+    """
+    h_map = sanitize_drive_hierarchy_map((settings or {}).get("driveHierarchyFolders"))
+    sem_seg = sanitize_drive_folder_segment(semester_name, "Current Semester")
+    crs_seg = sanitize_drive_folder_segment(course_name, "General Course")
+
+    sub_segs = []
+    if isinstance(folder_path, list):
+        raw_parts = []
+        for p in folder_path[:8]:
+            raw_parts.extend(str(p or "").split("/"))
+        sub_segs = [sanitize_drive_folder_segment(s, "") for s in raw_parts]
+        sub_segs = [s for s in sub_segs if s][:5]
+    elif isinstance(folder_path, str) and folder_path.strip():
+        raw_parts = re.split(r"[/\\]+", folder_path.strip())
+        sub_segs = [sanitize_drive_folder_segment(s, "") for s in raw_parts]
+        sub_segs = [s for s in sub_segs if s][:5]
+
+    if not sub_segs:
+        cat_key = str(content_type or "").strip().lower()
+        sub_segs = [CATEGORY_FOLDER_MAP.get(cat_key, "Other")]
+
+    segments = ["Masar", "Semesters", sem_seg, crs_seg, *sub_segs]
+    parent_id = ""
+    path_parts = []
+    for seg in segments:
+        path_parts.append(seg)
+        key = "/".join(path_parts)
+        existing_id = h_map.get(key, "")
+        fid = ensure_masar_folder(access_token, existing_folder_id=existing_id, folder_name=seg, parent_folder_id=parent_id)
+        h_map[key] = fid
+        parent_id = fid
+
+    if isinstance(settings, dict):
+        settings["driveHierarchyFolders"] = h_map
+    return parent_id, " / ".join(path_parts)
 
 
 def _build_multipart_body(metadata: dict, file_bytes: bytes, mime_type: str) -> tuple:

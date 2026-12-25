@@ -15,6 +15,19 @@ service cloud.firestore {
         && request.resource.data.deviceName.size() <= 120;
       allow delete: if request.auth != null && request.auth.uid == userId;
     }
+    match /users/{userId}/masar/drive_manifest {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow create, update: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(['payloadJson', 'manifestVersion', 'updatedAt', 'fileCount'])
+        && request.resource.data.payloadJson is string
+        && request.resource.data.payloadJson.size() <= 850000
+        && request.resource.data.manifestVersion is int
+        && request.resource.data.updatedAt is string
+        && request.resource.data.updatedAt.size() <= 40
+        && request.resource.data.fileCount is int;
+      allow delete: if request.auth != null && request.auth.uid == userId;
+    }
     match /users/{userId}/files/{fileId} {
       allow read: if request.auth != null && request.auth.uid == userId;
       allow create, update: if request.auth != null
