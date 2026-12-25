@@ -33,7 +33,8 @@ MAX_PRIVATE_MANIFEST_BYTES = 850_000
 STUDENT_GRADES_COLLECTION = "student_grades"
 USER_PRESENCE_COLLECTION = "user_presence"
 MAX_STUDENT_GRADES_BYTES = 180_000
-MAX_GRADE_PUSH_STUDENTS = 400
+MAX_GRADE_PUSH_STUDENTS = 5000
+GRADE_COMMIT_BATCH_SIZE = 150
 STUDENT_ID_DOC_RE = re.compile(r"^[A-Z0-9]{4,15}$")
 
 SYNC_STATE_LOCK = threading.Lock()
@@ -1358,10 +1359,36 @@ def build_per_student_grade_payloads(db: dict, target_student_ids=None) -> dict:
     return out
 
 
+def firestore_commit_writes(project_id: str, id_token: str, writes: list) -> dict:
+    """Commits a batch of Firestore document writes atomically via documents:commit."""
+    url = f"{FIRESTORE_BASE}/projects/{urllib.parse.quote(project_id.strip())}/databases/(default)/documents:commit"
+    body = json.dumps({"writes": writes}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {id_token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", errors="ignore")[:300]
+        except Exception:
+            pass
+        raise RuntimeError(f"Firestore COMMIT {e.code}: {detail}")
+
+
 def push_student_grades_to_cloud(db: dict, target_student_ids=None) -> dict:
     """
     Publishes isolated per-student grade documents to student_grades/{studentId}.
     Uses updateMask so any student-claimed `claimedUid` binding is preserved.
+    Batches >5 students via Firestore :commit chunks for fast full-cohort uploads.
     """
     settings = (db or {}).get("settings") or {}
     cfg = settings.get("firebaseConfig") or {}
@@ -1370,47 +1397,94 @@ def push_student_grades_to_cloud(db: dict, target_student_ids=None) -> dict:
     uid = str(settings.get("firebaseUid") or "").strip()
     refresh_token = str(settings.get("firebaseRefreshToken") or "").strip()
     if not (api_key and project_id and uid and refresh_token):
-        return {"ok": False, "skipped": True, "pushedCount": 0, "failedCount": 0, "error": "Cloud sync not signed in"}
+        return {"ok": False, "skipped": True, "pushedCount": 0, "failedCount": 0, "totalCount": 0, "error": "Cloud sync not signed in"}
 
     payloads = build_per_student_grade_payloads(db, target_student_ids)
     if not payloads:
-        return {"ok": True, "pushedCount": 0, "failedCount": 0, "error": ""}
+        return {"ok": True, "pushedCount": 0, "failedCount": 0, "totalCount": 0, "error": ""}
 
     try:
         id_token = exchange_refresh_token(api_key, refresh_token)
     except Exception as exc:
-        return {"ok": False, "pushedCount": 0, "failedCount": len(payloads), "error": str(exc)[:200]}
+        return {"ok": False, "pushedCount": 0, "failedCount": len(payloads), "totalCount": len(payloads), "error": str(exc)[:200]}
 
     pushed = 0
     failed = 0
     last_err = ""
     now_iso = utc_now_iso()[:40]
     mask = ["universityId", "ownerUid", "payloadJson", "syncedAt"]
+
+    valid_items = []
     for sid, payload in payloads.items():
-        try:
-            p_str = json.dumps(payload, ensure_ascii=False)
-            if len(p_str.encode("utf-8")) > MAX_STUDENT_GRADES_BYTES:
-                failed += 1
-                last_err = f"Payload too large for {sid}"
-                continue
-            fields = {
-                "universityId": {"stringValue": sid},
-                "ownerUid": {"stringValue": uid},
-                "payloadJson": {"stringValue": p_str},
-                "syncedAt": {"stringValue": str(payload.get("syncedAt") or now_iso)[:40]},
-            }
-            firestore_patch_doc(
-                project_id,
-                f"{STUDENT_GRADES_COLLECTION}/{sid}",
-                id_token,
-                fields,
-                update_mask=mask,
-            )
-            pushed += 1
-        except Exception as exc:
+        p_str = json.dumps(payload, ensure_ascii=False)
+        if len(p_str.encode("utf-8")) > MAX_STUDENT_GRADES_BYTES:
             failed += 1
-            last_err = str(exc)[:200]
-    return {"ok": failed == 0, "pushedCount": pushed, "failedCount": failed, "error": last_err}
+            last_err = f"Payload too large for {sid}"
+            continue
+        fields = {
+            "universityId": {"stringValue": sid},
+            "ownerUid": {"stringValue": uid},
+            "payloadJson": {"stringValue": p_str},
+            "syncedAt": {"stringValue": str(payload.get("syncedAt") or now_iso)[:40]},
+        }
+        valid_items.append((sid, fields))
+
+    def _patch_one(sid_val: str, flds: dict, tok: str) -> None:
+        firestore_patch_doc(
+            project_id,
+            f"{STUDENT_GRADES_COLLECTION}/{sid_val}",
+            tok,
+            flds,
+            update_mask=mask,
+        )
+
+    if len(valid_items) <= 5:
+        for sid, fields in valid_items:
+            try:
+                _patch_one(sid, fields, id_token)
+                pushed += 1
+            except Exception as exc:
+                failed += 1
+                last_err = str(exc)[:200]
+    else:
+        doc_prefix = f"projects/{project_id.strip()}/databases/(default)/documents/{STUDENT_GRADES_COLLECTION}/"
+        for i in range(0, len(valid_items), GRADE_COMMIT_BATCH_SIZE):
+            chunk = valid_items[i : i + GRADE_COMMIT_BATCH_SIZE]
+            writes = [
+                {
+                    "update": {"name": f"{doc_prefix}{sid}", "fields": fields},
+                    "updateMask": {"fieldPaths": mask},
+                }
+                for sid, fields in chunk
+            ]
+            try:
+                try:
+                    firestore_commit_writes(project_id, id_token, writes)
+                except Exception as exc:
+                    msg = str(exc)
+                    if "401" in msg or "UNAUTHENTICATED" in msg.upper():
+                        id_token = exchange_refresh_token(api_key, refresh_token, force=True)
+                        firestore_commit_writes(project_id, id_token, writes)
+                    else:
+                        raise
+                pushed += len(chunk)
+            except Exception as batch_exc:
+                last_err = str(batch_exc)[:200]
+                for sid, fields in chunk:
+                    try:
+                        _patch_one(sid, fields, id_token)
+                        pushed += 1
+                    except Exception as one_exc:
+                        failed += 1
+                        last_err = str(one_exc)[:200]
+
+    return {
+        "ok": failed == 0,
+        "pushedCount": pushed,
+        "failedCount": failed,
+        "totalCount": len(payloads),
+        "error": last_err,
+    }
 
 
 def perform_bidirectional_sync(db: dict, files_dir: Path) -> dict:

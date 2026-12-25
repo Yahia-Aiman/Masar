@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.32';
+const APP_BUILD = '2026.12.25.33';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -248,15 +248,22 @@ function hashStr(str) {
   return Math.abs(h);
 }
 function getCourseIdentity(courseObj) {
-  if (!courseObj) return { name: 'عام', full: 'مهام عامة', color: '#959fb9', icon: 'file', alias: 'عام' };
-  const name = courseObj.name || 'مادة';
-  const full = courseObj.code ? `${courseObj.code} — ${name}` : name;
-  const known = KNOWN_COURSE_IDENTITIES.find((k) => k.match.test(name) || k.match.test(courseObj.code || ''));
+  if (!courseObj) return { name: 'عام', shortName: 'عام', full: 'مهام عامة', color: '#959fb9', icon: 'file', alias: 'عام' };
+  const name = String(courseObj.name || 'مادة').trim();
+  const rawCode = String(courseObj.code || '').trim();
+  const isSyntheticCode = /^CRS\d+$/i.test(rawCode);
+  const cleanShortName = name
+    .replace(/^ANU[-\s]+/i, '')
+    .replace(/[-–—]?\s*(?:Computer\s+and\s+Data\s+sciences|Fall\s*20\d\d|Fall\s*\d\d|Spring\s*20\d\d|Spring\s*\d\d).*$/i, '')
+    .trim() || name;
+  const full = (!isSyntheticCode && rawCode) ? `${rawCode} — ${name}` : name;
+  const known = KNOWN_COURSE_IDENTITIES.find((k) => k.match.test(name) || k.match.test(rawCode));
   const h = hashStr(String(courseObj.id || name));
   const color = safeHexColor(courseObj.color, known?.color || REF_PALETTE[h % REF_PALETTE.length]);
   const ic = (courseObj.icon && art[courseObj.icon]) ? courseObj.icon : (known?.icon || REF_ICONS[h % REF_ICONS.length]);
-  const alias = courseObj.code || known?.alias || name.split(/\s+/).slice(0, 2).join(' ').slice(0, 12);
-  return { name, full, color, icon: ic, alias };
+  const shortName = cleanShortName.slice(0, 26);
+  const alias = shortName || known?.alias || name.slice(0, 22);
+  return { name, shortName, full, color, icon: ic, alias };
 }
 const fullDate = (s, y = false) => {
   const d = asDate(s);
@@ -1853,9 +1860,9 @@ function finalsCountdownHTML() {
       const p = taskLocalParts(t), ci = getCourseIdentity(courseById(t.courseId));
       const dLeft = Math.max(0, Math.round((asDate(p.day).getTime() - todayMs) / 86400000));
       const lbl = dLeft === 0 ? 'اليوم!' : dLeft === 1 ? 'غداً' : 'بعد ' + dLeft + ' ي';
-      return '<button type="button" class="finals-chip" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '">' +
+      return '<button type="button" class="finals-chip" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '" title="' + esc(ci.name) + '">' +
         '<span class="finals-days">' + esc(lbl) + '</span>' +
-        '<span class="finals-title"><bdi>' + esc(ci.alias) + '</bdi></span>' +
+        '<span class="finals-title"><bdi>' + esc(ci.shortName || ci.name) + '</bdi></span>' +
         '<small class="finals-date">' + fullDate(p.day) + '</small></button>';
     }).join('') + '</div></section>';
 }

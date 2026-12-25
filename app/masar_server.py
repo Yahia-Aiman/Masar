@@ -6407,6 +6407,11 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if push_local:
                 cat_push_res = firebase_sync.push_public_catalog(db_copy)
                 grades_res = firebase_sync.push_student_grades_to_cloud(db_copy) if include_grades else None
+                if grades_res and int(grades_res.get("pushedCount") or 0) > 0:
+                    with DB_LOCK:
+                        DB.setdefault("settings", {})["lastGradesPushAt"] = firebase_sync.utc_now_iso()
+                        DB["settings"]["lastGradesPushCount"] = int(grades_res["pushedCount"])
+                        save_db(DB)
                 ok_all = bool(cat_push_res.get("ok")) and (grades_res is None or bool(grades_res.get("ok") or grades_res.get("skipped")))
                 self._send_json({
                     "ok": ok_all,

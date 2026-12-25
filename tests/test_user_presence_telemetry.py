@@ -183,6 +183,93 @@ class TestUserPresenceTelemetry(unittest.TestCase):
         self.assertIn("case 'sendAdminDiag':", mob_js)
         self.assertIn("btn('sendAdminDiag',", mob_js)
 
+        rules_txt = (ROOT / "mobile" / "firestore.rules").read_text(encoding="utf-8")
+        self.assertIn("match /user_presence/{userId}", rules_txt)
+
+    def test_grade_push_supports_950_students_and_batches_commit(self):
+        records = {f"260{i:04d}": {"score": 9.0, "name": f"Student {i}"} for i in range(950)}
+        db = {
+            "settings": {
+                "firebaseConfig": {"apiKey": "k_test", "projectId": "p_test"},
+                "firebaseUid": "admin_uid_1",
+                "firebaseRefreshToken": "rtok_test",
+            },
+            "courses": [{"id": "c1", "code": "CRS100", "name": "Programming I fall 2026"}],
+            "gradeSheets": [
+                {
+                    "id": "sh_1",
+                    "courseId": "c1",
+                    "courseName": "Programming I fall 2026",
+                    "assessmentName": "Quiz 1",
+                    "maxScore": 10.0,
+                    "records": records,
+                }
+            ],
+        }
+        payloads = firebase_sync.build_per_student_grade_payloads(db)
+        self.assertEqual(len(payloads), 950)
+        self.assertIn("2600900", payloads)
+
+        # 320 students -> 3 commit calls (150, 150, 20), preserving updateMask without claimedUid
+        subset = [f"260{i:04d}" for i in range(320)]
+        commit_calls = []
+
+        def fake_commit(pid, tok, writes):
+            commit_calls.append(writes)
+            return {"writeResults": []}
+
+        with mock.patch.object(firebase_sync, "exchange_refresh_token", return_value="tok_ok"), \
+             mock.patch.object(firebase_sync, "firestore_commit_writes", side_effect=fake_commit):
+            res = firebase_sync.push_student_grades_to_cloud(db, target_student_ids=subset)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["pushedCount"], 320)
+        self.assertEqual(res["totalCount"], 320)
+        self.assertEqual([len(c) for c in commit_calls], [150, 150, 20])
+        for batch in commit_calls:
+            for w in batch:
+                self.assertNotIn("claimedUid", w["update"]["fields"])
+                self.assertNotIn("claimedUid", w["updateMask"]["fieldPaths"])
+
+        # Fallback per-doc patch when one batch raises non-401 error
+        patched = []
+        with mock.patch.object(firebase_sync, "exchange_refresh_token", return_value="tok_ok"), \
+             mock.patch.object(firebase_sync, "firestore_commit_writes", side_effect=RuntimeError("Firestore COMMIT 500: boom")), \
+             mock.patch.object(firebase_sync, "firestore_patch_doc", side_effect=lambda *a, **k: patched.append(a[1]) or {}):
+            res2 = firebase_sync.push_student_grades_to_cloud(db, target_student_ids=subset[:8])
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["pushedCount"], 8)
+        self.assertEqual(len(patched), 8)
+
+    def test_course_identity_prefers_real_names_over_crs_codes(self):
+        import subprocess
+
+        for rel in ("mobile/mobile-app.js", "app/ui/app.js"):
+            txt = (ROOT / rel).read_text(encoding="utf-8")
+            start = txt.index("const REF_PALETTE =")
+            end = txt.index("const fullDate =", start)
+            snippet = txt[start:end]
+            node_code = (
+                "const art = { computer: 1, matrix: 1, code: 1, chart: 1, network: 1, file: 1 };\n"
+                "const safeHexColor = (c, f) => c || f;\n"
+                + snippet +
+                "\nconst cases = [\n"
+                "  [{ id: '1', code: 'CRS100', name: 'Programming I fall 2026' }, 'Programming I'],\n"
+                "  [{ id: '2', code: 'CRS101', name: 'ANU-Linear Algebra-Computer and Data sciences-Fall 2026' }, 'Linear Algebra'],\n"
+                "  [{ id: '3', code: 'CRS103', name: 'Intro to Data Science Fall 26' }, 'Intro to Data Science'],\n"
+                "  [{ id: '4', code: 'CS201', name: 'Algorithms' }, 'Algorithms'],\n"
+                "];\n"
+                "for (const [obj, exp] of cases) {\n"
+                "  const res = getCourseIdentity(obj);\n"
+                "  if (res.alias !== exp || res.shortName !== exp) {\n"
+                "    throw new Error(obj.code + ': expected ' + exp + ', got alias=' + res.alias + ', shortName=' + res.shortName);\n"
+                "  }\n"
+                "}\n"
+                "console.log('ALIAS_OK');\n"
+            )
+            proc = subprocess.run(["node", "-e", node_code], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"{rel}: {proc.stderr or proc.stdout}")
+            self.assertIn("ALIAS_OK", proc.stdout)
+
 
 class TestAdminStudioUsersEndpoint(_IsolatedServerMixin, unittest.TestCase):
     def setUp(self):
