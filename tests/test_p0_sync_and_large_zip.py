@@ -260,11 +260,11 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
             self.assertIn('data-act="allDue" data-v="undated"', txt, rel)
             self.assertIn("const datedActive = all.filter((t) => !isDone(t) && taskLocalParts(t).hasDate);", txt, rel)
 
-    def test_pwa_v31_and_catalog_parity(self):
-        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.31")
+    def test_pwa_v32_and_catalog_parity(self):
+        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.32")
         ver = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(ver["build"], "2026.12.25.31")
-        self.assertIn("masar-pwa-v31", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(ver["build"], "2026.12.25.32")
+        self.assertIn("masar-pwa-v32", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
         self.assertEqual(
             (ROOT / "app" / "ui" / "masar-catalog.js").read_bytes(),
             (ROOT / "mobile" / "masar-catalog.js").read_bytes(),

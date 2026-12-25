@@ -5331,6 +5331,44 @@ async function action(a, v) {
         "        );",
         "      allow delete: if request.auth != null && resource.data.ownerUid == request.auth.uid;",
         "    }",
+        "    match /user_presence/{userId} {",
+        "      allow get: if request.auth != null",
+        "        && (",
+        "          request.auth.uid == userId",
+        "          || (exists(/databases/$(database)/documents/public/catalog)",
+        "              && get(/databases/$(database)/documents/public/catalog).data.ownerUid == request.auth.uid)",
+        "        );",
+        "      allow list: if request.auth != null",
+        "        && exists(/databases/$(database)/documents/public/catalog)",
+        "        && get(/databases/$(database)/documents/public/catalog).data.ownerUid == request.auth.uid;",
+        "      allow create, update: if request.auth != null",
+        "        && request.auth.uid == userId",
+        "        && request.resource.data.keys().hasOnly([",
+        "          'uid', 'displayName', 'email', 'appBuild', 'deviceType', 'catalogVersion',",
+        "          'enrolledCount', 'enrolledCourseIds', 'enrolledCourseNames',",
+        "          'hasUniversityId', 'lastSeenAt', 'lastSyncAt', 'lastSyncError', 'diagNote'",
+        "        ])",
+        "        && request.resource.data.uid == request.auth.uid",
+        "        && request.resource.data.displayName is string && request.resource.data.displayName.size() <= 120",
+        "        && request.resource.data.email is string && request.resource.data.email.size() <= 160",
+        "        && request.resource.data.appBuild is string && request.resource.data.appBuild.size() <= 40",
+        "        && request.resource.data.deviceType is string && request.resource.data.deviceType.size() <= 40",
+        "        && request.resource.data.catalogVersion is int",
+        "        && request.resource.data.enrolledCount is int",
+        "        && request.resource.data.enrolledCourseIds is list && request.resource.data.enrolledCourseIds.size() <= 60",
+        "        && request.resource.data.enrolledCourseNames is list && request.resource.data.enrolledCourseNames.size() <= 60",
+        "        && request.resource.data.hasUniversityId is bool",
+        "        && request.resource.data.lastSeenAt is string && request.resource.data.lastSeenAt.size() <= 40",
+        "        && request.resource.data.lastSyncAt is string && request.resource.data.lastSyncAt.size() <= 40",
+        "        && request.resource.data.lastSyncError is string && request.resource.data.lastSyncError.size() <= 240",
+        "        && request.resource.data.diagNote is string && request.resource.data.diagNote.size() <= 600;",
+        "      allow delete: if request.auth != null",
+        "        && (",
+        "          request.auth.uid == userId",
+        "          || (exists(/databases/$(database)/documents/public/catalog)",
+        "              && get(/databases/$(database)/documents/public/catalog).data.ownerUid == request.auth.uid)",
+        "        );",
+        "    }",
         "  }",
         "}"
       ].join('\n');
@@ -6647,6 +6685,10 @@ window.addEventListener('masar:catalog-synced', async () => {
 
 window.addEventListener('masar:open-courses', () => {
   coursesDialog();
+});
+
+window.addEventListener('masar:copy-firestore-rules', () => {
+  void action('copyFirestoreRules');
 });
 
 void boot();

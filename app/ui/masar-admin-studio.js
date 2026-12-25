@@ -19,6 +19,7 @@
       items: [
         ['publish', 'مركز النشر'],
         ['sync', 'الربط والمزامنة'],
+        ['users', 'المستخدمون والتشخيص'],
         ['log', 'سجل النشاط'],
       ],
     },
@@ -67,6 +68,10 @@
     storageFiles: [],
     storageSummary: null,
     logFilters: { q: '', severity: '', integration: '', from: '' },
+    usersData: null,
+    usersLoading: false,
+    usersFilter: '',
+    usersOnlyErrors: false,
     importBusy: false,
     importMsg: '',
     savedScrollY: 0,
@@ -785,6 +790,93 @@
         '<button type="button" class="outline" data-mas="openLegacyGrades">فتح مدير شيتات الدرجات</button>' +
         '</div></div>';
     }
+    if (pg === 'users') {
+      const ud = state.usersData;
+      if (state.usersLoading && !ud) {
+        return '<div class="mas-head"><div><h1>المستخدمون والتشخيص</h1><small>جاري جلب قائمة الحسابات وحالة المزامنة من السحابة...</small></div></div>' +
+          '<div class="panel pad muted">جاري التحميل...</div>';
+      }
+      const sum = (ud && ud.summary) || {};
+      const allUsers = (ud && Array.isArray(ud.users)) ? ud.users : [];
+      const q = String(state.usersFilter || '').trim().toLowerCase();
+      const filteredUsers = allUsers.filter((u) => {
+        if (state.usersOnlyErrors && !u.lastSyncError) return false;
+        if (!q) return true;
+        const hay = [
+          u.displayName, u.email, u.appBuild, u.deviceType, u.lastSyncError, u.diagNote,
+          ...(Array.isArray(u.enrolledCourseNames) ? u.enrolledCourseNames : []),
+        ].join(' ').toLowerCase();
+        return hay.includes(q);
+      });
+      const latestBuild = String(sum.latestBuild || '').trim();
+      const fmtTs = (iso) => {
+        const s = String(iso || '').trim();
+        if (!s) return '—';
+        try {
+          const d = new Date(s);
+          if (Number.isNaN(d.getTime())) return s.slice(0, 16).replace('T', ' ');
+          return d.toLocaleString('ar-EG', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+        } catch { return s.slice(0, 16).replace('T', ' '); }
+      };
+      const rulesBanner = (ud && ud.needsRulesUpdate)
+        ? '<div class="panel pad" style="border:1px solid var(--bad);display:grid;gap:10px;margin-bottom:14px">' +
+          '<strong style="color:var(--bad)">يلزم تحديث قواعد Firestore مرة واحدة</strong>' +
+          '<small class="muted">اضغط الزر بالأسفل لنسخ القواعد الجديدة (تضيف <code>user_presence</code> بحيث يقرأها الأدمن فقط وتحفظ خصوصية مهام وملاحظات الطلاب)، ثم الصقها في Firebase Console ← Firestore Database ← Rules واضغط Publish.</small>' +
+          '<div class="row tight wrap"><button type="button" class="primary" data-mas="copyRulesFromStudio">نسخ قواعد Firestore المحدثة</button><button type="button" class="outline" data-mas="refreshUsers">إعادة المحاولة بعد النشر</button></div></div>'
+        : (ud && ud.ok === false && ud.error
+          ? '<div class="panel pad" style="border:1px solid var(--warn);margin-bottom:14px"><small style="color:var(--warn)">' + esc(ud.error) + '</small></div>'
+          : '');
+      const coursePills = Array.isArray(sum.courseCounts) && sum.courseCounts.length
+        ? '<div class="panel pad" style="display:grid;gap:8px;margin-bottom:14px"><strong style="font-size:13px">توزيع المواد المسجّلة بين المستخدمين</strong>' +
+          '<div class="row tight wrap">' + sum.courseCounts.map((c) => (
+            '<span class="mas-status-pill"><bdi>' + esc(c.name) + '</bdi>: <strong>' + Number(c.count || 0) + '</strong></span>'
+          )).join('') + '</div></div>'
+        : '';
+      const usersHtml = filteredUsers.length ? filteredUsers.map((u) => {
+        const isOutdated = Boolean(latestBuild && u.deviceType !== 'Desktop' && u.appBuild && u.appBuild !== latestBuild);
+        const coursesHtml = (Array.isArray(u.enrolledCourseNames) && u.enrolledCourseNames.length)
+          ? u.enrolledCourseNames.map((nm) => '<span class="mas-status-pill"><bdi>' + esc(nm) + '</bdi></span>').join('')
+          : '<span class="mas-state-badge is-warn">لم يسجّل أي مادة بعد</span>';
+        return '<div class="panel pad" style="display:grid;gap:8px">' +
+          '<div class="space" style="flex-wrap:wrap;gap:8px">' +
+          '<div style="display:grid;gap:2px"><strong style="font-size:14px">' + esc(u.displayName || 'مستخدم مسار') + '</strong>' +
+          '<small class="muted"><bdi dir="ltr">' + esc(u.email || u.uid) + '</bdi></small></div>' +
+          '<div class="row tight wrap">' +
+          (u.deviceType ? '<span class="mas-status-pill">' + esc(u.deviceType) + '</span>' : '') +
+          '<span class="mas-state-badge ' + (isOutdated ? 'is-warn' : 'is-ok') + '" dir="ltr">' + esc(u.appBuild || 'قديم') + (isOutdated ? ' · قديم' : '') + '</span>' +
+          '<span class="mas-status-pill">الكتالوج v' + Number(u.catalogVersion || 0) + '</span>' +
+          '<span class="mas-state-badge ' + (u.hasUniversityId ? 'is-ok' : 'is-info') + '">' + (u.hasUniversityId ? 'ID مرتبط ✓' : 'بدون ID') + '</span>' +
+          (u.lastSyncError ? '<span class="mas-state-badge is-bad">خطأ مزامنة</span>' : '<span class="mas-state-badge is-ok">متزامن</span>') +
+          '</div></div>' +
+          '<div class="row tight wrap" style="gap:6px"><small class="muted">المواد (' + Number(u.enrolledCount || 0) + '):</small>' + coursesHtml + '</div>' +
+          '<div class="row tight wrap" style="font-size:12px;color:var(--sub)">' +
+          '<span>آخر ظهور: <strong>' + esc(fmtTs(u.lastSeenAt)) + '</strong></span>' +
+          '<span>· آخر مزامنة: <strong>' + esc(fmtTs(u.lastSyncAt)) + '</strong></span>' +
+          '</div>' +
+          (u.lastSyncError ? '<div style="font-size:12px;color:var(--bad);background:rgba(244,63,94,.08);padding:6px 10px;border-radius:8px">آخر خطأ: <bdi dir="auto">' + esc(u.lastSyncError) + '</bdi></div>' : '') +
+          (u.diagNote ? '<div style="font-size:12px;color:var(--txt);background:rgba(193,175,255,.08);padding:6px 10px;border-radius:8px;white-space:pre-wrap"><strong>تشخيص مُرسَل من المستخدم:</strong>\n<bdi dir="ltr">' + esc(u.diagNote) + '</bdi></div>' : '') +
+          '</div>';
+      }).join('') : '<div class="panel pad muted">' + (allUsers.length ? 'لا توجد حسابات تطابق البحث الحالي.' : 'لا توجد حسابات مسجّلة في user_presence بعد — ستظهر تلقائياً بمجرد فتح الطلاب لنسخة v32.') + '</div>';
+      return '<div class="mas-head"><div><h1>المستخدمون والتشخيص</h1><small>' +
+        (ud && ud.fetchedAt ? ('آخر تحديث: ' + esc(fmtTs(ud.fetchedAt))) : 'بيانات تشخيص خفيفة فقط (< 2 KB) بدون مهام أو ملاحظات أو درجات الطلاب.') +
+        '</small></div><div class="row tight wrap">' +
+        '<button type="button" class="primary" data-mas="refreshUsers"' + (state.usersLoading ? ' disabled' : '') + '>' + (state.usersLoading ? 'جاري التحديث...' : 'تحديث القائمة') + '</button>' +
+        '<button type="button" class="outline" data-mas="copyRulesFromStudio">نسخ قواعد Firestore</button>' +
+        '</div></div>' +
+        rulesBanner +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:14px">' +
+        '<div class="panel pad"><small class="muted">إجمالي الحسابات</small><div style="font-size:24px;font-weight:700">' + Number(sum.totalUsers || 0) + '</div></div>' +
+        '<div class="panel pad"><small class="muted">نشطون آخر 24 ساعة / 7 أيام</small><div style="font-size:24px;font-weight:700">' + Number(sum.activeToday || 0) + ' <small class="muted" style="font-size:14px">/ ' + Number(sum.active7Days || 0) + '</small></div></div>' +
+        '<div class="panel pad"><small class="muted">على نسخة قديمة</small><div style="font-size:24px;font-weight:700;color:' + (Number(sum.outdatedUsers || 0) > 0 ? 'var(--warn)' : 'var(--good)') + '">' + Number(sum.outdatedUsers || 0) + '</div></div>' +
+        '<div class="panel pad"><small class="muted">أخطاء مزامنة</small><div style="font-size:24px;font-weight:700;color:' + (Number(sum.errorUsers || 0) > 0 ? 'var(--bad)' : 'var(--good)') + '">' + Number(sum.errorUsers || 0) + '</div></div>' +
+        '</div>' +
+        coursePills +
+        '<div class="mas-log-filters" style="margin-bottom:12px">' +
+        '<input class="mas-filter-input" data-mas-users-q="1" placeholder="ابحث بالاسم، الإيميل، المادة، النسخة، أو الخطأ..." value="' + esc(state.usersFilter) + '">' +
+        '<button type="button" class="' + (state.usersOnlyErrors ? 'primary' : 'outline') + '" style="height:38px;padding:0 14px" data-mas="toggleUsersErrors">' + (state.usersOnlyErrors ? 'عرض الكل' : 'أخطاء المزامنة فقط (' + Number(sum.errorUsers || 0) + ')') + '</button>' +
+        '</div>' +
+        '<div style="display:grid;gap:10px">' + usersHtml + '</div>';
+    }
     if (pg === 'health') {
       const h = state.health;
       const checks = (h && Array.isArray(h.checks)) ? h.checks : [];
@@ -1142,6 +1234,24 @@
     inp.focus();
   }
 
+  async function loadUsersPresence() {
+    state.usersLoading = true;
+    render();
+    try {
+      const r = await apiReq('GET', '/api/admin/studio/users');
+      if (r && r.data && typeof r.data === 'object') {
+        state.usersData = r.data;
+      } else {
+        state.usersData = { ok: false, error: 'تعذر جلب قائمة المستخدمين حالياً.', users: [], summary: {} };
+      }
+    } catch {
+      state.usersData = { ok: false, error: 'تعذر الاتصال بخادم مسار المحلي.', users: [], summary: {} };
+    } finally {
+      state.usersLoading = false;
+      render();
+    }
+  }
+
   async function onRootClick(e) {
     const b = e.target.closest('[data-mas]');
     if (!b) return;
@@ -1153,7 +1263,14 @@
       state.page = v; state.pageNo = 0; state.selected.clear(); state.tab = 'all'; state.sidebarOpen = false;
       render();
       if (v === 'log') { loadActivityLogs().then(render); }
+      else if (v === 'users' && !state.usersData) { void loadUsersPresence(); }
       else if (v === 'health' && !state.health) { apiReq('GET', '/api/health/full').then((r) => { if (r.ok) { state.health = r.data; render(); } }); }
+    }
+    else if (act === 'refreshUsers') { void loadUsersPresence(); }
+    else if (act === 'toggleUsersErrors') { state.usersOnlyErrors = !state.usersOnlyErrors; render(); }
+    else if (act === 'copyRulesFromStudio') {
+      global.dispatchEvent(new CustomEvent('masar:copy-firestore-rules'));
+      showToast('تم إرسال أمر نسخ قواعد Firestore المحدثة ✓');
     }
     else if (act === 'tab') { state.tab = v; state.pageNo = 0; state.selected.clear(); render(); }
     else if (act === 'toggleLayout') { state.layout = state.layout === 'rows' ? 'cards' : 'rows'; render(); }
@@ -1370,6 +1487,12 @@
       const cur = e.target.selectionStart;
       render();
       const next = rootEl.querySelector('[data-mas-filter="search"]');
+      if (next) { next.focus(); try { next.setSelectionRange(cur, cur); } catch {} }
+    } else if (e.target.dataset.masUsersQ === '1') {
+      state.usersFilter = e.target.value || '';
+      const cur = e.target.selectionStart;
+      render();
+      const next = rootEl.querySelector('[data-mas-users-q="1"]');
       if (next) { next.focus(); try { next.setSelectionRange(cur, cur); } catch {} }
     }
   }

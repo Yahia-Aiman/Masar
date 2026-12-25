@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.31';
+const APP_BUILD = '2026.12.25.32';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -877,7 +877,63 @@ async function pushStateToCloud() {
   } catch (err) {
     syncStatus.error = err?.message || String(err);
     updateSyncPill('err', 'فشلت المزامنة');
+    void reportUserPresence({ force: true });
     return { ok: false, reason: syncStatus.error };
+  }
+}
+
+let lastPresenceReportMs = 0;
+function detectMobileDeviceType() {
+  const ua = String(navigator.userAgent || '');
+  const isStandalone = Boolean(
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+    window.navigator.standalone === true
+  );
+  if (/iPhone|iPad|iPod/i.test(ua)) return isStandalone ? 'iOS PWA' : 'iOS Web';
+  if (/Android/i.test(ua)) return isStandalone ? 'Android PWA' : 'Android Web';
+  return 'Mobile Web';
+}
+
+async function reportUserPresence({ force = false, diagNote = '' } = {}) {
+  if (!navigator.onLine || !currentUser || !fbDb || !fbModules) {
+    return { ok: false, reason: !navigator.onLine ? 'offline' : 'signed_out' };
+  }
+  const nowMsVal = Date.now();
+  if (!force && nowMsVal - lastPresenceReportMs < 60000) {
+    return { ok: true, throttled: true };
+  }
+  lastPresenceReportMs = nowMsVal;
+  try {
+    const catCourses = (dbState.catalog && Array.isArray(dbState.catalog.courses)) ? dbState.catalog.courses : [];
+    const catMap = new Map(catCourses.filter((c) => c && c.id).map((c) => [String(c.id), String(c.name || c.code || c.id)]));
+    const enrolledIds = Array.isArray(dbState.enrolledCourseIds)
+      ? [...new Set(dbState.enrolledCourseIds.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 60)
+      : [];
+    const enrolledNames = enrolledIds.map((cid) => String(catMap.get(cid) || cid).slice(0, 80)).slice(0, 60);
+    const email = String(currentUser.email || '').trim().slice(0, 160);
+    const profName = String(dbState.settings?.studentProfile?.fullName || '').trim();
+    const displayName = (profName || String(currentUser.displayName || '').trim() || (email.includes('@') ? email.split('@')[0] : 'طالب مسار')).slice(0, 120);
+    const payload = {
+      uid: String(currentUser.uid),
+      displayName,
+      email,
+      appBuild: String(APP_BUILD).slice(0, 40),
+      deviceType: detectMobileDeviceType().slice(0, 40),
+      catalogVersion: Number(dbState.catalog?.version || 0),
+      enrolledCount: enrolledIds.length,
+      enrolledCourseIds: enrolledIds,
+      enrolledCourseNames: enrolledNames,
+      hasUniversityId: Boolean(String(dbState.settings?.studentProfile?.universityId || '').trim()),
+      lastSeenAt: isoNow().slice(0, 40),
+      lastSyncAt: String(syncStatus.lastAt || isoNow()).slice(0, 40),
+      lastSyncError: String(syncStatus.error || '').slice(0, 240),
+      diagNote: String(diagNote || '').slice(0, 600),
+    };
+    const pRef = fbModules.doc(fbDb, 'user_presence', currentUser.uid);
+    await fbModules.setDoc(pRef, payload);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err || 'presence_failed') };
   }
 }
 
@@ -990,7 +1046,10 @@ function syncFromLocalStorageAndPush() {
   dbState = loadLocalState();
   try { localStorage.setItem(LS_PENDING, '1'); } catch {}
   render();
-  if (currentUser) scheduleCloudPush();
+  if (currentUser) {
+    scheduleCloudPush();
+    void reportUserPresence({ force: true });
+  }
 }
 
 window.MasarMobileCloud = {
@@ -1146,6 +1205,7 @@ async function initFirebase() {
               ? await pullStudentGradesFromCloud(dbState.settings.studentProfile.universityId, { forceServer: true })
               : null;
             if ((pc && pc.pulled) || (pg && pg.ok && pg.data)) render();
+            void reportUserPresence({ force: false });
           })();
         }
       }, (err) => {
@@ -3221,7 +3281,11 @@ function settingsDialog() {
     btn('density', 'مضغوطة', compact ? 'check' : '', compact ? 'primary' : 'control', '1') + '</div></div>' +
     '<div class="panel secondary"><div class="between"><strong>إصدار تطبيق الموبايل</strong><span class="good" dir="ltr" style="font-size:.82rem">v' + APP_VERSION + '</span></div>' +
     '<p class="quiet" style="font-size:.82rem">رقم البناء: <bdi dir="ltr">' + APP_BUILD + '</bdi> — يطابق إصدار الكمبيوتر عند النشر.</p>' +
-    btn('checkMobileUpdate', 'التحقق من تحديث جديد الآن', 'reset', 'control') + '</div>' +
+    '<div class="actions">' +
+    btn('checkMobileUpdate', 'التحقق من تحديث جديد الآن', 'reset', 'control') +
+    btn('sendAdminDiag', 'إرسال تشخيص للأدمن', 'bolt', 'control') +
+    '</div>' +
+    '<p class="quiet" style="font-size:.76rem;margin-top:6px">يرسل رقم النسخة والمواد المختارة وحالة المزامنة فقط — بدون مهامك أو ملاحظاتك أو درجاتك.</p></div>' +
     '<div class="secondary"><h3>النسخ الاحتياطي وتصدير التقويم</h3><div class="actions">' +
     btn('exportMobileIcs', 'تصدير التقويم .ics', 'calendar') +
     btn('backupExport', 'تنزيل نسخة JSON', 'download') + '</div>' +
@@ -3787,6 +3851,28 @@ async function action(a, v) {
         }
       }
       toast('تم التحديث والمزامنة بنجاح ✓');
+      break;
+    }
+    case 'sendAdminDiag': {
+      if (!navigator.onLine) { toast('أنت أوفلاين حالياً — وصل الإنترنت لإرسال التشخيص.'); break; }
+      if (!currentUser) { toast('سجّل الدخول بحساب جوجل أولاً لإرسال التشخيص.'); break; }
+      const diagSummary = [
+        'v=' + APP_VERSION,
+        'build=' + APP_BUILD,
+        'device=' + detectMobileDeviceType(),
+        'online=' + (navigator.onLine ? 'yes' : 'no'),
+        'sw=' + (swReg && swReg.active ? 'active' : 'none'),
+        'screen=' + screen,
+        'courses=' + (Array.isArray(dbState.courses) ? dbState.courses.length : 0),
+        'tasks=' + (Array.isArray(dbState.tasks) ? dbState.tasks.length : 0),
+        'catV=' + Number(dbState.catalog?.version || 0) + '/' + (Array.isArray(dbState.catalog?.courses) ? dbState.catalog.courses.length : 0),
+        'enrolled=' + (Array.isArray(dbState.enrolledCourseIds) ? dbState.enrolledCourseIds.length : 0),
+        syncStatus.error ? ('err=' + String(syncStatus.error).slice(0, 120)) : 'err=none',
+      ].join(' | ').slice(0, 580);
+      toast('جاري إرسال التشخيص للأدمن...');
+      const dr = await reportUserPresence({ force: true, diagNote: diagSummary });
+      if (dr && dr.ok) toast('تم إرسال التشخيص للأدمن بنجاح ✓');
+      else toast('تعذر إرسال التشخيص — تحقق من الاتصال أو قواعد Firestore.');
       break;
     }
     case 'checkMobileUpdate':

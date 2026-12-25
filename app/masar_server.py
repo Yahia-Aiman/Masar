@@ -5316,6 +5316,27 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 self._send_json({"ok": True, "courses": catalog_engine.summarize_local_courses_for_catalog(DB)})
             return
 
+        if p == "/api/admin/studio/users":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            with DB_LOCK:
+                db_copy = {
+                    "settings": dict(DB.get("settings") or {}),
+                    "catalog": dict(DB.get("catalog") or {}),
+                }
+            latest_build = str(firebase_hosting_deploy.LOCAL_VERSION_INFO.get("build") or "")
+            res = firebase_sync.fetch_user_presence_list(db_copy, latest_build=latest_build)
+            self._send_json(res, 200)
+            return
+
         if p == "/api/admin/studio/cloud-status":
             if is_friend_distribution():
                 self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)

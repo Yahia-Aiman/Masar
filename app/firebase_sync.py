@@ -31,6 +31,7 @@ PRIVATE_CLOUD_MANIFEST_SUBPATH = "masar/drive_manifest"
 MAX_PUBLIC_CATALOG_BYTES = 900_000
 MAX_PRIVATE_MANIFEST_BYTES = 850_000
 STUDENT_GRADES_COLLECTION = "student_grades"
+USER_PRESENCE_COLLECTION = "user_presence"
 MAX_STUDENT_GRADES_BYTES = 180_000
 MAX_GRADE_PUSH_STUDENTS = 400
 STUDENT_ID_DOC_RE = re.compile(r"^[A-Z0-9]{4,15}$")
@@ -313,6 +314,254 @@ def firestore_patch_doc(
         except Exception:
             pass
         raise RuntimeError(f"Firestore PATCH {e.code}: {detail}")
+
+
+def firestore_list_docs(
+    project_id: str,
+    collection_id: str,
+    id_token: str,
+    page_size: int = 100,
+    max_pages: int = 5,
+) -> list:
+    """Lists Firestore documents in a collection with bounded pagination."""
+    docs = []
+    page_token = ""
+    safe_col = urllib.parse.quote(str(collection_id or "").strip("/"), safe="")
+    ps = max(1, min(300, int(page_size or 100)))
+    for _ in range(max(1, min(20, int(max_pages or 5)))):
+        url = (
+            f"{FIRESTORE_BASE}/projects/{urllib.parse.quote(project_id.strip())}"
+            f"/databases/(default)/documents/{safe_col}?pageSize={ps}"
+        )
+        if page_token:
+            url += f"&pageToken={urllib.parse.quote(page_token, safe='')}"
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {id_token}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", errors="ignore")[:300]
+            except Exception:
+                pass
+            raise RuntimeError(f"Firestore LIST {e.code}: {detail}")
+        page_docs = data.get("documents")
+        if isinstance(page_docs, list):
+            docs.extend(page_docs)
+        page_token = str(data.get("nextPageToken") or "").strip()
+        if not page_token:
+            break
+    return docs
+
+
+def _decode_firestore_value(val):
+    if not isinstance(val, dict):
+        return None
+    if "stringValue" in val:
+        return str(val["stringValue"])
+    if "integerValue" in val:
+        try:
+            return int(val["integerValue"])
+        except (TypeError, ValueError):
+            return 0
+    if "doubleValue" in val:
+        try:
+            return float(val["doubleValue"])
+        except (TypeError, ValueError):
+            return 0.0
+    if "booleanValue" in val:
+        return bool(val["booleanValue"])
+    if "arrayValue" in val:
+        vals = (val["arrayValue"] or {}).get("values") or []
+        return [_decode_firestore_value(item) for item in vals if isinstance(item, dict)]
+    return None
+
+
+def push_desktop_presence(db: dict, id_token: str = "", latest_build: str = "") -> bool:
+    """Best-effort lightweight presence heartbeat for the signed-in Desktop admin account."""
+    settings = (db or {}).get("settings") or {}
+    cfg = settings.get("firebaseConfig") or {}
+    api_key = str(cfg.get("apiKey") or "").strip()
+    project_id = str(cfg.get("projectId") or "").strip()
+    uid = str(settings.get("firebaseUid") or "").strip()
+    refresh_token = str(settings.get("firebaseRefreshToken") or "").strip()
+    if not (project_id and uid):
+        return False
+    tok = str(id_token or "").strip()
+    if not tok:
+        if not (api_key and refresh_token):
+            return False
+        try:
+            tok = exchange_refresh_token(api_key, refresh_token, force=False)
+        except Exception:
+            return False
+    try:
+        cat = (db or {}).get("catalog") or {}
+        cat_courses = [c for c in (cat.get("courses") or []) if isinstance(c, dict) and c.get("id")]
+        cat_map = {str(c["id"]): str(c.get("name") or c.get("code") or c["id"])[:80] for c in cat_courses}
+        enrolled_ids = [str(x).strip()[:80] for x in (db.get("enrolledCourseIds") or []) if str(x).strip()][:60]
+        enrolled_names = [cat_map.get(cid, cid)[:80] for cid in enrolled_ids][:60]
+        sp = settings.get("studentProfile") if isinstance(settings.get("studentProfile"), dict) else {}
+        email = str(settings.get("firebaseEmail") or "").strip()[:160]
+        display_name = str(sp.get("fullName") or (email.split("@")[0] if "@" in email else "Admin Desktop")).strip()[:120]
+        now_s = utc_now_iso()[:40]
+        fields = {
+            "uid": {"stringValue": uid},
+            "displayName": {"stringValue": display_name},
+            "email": {"stringValue": email},
+            "appBuild": {"stringValue": str(latest_build or "desktop")[:40]},
+            "deviceType": {"stringValue": "Desktop"},
+            "catalogVersion": {"integerValue": str(int(cat.get("version") or 1))},
+            "enrolledCount": {"integerValue": str(len(enrolled_ids))},
+            "enrolledCourseIds": {"arrayValue": {"values": [{"stringValue": x} for x in enrolled_ids]}},
+            "enrolledCourseNames": {"arrayValue": {"values": [{"stringValue": x} for x in enrolled_names]}},
+            "hasUniversityId": {"booleanValue": bool(str(sp.get("universityId") or "").strip())},
+            "lastSeenAt": {"stringValue": now_s},
+            "lastSyncAt": {"stringValue": str(settings.get("lastCloudSyncAt") or now_s)[:40]},
+            "lastSyncError": {"stringValue": ""},
+            "diagNote": {"stringValue": ""},
+        }
+        firestore_patch_doc(project_id, f"{USER_PRESENCE_COLLECTION}/{urllib.parse.quote(uid, safe='')}", tok, fields)
+        return True
+    except Exception:
+        return False
+
+
+def fetch_user_presence_list(db: dict, latest_build: str = "") -> dict:
+    """Fetches admin-only lightweight user presence records and computes summary metrics."""
+    settings = (db or {}).get("settings") or {}
+    cfg = settings.get("firebaseConfig") or {}
+    api_key = str(cfg.get("apiKey") or "").strip()
+    project_id = str(cfg.get("projectId") or "").strip()
+    uid = str(settings.get("firebaseUid") or "").strip()
+    refresh_token = str(settings.get("firebaseRefreshToken") or "").strip()
+    if not (api_key and project_id and uid and refresh_token):
+        return {"ok": False, "error": "الحساب السحابي غير متصل حالياً.", "users": [], "summary": {}}
+
+    try:
+        id_token = exchange_refresh_token(api_key, refresh_token, force=False)
+        raw_docs = firestore_list_docs(project_id, USER_PRESENCE_COLLECTION, id_token, page_size=100, max_pages=5)
+    except Exception as exc:
+        msg = str(exc or "")
+        if "403" in msg or "PERMISSION_DENIED" in msg.upper():
+            return {
+                "ok": False,
+                "needsRulesUpdate": True,
+                "error": "يلزم تحديث قواعد Firestore مرة واحدة للسماح للأدمن بقراءة user_presence.",
+                "users": [],
+                "summary": {},
+            }
+        return {"ok": False, "error": f"تعذر قراءة قائمة المستخدمين: {msg[:200]}", "users": [], "summary": {}}
+
+    cat_courses = [c for c in ((db or {}).get("catalog") or {}).get("courses") or [] if isinstance(c, dict) and c.get("id")]
+    cat_map = {str(c["id"]): c for c in cat_courses}
+
+    now_ts = time.time()
+    day_sec = 86400.0
+    week_sec = 7.0 * day_sec
+    latest_b = str(latest_build or "").strip()
+
+    users = []
+    course_counts = {}
+    build_counts = {}
+    active_today = 0
+    active_7d = 0
+    error_users = 0
+    zero_course_users = 0
+    outdated_users = 0
+
+    for doc in raw_docs:
+        if not isinstance(doc, dict):
+            continue
+        fields = doc.get("fields") if isinstance(doc.get("fields"), dict) else {}
+        rec_raw = {k: _decode_firestore_value(v) for k, v in fields.items()}
+        doc_name = str(doc.get("name") or "")
+        doc_uid = str(rec_raw.get("uid") or (doc_name.rsplit("/", 1)[-1] if "/" in doc_name else "")).strip()
+        if not doc_uid:
+            continue
+
+        raw_cids = rec_raw.get("enrolledCourseIds")
+        cids = [str(x).strip() for x in raw_cids if str(x).strip()] if isinstance(raw_cids, list) else []
+        raw_cnames = rec_raw.get("enrolledCourseNames")
+        if isinstance(raw_cnames, list) and len(raw_cnames) == len(cids) and raw_cnames:
+            cnames = [str(x).strip() or str(cat_map.get(cids[i], {}).get("name") or cids[i]) for i, x in enumerate(raw_cnames)]
+        else:
+            cnames = [str(cat_map.get(cid, {}).get("name") or cat_map.get(cid, {}).get("code") or cid) for cid in cids]
+
+        enrolled_count = int(rec_raw.get("enrolledCount") if isinstance(rec_raw.get("enrolledCount"), int) else len(cids))
+        if enrolled_count < len(cids):
+            enrolled_count = len(cids)
+
+        last_seen_at = str(rec_raw.get("lastSeenAt") or "").strip()
+        last_seen_ts = parse_iso_ts(last_seen_at)
+        app_build = str(rec_raw.get("appBuild") or "").strip()
+        device_type = str(rec_raw.get("deviceType") or "").strip()
+        last_sync_err = str(rec_raw.get("lastSyncError") or "").strip()
+
+        if last_seen_ts > 0 and (now_ts - last_seen_ts) <= day_sec:
+            active_today += 1
+        if last_seen_ts > 0 and (now_ts - last_seen_ts) <= week_sec:
+            active_7d += 1
+        if last_sync_err:
+            error_users += 1
+        if enrolled_count == 0:
+            zero_course_users += 1
+        if latest_b and device_type != "Desktop" and app_build and app_build != latest_b:
+            outdated_users += 1
+        if app_build:
+            build_counts[app_build] = build_counts.get(app_build, 0) + 1
+
+        for idx, cid in enumerate(cids):
+            if cid not in course_counts:
+                meta = cat_map.get(cid) or {}
+                course_counts[cid] = {
+                    "id": cid,
+                    "name": str(meta.get("name") or (cnames[idx] if idx < len(cnames) else cid)),
+                    "code": str(meta.get("code") or ""),
+                    "count": 0,
+                }
+            course_counts[cid]["count"] += 1
+
+        users.append({
+            "uid": doc_uid,
+            "displayName": str(rec_raw.get("displayName") or "").strip(),
+            "email": str(rec_raw.get("email") or "").strip(),
+            "appBuild": app_build,
+            "deviceType": device_type,
+            "catalogVersion": int(rec_raw.get("catalogVersion") or 0),
+            "enrolledCount": enrolled_count,
+            "enrolledCourseIds": cids,
+            "enrolledCourseNames": cnames,
+            "hasUniversityId": bool(rec_raw.get("hasUniversityId")),
+            "lastSeenAt": last_seen_at,
+            "lastSyncAt": str(rec_raw.get("lastSyncAt") or "").strip(),
+            "lastSyncError": last_sync_err,
+            "diagNote": str(rec_raw.get("diagNote") or "").strip(),
+        })
+
+    users.sort(key=lambda u: parse_iso_ts(u.get("lastSeenAt") or ""), reverse=True)
+    sorted_courses = sorted(course_counts.values(), key=lambda c: (-int(c["count"]), str(c["name"]).lower()))
+    return {
+        "ok": True,
+        "users": users,
+        "summary": {
+            "totalUsers": len(users),
+            "activeToday": active_today,
+            "active7Days": active_7d,
+            "errorUsers": error_users,
+            "zeroCourseUsers": zero_course_users,
+            "outdatedUsers": outdated_users,
+            "latestBuild": latest_b,
+            "courseCounts": sorted_courses,
+            "buildCounts": build_counts,
+        },
+        "fetchedAt": utc_now_iso(),
+    }
 
 
 _WA_FORBIDDEN_KEYS = frozenset(("__proto__", "constructor", "prototype"))
@@ -1278,6 +1527,12 @@ def perform_bidirectional_sync(db: dict, files_dir: Path) -> dict:
 
     # 5. Mirror small PC-uploaded attachments to Firestore subcollection for Mobile access
     files_uploaded = sync_small_local_files(project_id, uid, id_token, merged_db, files_dir)
+
+    # 6. Best-effort lightweight presence heartbeat for the Desktop admin account
+    try:
+        push_desktop_presence(merged_db, id_token=id_token)
+    except Exception:
+        pass
 
     with SYNC_STATE_LOCK:
         rotated = _CACHED_ID_TOKEN.get("rotatedRefreshToken", "")
