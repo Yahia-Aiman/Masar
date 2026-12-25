@@ -291,24 +291,36 @@ function clickCourseInTeams(targetCourseName) {
       || (txt.includes(targetClean) && txt.length <= targetClean.length + 18)
       || (targetClean.includes(txt) && txt.length >= 5 && txt.length >= targetClean.length * 0.45);
     if (directMatch || (tokMatches && txt.length <= 120)) {
+      const humanClick = (node) => {
+        if (!node) return;
+        node.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const r = node.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+        try { node.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+        try { node.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+        try { node.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+        try { node.focus({ preventScroll: true }); } catch {}
+        try { node.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+        try { node.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+        try { node.dispatchEvent(new MouseEvent('click', opts)); } catch { node.click(); }
+      };
       const treeItem = el.closest('[role="treeitem"]');
       if (treeItem && treeItem.getAttribute('aria-level') === '1') {
-        treeItem.scrollIntoView({ block: 'center', behavior: 'instant' });
         if (treeItem.getAttribute('aria-expanded') === 'true') {
           const gen = findGeneralChild(treeItem);
           if (gen) {
-            gen.scrollIntoView({ block: 'center', behavior: 'instant' });
-            gen.click();
+            humanClick(gen);
             return { clicked: true, openedChannel: true };
           }
           return { clicked: true, openedChannel: false, alreadyExpanded: true };
         }
-        treeItem.click();
+        humanClick(treeItem);
         return { clicked: true, openedChannel: false, wasCollapsed: true };
       }
       const clickable = el.closest('[data-tid*="team-card"], [role="treeitem"], [role="listitem"], [role="button"], button, a') || el;
-      clickable.scrollIntoView({ block: 'center', behavior: 'instant' });
-      clickable.click();
+      humanClick(clickable);
       return { clicked: true, openedChannel: true };
     }
   }
@@ -383,8 +395,22 @@ function clickChannelInTeam(targetCourseName, channelName) {
       if (it.getAttribute('aria-level') === '1') break;
       const txt = norm(it.textContent);
       if (txt === chan || txt.startsWith(chan)) {
-        it.scrollIntoView({ block: 'center', behavior: 'instant' });
-        it.click();
+        const humanClick = (node) => {
+          if (!node) return;
+          node.scrollIntoView({ block: 'center', behavior: 'instant' });
+          const r = node.getBoundingClientRect();
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+          try { node.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+          try { node.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+          try { node.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+          try { node.focus({ preventScroll: true }); } catch {}
+          try { node.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+          try { node.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+          try { node.dispatchEvent(new MouseEvent('click', opts)); } catch { node.click(); }
+        };
+        humanClick(it);
         return { clicked: true, channel: channelName };
       }
     }
@@ -433,6 +459,25 @@ function goBackToAllTeams() {
 }
 
 function ensurePostsStreamOpen(targetCourseName) {
+  const host = String(location.hostname || '').toLowerCase();
+  if (!/^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(host)) {
+    return { switchedToPosts: false, skippedNonTeams: true };
+  }
+  const humanClick = (node) => {
+    if (!node) return;
+    node.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const r = node.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    try { node.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+    try { node.focus({ preventScroll: true }); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('click', opts)); } catch { node.click(); }
+  };
   const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
   const target = norm(targetCourseName);
   let foundTeam = false;
@@ -440,17 +485,19 @@ function ensurePostsStreamOpen(targetCourseName) {
     const txt = norm(item.textContent);
     if (!foundTeam && (txt === target || txt.includes(target))) { foundTeam = true; continue; }
     if (foundTeam) {
-      if (txt === 'general' || txt === 'عامة' || item.getAttribute('aria-level') === '2') { item.click(); break; }
+      if (txt === 'general' || txt === 'عامة' || item.getAttribute('aria-level') === '2') { humanClick(item); break; }
       if (item.getAttribute('aria-level') === '1') break;
     }
   }
   let hasChannelTabs = false;
-  for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"], button, a')) {
-    const txt = norm(tabEl.textContent);
-    if (txt === 'posts' || txt === 'المنشورات' || txt === 'shared' || txt === 'files' || txt === 'المشتركة' || txt === 'الملفات') {
+  for (const tabEl of document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]')) {
+    const txt = norm(tabEl.textContent || tabEl.getAttribute('aria-label') || '');
+    if (txt === 'posts' || txt === 'المنشورات' || txt === 'shared' || txt === 'files' || txt === 'المشتركة' || txt === 'الملفات' || /^shared(?:\s|$)/.test(txt) || /^files(?:\s|$)/.test(txt)) {
       hasChannelTabs = true;
       if (txt === 'posts' || txt === 'المنشورات') {
-        if (tabEl.getAttribute('aria-selected') !== 'true') { tabEl.click(); return { switchedToPosts: true }; }
+        const rect = tabEl.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+        if (tabEl.getAttribute('aria-selected') !== 'true') { humanClick(tabEl); return { switchedToPosts: true }; }
       }
     }
   }
@@ -461,8 +508,7 @@ function ensurePostsStreamOpen(targetCourseName) {
       if (rect.width === 0 || rect.height === 0) continue;
       const t = norm(el.textContent);
       if (t === 'general' || t === 'عامة') {
-        el.scrollIntoView({ block: 'center', behavior: 'instant' });
-        el.click();
+        humanClick(el);
         return { switchedToPosts: true, clickedGeneralFallback: true };
       }
     }
@@ -471,63 +517,253 @@ function ensurePostsStreamOpen(targetCourseName) {
 }
 
 function ensurePostsTabSelectedOnly() {
+  const host = String(location.hostname || '').toLowerCase();
+  if (!/^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(host)) {
+    return { switchedToPosts: false, skippedNonTeams: true };
+  }
+  const humanClick = (node) => {
+    if (!node) return;
+    node.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const r = node.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    try { node.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+    try { node.focus({ preventScroll: true }); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('click', opts)); } catch { node.click(); }
+  };
   const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"], button, a')) {
-    const txt = norm(tabEl.textContent);
-    if (txt === 'posts' || txt === 'المنشورات') {
+  for (const tabEl of document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]')) {
+    const txt = norm(tabEl.textContent || tabEl.getAttribute('aria-label') || '');
+    if (txt === 'posts' || txt === 'المنشورات' || /^posts(?:\s|$)/.test(txt)) {
       const rect = tabEl.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) continue;
-      if (tabEl.getAttribute('aria-selected') !== 'true') { tabEl.click(); return { switchedToPosts: true }; }
+      if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+      if (tabEl.getAttribute('aria-selected') !== 'true') { humanClick(tabEl); return { switchedToPosts: true }; }
     }
   }
   return { switchedToPosts: false };
 }
 
 function bounceTeamsSharedTab() {
+  const host = String(location.hostname || '').toLowerCase();
+  if (!/^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(host)) {
+    return { bouncedToPosts: false, skippedNonTeams: true };
+  }
+  const humanClick = (node) => {
+    if (!node) return;
+    node.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const r = node.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    try { node.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+    try { node.focus({ preventScroll: true }); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('click', opts)); } catch { node.click(); }
+  };
   const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"]')) {
+  for (const tabEl of document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]')) {
     const txt = norm(tabEl.textContent || tabEl.getAttribute('aria-label') || '');
-    if (txt === 'posts' || txt === 'المنشورات' || /^posts\b/.test(txt)) {
+    if (txt === 'posts' || txt === 'المنشورات' || /^posts(?:\s|$)/.test(txt)) {
       const rect = tabEl.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) continue;
-      tabEl.click();
+      if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+      humanClick(tabEl);
       return { bouncedToPosts: true };
     }
   }
   return { bouncedToPosts: false };
 }
 
-function ensureSharedTabOpen(forceClick = false) {
+function isSharedTabSelectedOnly() {
+  const host = String(location.hostname || '').toLowerCase();
+  if (!/^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(host)) {
+    return { selected: false, skippedNonTeams: true };
+  }
   const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"], button, a')) {
-    const txt = norm(tabEl.textContent || tabEl.getAttribute('aria-label') || '');
-    if (txt === 'shared' || txt === 'files' || txt === 'المشتركة' || txt === 'الملفات' || /^shared\b/.test(txt) || /^files\b/.test(txt)) {
-      const rect = tabEl.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) continue;
-      const isSelected = tabEl.getAttribute('aria-selected') === 'true';
-      if (forceClick || !isSelected) {
-        tabEl.click();
-        return { switched: true };
-      }
-      return { switched: false, alreadyOpen: true };
+  const isSharedTabText = (raw) => {
+    const t = norm(raw);
+    if (!t || t.length > 36) return false;
+    if (/\b(shared with|share|copy link|my files|all files|recent files|options|menu|more|actions|dropdown|settings)\b/i.test(t)) return false;
+    return t === 'shared' || t === 'files' || t === 'المشتركة' || t === 'الملفات'
+      || /^shared(?:\s|$)/i.test(t) || /^files(?:\s|$)/i.test(t);
+  };
+  const tabs = document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]');
+  for (const el of tabs) {
+    if (el.getAttribute('aria-haspopup') === 'menu') continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+    if (!isSharedTabText(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '')) continue;
+    const parentTab = el.closest('[role="tab"]');
+    const isSelected = el.getAttribute('aria-selected') === 'true'
+      || el.getAttribute('aria-current') === 'page'
+      || Boolean(parentTab && parentTab.getAttribute('aria-selected') === 'true');
+    if (isSelected) return { selected: true, foundTab: true };
+  }
+  return { selected: false };
+}
+
+function ensureSharedTabOpen(forceClick = false) {
+  const host = String(location.hostname || '').toLowerCase();
+  if (!/^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(host)) {
+    return { switched: false, skippedNonTeams: true };
+  }
+  const humanClick = (el, avoidChevron = false) => {
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const rect = el.getBoundingClientRect();
+    const isRtl = (window.getComputedStyle && getComputedStyle(el).direction === 'rtl');
+    const offset = Math.min(26, Math.max(8, rect.width * 0.32));
+    const cx = avoidChevron
+      ? (isRtl ? (rect.right - offset) : (rect.left + offset))
+      : (rect.left + rect.width / 2);
+    const cy = rect.top + rect.height / 2;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    try { el.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+    try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+    try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+    try { el.focus({ preventScroll: true }); } catch {}
+    try { el.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+    try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+    try {
+      el.dispatchEvent(new MouseEvent('click', opts));
+    } catch {
+      try { el.click(); } catch {}
+    }
+  };
+  const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const isSharedTabText = (raw) => {
+    const t = norm(raw);
+    if (!t || t.length > 36) return false;
+    if (/\b(shared with|share|copy link|my files|all files|recent files|options|menu|more|actions|dropdown|settings)\b/i.test(t)) return false;
+    return t === 'shared' || t === 'files' || t === 'المشتركة' || t === 'الملفات'
+      || /^shared(?:\s|$)/i.test(t) || /^files(?:\s|$)/i.test(t);
+  };
+  const isPostsTabText = (raw) => {
+    const t = norm(raw);
+    return t === 'posts' || t === 'المنشورات' || /^posts(?:\s|$)/i.test(t);
+  };
+  const tablistHasPosts = (el) => {
+    const list = el && el.closest ? el.closest('[role="tablist"]') : null;
+    if (!list) return false;
+    return Array.from(list.querySelectorAll('[role="tab"], button, a')).some((t) => isPostsTabText(t.textContent || t.getAttribute('aria-label') || ''));
+  };
+
+  let foundTab = null;
+  let fromOverflowMenu = false;
+
+  // Pass 1: Channel [role="tab"] elements near top of viewport, preferring tablist that contains Posts
+  const pass1 = Array.from(document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]'));
+  const pass1Matches = pass1.filter((el) => {
+    if (el.getAttribute('aria-haspopup') === 'menu') return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || rect.top >= 260) return false;
+    return isSharedTabText(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '');
+  });
+  if (pass1Matches.length > 0) {
+    foundTab = pass1Matches.find((el) => tablistHasPosts(el)) || pass1Matches[0];
+  }
+
+  // Pass 2: Header button/link fallback (excluding chevron-only menu buttons)
+  if (!foundTab) {
+    const pass2 = Array.from(document.querySelectorAll('[data-tid*="channel-header"] button, [data-tid*="channel-header"] a, header [role="tablist"] button, [role="tablist"] button'));
+    const pass2Matches = pass2.filter((el) => {
+      if (el.getAttribute('aria-haspopup') === 'menu') return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0 || rect.top >= 260) return false;
+      return isSharedTabText(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '');
+    });
+    if (pass2Matches.length > 0) {
+      foundTab = pass2Matches.find((el) => tablistHasPosts(el)) || pass2Matches[0];
     }
   }
-  // Single-team sidebar (teams.cloud.microsoft): course may open on Home page/Classwork where Shared tab is hidden until General is clicked
+
+  // Pass 3: Already-open overflow menu item
+  if (!foundTab) {
+    const pass3 = Array.from(document.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] button'));
+    const pass3Match = pass3.find((el) => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return false;
+      return isSharedTabText(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '');
+    });
+    if (pass3Match) {
+      foundTab = pass3Match;
+      fromOverflowMenu = true;
+    }
+  }
+
+  if (foundTab) {
+    const parentTab = foundTab.closest('[role="tab"]');
+    const isSelected = !fromOverflowMenu && (
+      foundTab.getAttribute('aria-selected') === 'true'
+      || foundTab.getAttribute('aria-current') === 'page'
+      || Boolean(parentTab && parentTab.getAttribute('aria-selected') === 'true')
+    );
+    // NEVER click Shared when already selected — clicking again opens the "Shared v" dropdown menu!
+    if (isSelected) {
+      return { switched: false, alreadyOpen: true, selected: true, needsBounce: Boolean(forceClick), foundTab: true };
+    }
+    let target = foundTab;
+    if (!fromOverflowMenu) {
+      const innerCandidates = Array.from(foundTab.querySelectorAll('span, button')).filter((c) => {
+        if (c.getAttribute && c.getAttribute('aria-haspopup') === 'menu') return false;
+        if (c.closest && c.closest('[aria-haspopup="menu"]')) return false;
+        if (c.querySelector && c.querySelector('svg')) return false;
+        return isSharedTabText(c.textContent || '');
+      });
+      if (innerCandidates.length > 0) target = innerCandidates[innerCandidates.length - 1];
+    }
+    humanClick(target, !fromOverflowMenu);
+    const selectedAfter = foundTab.getAttribute('aria-selected') === 'true'
+      || foundTab.getAttribute('aria-current') === 'page'
+      || Boolean(parentTab && parentTab.getAttribute('aria-selected') === 'true');
+    return { switched: true, foundTab: true, selected: selectedAfter };
+  }
+
+  // Pass 4: Channel tablist overflow ("More" / "...") button
+  const tablists = Array.from(document.querySelectorAll('[role="tablist"]'));
+  for (const tl of tablists) {
+    const rect = tl.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+    const hasPosts = Array.from(tl.querySelectorAll('[role="tab"], button, a')).some((t) => isPostsTabText(t.textContent || t.getAttribute('aria-label') || ''));
+    if (!hasPosts) continue;
+    const moreBtn = Array.from(tl.querySelectorAll('button, [role="button"], [role="tab"]')).find((b) => {
+      const br = b.getBoundingClientRect();
+      if (br.width === 0 || br.height === 0 || br.top >= 260) return false;
+      const lbl = norm((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.textContent || ''));
+      const tid = String(b.getAttribute('data-tid') || '').toLowerCase();
+      return tid.includes('overflow') || /\bmore\b|المزيد|^\.\.\.$|^…$/i.test(lbl);
+    });
+    if (moreBtn) {
+      if (moreBtn.getAttribute('aria-expanded') === 'true') {
+        return { switched: false, openedOverflow: true, foundTab: false };
+      }
+      humanClick(moreBtn, false);
+      return { switched: false, openedOverflow: true, foundTab: false };
+    }
+  }
+
+  // Pass 5: Single-team sidebar (teams.cloud.microsoft): course may open on Home page/Classwork where Shared tab is hidden until General is clicked
   for (const el of document.querySelectorAll('[role="treeitem"], nav a, nav button, aside a, aside button, [data-tid*="channel-list"] [role="button"], [data-tid*="channel-list"] a')) {
     if (el.closest('[data-automationid*="breadcrumb" i], [role="row"], [role="tablist"], [role="main"]')) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) continue;
     const t = norm(el.textContent);
     if (t === 'general' || t === 'عامة') {
-      el.scrollIntoView({ block: 'center', behavior: 'instant' });
-      el.click();
-      return { switched: false, switchedToGeneral: true, alreadyOpen: false };
+      humanClick(el, false);
+      return { switched: false, switchedToGeneral: true, alreadyOpen: false, foundTab: false };
     }
   }
-  return { switched: false, alreadyOpen: false };
+  return { switched: false, alreadyOpen: false, foundTab: false };
 }
 
-async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFallback = false, otherCourseNames = []) {
+async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFallback = false, otherCourseNames = [], restOnly = false) {
   const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const safeDecode = (s) => { try { return decodeURIComponent(String(s || '')); } catch { return String(s || ''); } };
   const isSpHost = (h) => /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(String(h || ''));
@@ -1086,6 +1322,9 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
     } catch {}
   }
 
+  if (restOnly) {
+    return { skippedRestOnly: true, siteUrl: results.siteUrl, activeCourse: results.activeCourse, usedRest: false, files: [], folders: [] };
+  }
   if (courseFallback && results.activeCourse && !courseMatchesSp(courseFallback, results.activeCourse, '', true, Boolean(allowUnseenFallback))) {
     return { skippedMismatch: true, mismatchInfo: { siteUrl: results.siteUrl, webTitle: results.activeCourse, sitePath: '' }, siteUrl: results.siteUrl, activeCourse: results.activeCourse, usedRest: false, files: [], folders: [] };
   }

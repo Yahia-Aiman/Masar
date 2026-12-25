@@ -215,6 +215,25 @@ function buildSharePointDownloadUrl(rawUrl) {
   return u;
 }
 
+function isAllowedTeamsOrSpSenderUrl(u) {
+  try {
+    const p = new URL(String(u || '').trim());
+    if (p.protocol !== 'https:') return false;
+    const h = p.hostname.toLowerCase();
+    return (
+      h === 'teams.microsoft.com' || h.endsWith('.teams.microsoft.com')
+      || h === 'teams.cloud.microsoft' || h === 'onedrive.cloud.microsoft' || h === 'teams.live.com'
+      || h === 'sharepoint.com' || h.endsWith('.sharepoint.com')
+      || h === 'sharepoint-df.com' || h.endsWith('.sharepoint-df.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+const autoDeepSharedCooldown = new Map();
+let autoDeepSharedBusy = false;
+
 function isAllowedPdfFetchUrl(u) {
   try {
     const p = new URL(String(u || '').trim());
@@ -536,7 +555,7 @@ async function executePushSync(msg, sender) {
   if (incomingSourceType === 'teams') {
     const senderUrl = String((sender && sender.url) || '').toLowerCase();
     const fromInternal = !sender || !sender.tab;
-    const isAllowedTeamsSender = /^https:\/\/(?:[a-z0-9-]+\.)*(?:teams\.microsoft\.com|teams\.cloud\.microsoft|cloud\.microsoft|teams\.live\.com|sharepoint(?:-df)?\.com|assignments\.onenote\.com)(?:\/|$)/.test(senderUrl);
+    const isAllowedTeamsSender = /^https:\/\/(?:[a-z0-9-]+\.)*(?:teams\.microsoft\.com|teams\.cloud\.microsoft|onedrive\.cloud\.microsoft|teams\.live\.com|sharepoint(?:-df)?\.com|assignments\.onenote\.com)(?:\/|$)/.test(senderUrl);
     if (!fromInternal && !isAllowedTeamsSender) {
       return { ok: false, error: 'مصدر غير مصرح به لبيانات Teams.' };
     }
@@ -669,7 +688,8 @@ async function executePushSync(msg, sender) {
         if (enrichLeft <= 0 || totalPvB64 >= MAX_TOTAL_B64) break;
         if (!m || m.base64Data || !m.url) continue;
         const pv = await fetchAttachmentPreviewB64(m.url, m.name);
-        if (pv && (totalPvB64 + pv.base64Data.length) <= MAX_TOTAL_B64) {
+        if (pv && pv.circuitBroken) break;
+        if (pv && pv.base64Data && (totalPvB64 + pv.base64Data.length) <= MAX_TOTAL_B64) {
           m.base64Data = pv.base64Data;
           m.mimeType = pv.mimeType;
           totalPvB64 += pv.base64Data.length;
@@ -1211,16 +1231,29 @@ const SweepRunner = {
     }
   },
 
-  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = [], allowUnseenFallback = false, otherCourseNames = []) {
-    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || [], Boolean(allowUnseenFallback), Array.isArray(otherCourseNames) ? otherCourseNames : []] });
+  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = [], allowUnseenFallback = false, otherCourseNames = [], restOnly = false) {
+    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || [], Boolean(allowUnseenFallback), Array.isArray(otherCourseNames) ? otherCourseNames : [], Boolean(restOnly)] });
     const files = [], folders = new Set(), folderItemsMap = new Map(), discoveredFoldersMap = new Map();
+    const debugFrames = [];
     const seenFileKeys = new Set();
     let usedRest = false, hasClassMaterialsRest = false, activeCourse = courseFallback || '', channelUrl = '', siteUrl = '', sharePointFrameId = null;
     let circuitBroken = false, circuitStatus = 0, breadcrumbPath = [], rowSignature = '';
     let skippedMismatchInfo = null, skippedStaleCount = 0, staleOtherCourse = '';
     for (const fr of frameResults || []) {
       const r = fr && fr.result;
-      if (!r || r.skippedHidden) continue;
+      if (!r) continue;
+      let frameHost = '';
+      try { frameHost = new URL(String(r.channelUrl || r.siteUrl || '')).hostname; } catch {}
+      if (frameHost || r.usedRest || r.skippedHidden || r.skippedStale || r.skippedMismatch) {
+        const tag = (frameHost || 'frame')
+          + (r.usedRest ? ':REST' : '')
+          + (r.skippedHidden ? ':hidden' : '')
+          + (r.skippedStale ? ':stale' : '')
+          + (r.skippedMismatch ? ':mismatch' : '')
+          + ((r.files && r.files.length) ? (':' + r.files.length + 'f') : '');
+        if (!debugFrames.includes(tag) && debugFrames.length < 8) debugFrames.push(tag);
+      }
+      if (r.skippedHidden) continue;
       if (r.skippedStale) {
         skippedStaleCount++;
         if (r.staleOtherCourse && !staleOtherCourse) staleOtherCourse = r.staleOtherCourse;
@@ -1303,7 +1336,54 @@ const SweepRunner = {
       skippedMismatchInfo,
       skippedStaleCount,
       staleOtherCourse,
+      debugFrames,
     };
+  },
+
+  async openSharedTabReliably(tabId, { forceBounce = false } = {}) {
+    if (forceBounce && !TeamsSafetyBreaker.isTripped()) {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId }, func: bounceTeamsSharedTab });
+      } catch {}
+      await sleep(1100);
+    }
+    for (let tryIdx = 0; tryIdx < 6; tryIdx++) {
+      if (this.stopRequested || TeamsSafetyBreaker.isTripped()) return { opened: false, stopped: true };
+      const target = tryIdx < 3 ? { tabId } : { tabId, allFrames: true };
+      let res = [];
+      try {
+        res = await chrome.scripting.executeScript({ target, func: ensureSharedTabOpen, args: [false] });
+      } catch {}
+      const list = (res || []).map((r) => r && r.result).filter(Boolean);
+      if (list.some((r) => r.alreadyOpen && r.selected)) {
+        return { opened: true, alreadyOpen: true };
+      }
+      if (list.some((r) => r.switched)) {
+        // Read-only confirmation probe on the exact same target — never re-click Shared to confirm!
+        for (let poll = 0; poll < 3; poll++) {
+          await sleep(600);
+          if (this.stopRequested || TeamsSafetyBreaker.isTripped()) return { opened: false, stopped: true };
+          try {
+            const confirmRes = await chrome.scripting.executeScript({ target, func: isSharedTabSelectedOnly });
+            const confirmList = (confirmRes || []).map((r) => r && r.result).filter(Boolean);
+            if (confirmList.some((r) => r.selected)) {
+              return { opened: true, switched: true };
+            }
+          } catch {}
+        }
+        continue;
+      }
+      if (list.some((r) => r.switchedToGeneral)) {
+        await sleep(1600);
+        continue;
+      }
+      if (list.some((r) => r.openedOverflow)) {
+        await sleep(600);
+        continue;
+      }
+      await sleep(850);
+    }
+    return { opened: false };
   },
 
   async crawlSharedFolderTree(tabId, resolvedCourse, pathStack, currentFolders, progressLabel, basePct, skipSiteUrls, state) {
@@ -1439,27 +1519,18 @@ const SweepRunner = {
   async collectSharedForCourse(tabId, courseName, progressLabel, basePct, skipSiteUrls = []) {
     const knownAll = await this.getKnownCourseNames();
     const otherCourseNames = knownAll.filter((c) => !courseName || c.toLowerCase() !== courseName.toLowerCase());
-    let openRes = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
-    if ((openRes || []).some((r) => r && r.result && r.result.switchedToGeneral)) {
-      await sleep(1500);
-      await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
-    }
-    let base = { usedRest: false, circuitBroken: false, circuitStatus: 0, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', breadcrumbPath: [], rowSignature: '', files: [], folders: [], skippedMismatchInfo: null, skippedStaleCount: 0, staleOtherCourse: '' };
+    const openState = await this.openSharedTabReliably(tabId);
+    let base = { usedRest: false, circuitBroken: false, circuitStatus: 0, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', breadcrumbPath: [], rowSignature: '', files: [], folders: [], skippedMismatchInfo: null, skippedStaleCount: 0, staleOtherCourse: '', debugFrames: [] };
 
     for (let attempt = 0; attempt < 13; attempt++) {
       if (this.stopRequested || TeamsSafetyBreaker.isTripped()) break;
       await sleep(1000);
       if ((attempt === 2 || attempt === 6) && base.skippedStaleCount > 0 && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
-        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: bounceTeamsSharedTab });
-        await sleep(1300);
-        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
+        await this.openSharedTabReliably(tabId, { forceBounce: true });
         await sleep(1200);
-      } else if ((attempt === 3 || attempt === 6 || attempt === 9) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
-        const retryOpen = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
-        if ((retryOpen || []).some((r) => r && r.result && r.result.switchedToGeneral)) {
-          await sleep(1400);
-          await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
-        }
+      } else if ((attempt === 3 || attempt === 7) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
+        await this.openSharedTabReliably(tabId, { forceBounce: attempt === 7 });
+        await sleep(1000);
       }
       base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls, attempt >= 3, otherCourseNames);
       if (base.circuitBroken) break;
@@ -1557,12 +1628,13 @@ const SweepRunner = {
         };
       }
     }
+    const diagHint = ' [shared=' + (openState && openState.opened ? 'ok' : 'no') + (Array.isArray(base.debugFrames) && base.debugFrames.length ? ('; frames=' + base.debugFrames.join(',')) : '') + ']';
     const skipReason = (!allFiles.length && !allFolders.size)
       ? (base.staleOtherCourse
-        ? ('إطار Teams عالق على ملفات مادة أخرى («' + base.staleOtherCourse + '») — اضغط F5 لتحديث صفحة Teams داخل هذه المادة ثم أعد المحاولة')
+        ? ('إطار Teams عالق على ملفات مادة أخرى («' + base.staleOtherCourse + '») — اضغط F5 لتحديث صفحة Teams داخل هذه المادة ثم أعد المحاولة' + diagHint)
         : (base.skippedMismatchInfo
-          ? ('عدم تطابق اسم موقع SharePoint: ' + (base.skippedMismatchInfo.webTitle || base.skippedMismatchInfo.sitePath || base.skippedMismatchInfo.siteUrl))
-          : (base.skippedStaleCount ? 'إطار SharePoint قديم من مادة سابقة — اضغط F5 في Teams ثم أعد المحاولة' : 'لم يتم فتح تبويب Shared أو المجلد فارغ')))
+          ? ('عدم تطابق اسم موقع SharePoint: ' + (base.skippedMismatchInfo.webTitle || base.skippedMismatchInfo.sitePath || base.skippedMismatchInfo.siteUrl) + diagHint)
+          : (base.skippedStaleCount ? ('إطار SharePoint قديم من مادة سابقة — اضغط F5 في Teams ثم أعد المحاولة' + diagHint) : ('لم يتم فتح تبويب Shared أو المجلد فارغ' + diagHint))))
       : '';
     return {
       circuitBroken: false,
@@ -2158,10 +2230,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
       }
       const safeCfg = { ...cfg, hasAdminPasscode: Boolean(cfg.adminPasscode) };
-      const popupUrl = chrome.runtime.getURL('popup.html');
-      const isExtensionUi = Boolean(sender && typeof sender.url === 'string' && sender.url.startsWith(popupUrl));
       // SECURITY: Never expose syncToken or adminPasscode to web page content scripts!
-      if (!isExtensionUi || (sender && sender.tab)) {
+      if (!isAuthorizedPopupSender(sender)) {
         delete safeCfg.syncToken;
         delete safeCfg.adminPasscode;
       }
@@ -2271,6 +2341,136 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'MASAR_PUSH_SYNC') {
     executePushSync(msg, sender).then((res) => sendResponse(res));
     return true;
+  }
+
+  if (msg.type === 'MASAR_AUTO_DEEP_SHARED') {
+    const senderUrl = typeof (sender && sender.url) === 'string' ? sender.url : '';
+    const tabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
+    if (!sender || sender.id !== chrome.runtime.id || tabId == null || !isAllowedTeamsOrSpSenderUrl(senderUrl)) {
+      sendResponse({ ok: false, error: 'مصدر غير مصرح به.' });
+      return;
+    }
+    if (SweepRunner.state.running || autoDeepSharedBusy || TeamsSafetyBreaker.isTripped()) {
+      sendResponse({ ok: false, skipped: true });
+      return;
+    }
+    // Acquire lock synchronously BEFORE any await to eliminate TOCTOU races across frames!
+    autoDeepSharedBusy = true;
+    sendResponse({ ok: true, accepted: true });
+    void (async () => {
+      try {
+        await TeamsSafetyBreaker.hydrate();
+        if (SweepRunner.state.running || TeamsSafetyBreaker.isTripped()) return;
+        const cfg = await getConfig();
+        if (!cfg || !cfg.autoSync) return;
+        const st = await chrome.storage.local.get(['confirmedCourses', 'excludedCourses', 'catalogCourses']);
+        const excl = new Set((Array.isArray(st.excludedCourses) ? st.excludedCourses : []).map(normCourse).filter(Boolean));
+        const confirmed = (Array.isArray(st.confirmedCourses) ? st.confirmedCourses : []).filter((c) => !excl.has(normCourse(c)));
+        if (!confirmed.length) return;
+
+        let candidate = '';
+        try {
+          const hdrRes = await chrome.scripting.executeScript({ target: { tabId }, func: getVisibleTeamsChannelHeader });
+          candidate = (hdrRes && hdrRes[0] && hdrRes[0].result) || '';
+        } catch {}
+        let senderHost = '';
+        try { senderHost = new URL(senderUrl).hostname.toLowerCase(); } catch {}
+        const isTeamsSender = /^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(senderHost);
+        if (!candidate && isTeamsSender) candidate = String(msg.courseName || '').trim();
+        const candNorm = normCourse(candidate);
+        if (candNorm.length < 3) return;
+
+        const cStop = new Set(['fall', 'spring', 'summer', 'winter', '2024', '2025', '2026', '2027', '24', '25', '26', '27', 'anu', 'fcds', 'intro', 'introduction', 'to', 'and', 'of', 'the', 'in', 'for', 'level', 'course']);
+        const cToks = (s) => normCourse(s).split(' ').filter((t) => t.length >= 3 && !cStop.has(t));
+        const candToks = cToks(candidate);
+        const matchedCourse = confirmed.find((c) => {
+          const cn = normCourse(c);
+          if (!cn) return false;
+          if (cn === candNorm || cn.includes(candNorm) || candNorm.includes(cn)) return true;
+          const ct = cToks(c);
+          if (!ct.length || !candToks.length) return false;
+          const sharedToks = ct.filter((tk) => candToks.includes(tk)).length;
+          return (ct.length === 1 && sharedToks === 1) || sharedToks >= Math.min(2, ct.length);
+        }) || '';
+        if (!matchedCourse) return;
+
+        const cdKey = normCourse(matchedCourse);
+        try {
+          const sCooldown = await chrome.storage.session.get('masarAutoDeepCooldown');
+          if (sCooldown && sCooldown.masarAutoDeepCooldown && typeof sCooldown.masarAutoDeepCooldown === 'object') {
+            for (const [k, v] of Object.entries(sCooldown.masarAutoDeepCooldown)) {
+              if (!autoDeepSharedCooldown.has(k) && Number(v) > 0) autoDeepSharedCooldown.set(k, Number(v));
+            }
+          }
+        } catch {}
+        const lastAt = autoDeepSharedCooldown.get(cdKey) || 0;
+        if ((Date.now() - lastAt) < 5 * 60 * 1000) return;
+
+        const setCooldown = async (ts) => {
+          if (autoDeepSharedCooldown.size > 50) {
+            const oldestKey = autoDeepSharedCooldown.keys().next().value;
+            if (oldestKey !== undefined) autoDeepSharedCooldown.delete(oldestKey);
+          }
+          autoDeepSharedCooldown.set(cdKey, ts);
+          try {
+            await chrome.storage.session.set({ masarAutoDeepCooldown: Object.fromEntries(autoDeepSharedCooldown.entries()) });
+          } catch {}
+        };
+
+        await sleep(1500);
+        if (SweepRunner.state.running || TeamsSafetyBreaker.isTripped()) return;
+        const knownAll = Array.from(new Set([
+          ...confirmed,
+          ...(Array.isArray(st.catalogCourses) ? st.catalogCourses : []),
+          ...(Array.isArray(st.excludedCourses) ? st.excludedCourses : []),
+        ].map((x) => String(x || '').trim()).filter((x) => x.length >= 3)));
+        const otherCourseNames = knownAll.filter((c) => normCourse(c) !== cdKey);
+        // Passive auto-crawl MUST be REST-only (never scrape DOM or hijack scroll position!)
+        const scan = await SweepRunner.scanSharedAcrossFrames(tabId, matchedCourse, [], false, otherCourseNames, true);
+        if (scan.circuitBroken || TeamsSafetyBreaker.isTripped()) return;
+        if (!scan.usedRest || (!scan.files.length && !scan.discoveredFolders.length)) {
+          // Record a 60s backoff so empty/DOM-only/stale tabs don't re-scan every pathname tweak
+          await setCooldown(Date.now() - 4 * 60 * 1000);
+          return;
+        }
+        await setCooldown(Date.now());
+
+        let added = 0;
+        if (!scan.files.length && scan.discoveredFolders.length > 0) {
+          const res = await executePushSync({
+            type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: matchedCourse, activeCourse: matchedCourse,
+            sourceTabId: tabId, sharePointFrameId: scan.sharePointFrameId,
+            channelUrl: scan.channelUrl || '', confirmedCoursesOnly: true, courses: [matchedCourse],
+            items: [], sharedFiles: [], sharedFolders: scan.discoveredFolders.slice(0, 300), force: false,
+          });
+          if (res && res.ok) added += Number(res.addedCount || 0);
+        } else {
+          for (let off = 0; off < scan.files.length; off += 40) {
+            const chunk = scan.files.slice(off, off + 40);
+            const res = await executePushSync({
+              type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: matchedCourse, activeCourse: matchedCourse,
+              sourceTabId: tabId, sharePointFrameId: scan.sharePointFrameId,
+              channelUrl: scan.channelUrl || '', confirmedCoursesOnly: true, courses: [matchedCourse],
+              items: [], sharedFiles: chunk, sharedFolders: off === 0 ? scan.discoveredFolders.slice(0, 300) : [], force: false,
+            });
+            if (res && res.ok) added += Number(res.addedCount || 0);
+          }
+        }
+        if (added > 0) {
+          badgeCount += added;
+          updateBadge(String(badgeCount), '#197a5a');
+        }
+        await appendSyncLog({
+          kind: 'auto_shared',
+          title: 'مسح عميق تلقائي: ' + matchedCourse.slice(0, 40),
+          detail: scan.files.length + ' ملف' + (scan.discoveredFolders.length ? (' · ' + scan.discoveredFolders.length + ' مجلد') : '') + (added ? (' · جديد ' + added) : ''),
+        });
+      } catch {}
+      finally {
+        autoDeepSharedBusy = false;
+      }
+    })();
+    return;
   }
 
   if (msg.type === 'MASAR_PUBLISH_CATALOG') {

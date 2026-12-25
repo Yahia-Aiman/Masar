@@ -33,7 +33,7 @@ def build_extension_files(app_url: str, sync_token: str, allowed_groups: list) -
     manifest = {
         "manifest_version": 3,
         "name": "Masar Auto-Sync — Microsoft Teams & WhatsApp Web",
-        "version": "4.5.1",
+        "version": "4.5.2",
         "description": "Resilient background sync for Microsoft Teams multi-channel courses, Assignments, Calendar, Shared PDFs, WhatsApp Web & chunked diff-publish to Masar Central Catalog.",
         "permissions": ["storage", "activeTab", "scripting", "tabs", "contextMenus", "sidePanel", "notifications"],
         "host_permissions": list(dict.fromkeys([
@@ -336,6 +336,25 @@ function buildSharePointDownloadUrl(rawUrl) {
   }
   return u;
 }
+
+function isAllowedTeamsOrSpSenderUrl(u) {
+  try {
+    const p = new URL(String(u || '').trim());
+    if (p.protocol !== 'https:') return false;
+    const h = p.hostname.toLowerCase();
+    return (
+      h === 'teams.microsoft.com' || h.endsWith('.teams.microsoft.com')
+      || h === 'teams.cloud.microsoft' || h === 'onedrive.cloud.microsoft' || h === 'teams.live.com'
+      || h === 'sharepoint.com' || h.endsWith('.sharepoint.com')
+      || h === 'sharepoint-df.com' || h.endsWith('.sharepoint-df.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+const autoDeepSharedCooldown = new Map();
+let autoDeepSharedBusy = false;
 
 function isAllowedPdfFetchUrl(u) {
   try {
@@ -658,7 +677,7 @@ async function executePushSync(msg, sender) {
   if (incomingSourceType === 'teams') {
     const senderUrl = String((sender && sender.url) || '').toLowerCase();
     const fromInternal = !sender || !sender.tab;
-    const isAllowedTeamsSender = /^https:\/\/(?:[a-z0-9-]+\.)*(?:teams\.microsoft\.com|teams\.cloud\.microsoft|cloud\.microsoft|teams\.live\.com|sharepoint(?:-df)?\.com|assignments\.onenote\.com)(?:\/|$)/.test(senderUrl);
+    const isAllowedTeamsSender = /^https:\/\/(?:[a-z0-9-]+\.)*(?:teams\.microsoft\.com|teams\.cloud\.microsoft|onedrive\.cloud\.microsoft|teams\.live\.com|sharepoint(?:-df)?\.com|assignments\.onenote\.com)(?:\/|$)/.test(senderUrl);
     if (!fromInternal && !isAllowedTeamsSender) {
       return { ok: false, error: 'مصدر غير مصرح به لبيانات Teams.' };
     }
@@ -791,7 +810,8 @@ async function executePushSync(msg, sender) {
         if (enrichLeft <= 0 || totalPvB64 >= MAX_TOTAL_B64) break;
         if (!m || m.base64Data || !m.url) continue;
         const pv = await fetchAttachmentPreviewB64(m.url, m.name);
-        if (pv && (totalPvB64 + pv.base64Data.length) <= MAX_TOTAL_B64) {
+        if (pv && pv.circuitBroken) break;
+        if (pv && pv.base64Data && (totalPvB64 + pv.base64Data.length) <= MAX_TOTAL_B64) {
           m.base64Data = pv.base64Data;
           m.mimeType = pv.mimeType;
           totalPvB64 += pv.base64Data.length;
@@ -1333,16 +1353,29 @@ const SweepRunner = {
     }
   },
 
-  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = [], allowUnseenFallback = false, otherCourseNames = []) {
-    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || [], Boolean(allowUnseenFallback), Array.isArray(otherCourseNames) ? otherCourseNames : []] });
+  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = [], allowUnseenFallback = false, otherCourseNames = [], restOnly = false) {
+    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || [], Boolean(allowUnseenFallback), Array.isArray(otherCourseNames) ? otherCourseNames : [], Boolean(restOnly)] });
     const files = [], folders = new Set(), folderItemsMap = new Map(), discoveredFoldersMap = new Map();
+    const debugFrames = [];
     const seenFileKeys = new Set();
     let usedRest = false, hasClassMaterialsRest = false, activeCourse = courseFallback || '', channelUrl = '', siteUrl = '', sharePointFrameId = null;
     let circuitBroken = false, circuitStatus = 0, breadcrumbPath = [], rowSignature = '';
     let skippedMismatchInfo = null, skippedStaleCount = 0, staleOtherCourse = '';
     for (const fr of frameResults || []) {
       const r = fr && fr.result;
-      if (!r || r.skippedHidden) continue;
+      if (!r) continue;
+      let frameHost = '';
+      try { frameHost = new URL(String(r.channelUrl || r.siteUrl || '')).hostname; } catch {}
+      if (frameHost || r.usedRest || r.skippedHidden || r.skippedStale || r.skippedMismatch) {
+        const tag = (frameHost || 'frame')
+          + (r.usedRest ? ':REST' : '')
+          + (r.skippedHidden ? ':hidden' : '')
+          + (r.skippedStale ? ':stale' : '')
+          + (r.skippedMismatch ? ':mismatch' : '')
+          + ((r.files && r.files.length) ? (':' + r.files.length + 'f') : '');
+        if (!debugFrames.includes(tag) && debugFrames.length < 8) debugFrames.push(tag);
+      }
+      if (r.skippedHidden) continue;
       if (r.skippedStale) {
         skippedStaleCount++;
         if (r.staleOtherCourse && !staleOtherCourse) staleOtherCourse = r.staleOtherCourse;
@@ -1425,7 +1458,54 @@ const SweepRunner = {
       skippedMismatchInfo,
       skippedStaleCount,
       staleOtherCourse,
+      debugFrames,
     };
+  },
+
+  async openSharedTabReliably(tabId, { forceBounce = false } = {}) {
+    if (forceBounce && !TeamsSafetyBreaker.isTripped()) {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId }, func: bounceTeamsSharedTab });
+      } catch {}
+      await sleep(1100);
+    }
+    for (let tryIdx = 0; tryIdx < 6; tryIdx++) {
+      if (this.stopRequested || TeamsSafetyBreaker.isTripped()) return { opened: false, stopped: true };
+      const target = tryIdx < 3 ? { tabId } : { tabId, allFrames: true };
+      let res = [];
+      try {
+        res = await chrome.scripting.executeScript({ target, func: ensureSharedTabOpen, args: [false] });
+      } catch {}
+      const list = (res || []).map((r) => r && r.result).filter(Boolean);
+      if (list.some((r) => r.alreadyOpen && r.selected)) {
+        return { opened: true, alreadyOpen: true };
+      }
+      if (list.some((r) => r.switched)) {
+        // Read-only confirmation probe on the exact same target — never re-click Shared to confirm!
+        for (let poll = 0; poll < 3; poll++) {
+          await sleep(600);
+          if (this.stopRequested || TeamsSafetyBreaker.isTripped()) return { opened: false, stopped: true };
+          try {
+            const confirmRes = await chrome.scripting.executeScript({ target, func: isSharedTabSelectedOnly });
+            const confirmList = (confirmRes || []).map((r) => r && r.result).filter(Boolean);
+            if (confirmList.some((r) => r.selected)) {
+              return { opened: true, switched: true };
+            }
+          } catch {}
+        }
+        continue;
+      }
+      if (list.some((r) => r.switchedToGeneral)) {
+        await sleep(1600);
+        continue;
+      }
+      if (list.some((r) => r.openedOverflow)) {
+        await sleep(600);
+        continue;
+      }
+      await sleep(850);
+    }
+    return { opened: false };
   },
 
   async crawlSharedFolderTree(tabId, resolvedCourse, pathStack, currentFolders, progressLabel, basePct, skipSiteUrls, state) {
@@ -1561,27 +1641,18 @@ const SweepRunner = {
   async collectSharedForCourse(tabId, courseName, progressLabel, basePct, skipSiteUrls = []) {
     const knownAll = await this.getKnownCourseNames();
     const otherCourseNames = knownAll.filter((c) => !courseName || c.toLowerCase() !== courseName.toLowerCase());
-    let openRes = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
-    if ((openRes || []).some((r) => r && r.result && r.result.switchedToGeneral)) {
-      await sleep(1500);
-      await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
-    }
-    let base = { usedRest: false, circuitBroken: false, circuitStatus: 0, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', breadcrumbPath: [], rowSignature: '', files: [], folders: [], skippedMismatchInfo: null, skippedStaleCount: 0, staleOtherCourse: '' };
+    const openState = await this.openSharedTabReliably(tabId);
+    let base = { usedRest: false, circuitBroken: false, circuitStatus: 0, siteUrl: '', sharePointFrameId: null, activeCourse: courseName || '', channelUrl: '', breadcrumbPath: [], rowSignature: '', files: [], folders: [], skippedMismatchInfo: null, skippedStaleCount: 0, staleOtherCourse: '', debugFrames: [] };
 
     for (let attempt = 0; attempt < 13; attempt++) {
       if (this.stopRequested || TeamsSafetyBreaker.isTripped()) break;
       await sleep(1000);
       if ((attempt === 2 || attempt === 6) && base.skippedStaleCount > 0 && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
-        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: bounceTeamsSharedTab });
-        await sleep(1300);
-        await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
+        await this.openSharedTabReliably(tabId, { forceBounce: true });
         await sleep(1200);
-      } else if ((attempt === 3 || attempt === 6 || attempt === 9) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
-        const retryOpen = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [true] });
-        if ((retryOpen || []).some((r) => r && r.result && r.result.switchedToGeneral)) {
-          await sleep(1400);
-          await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: ensureSharedTabOpen, args: [false] });
-        }
+      } else if ((attempt === 3 || attempt === 7) && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
+        await this.openSharedTabReliably(tabId, { forceBounce: attempt === 7 });
+        await sleep(1000);
       }
       base = await this.scanSharedAcrossFrames(tabId, courseName, skipSiteUrls, attempt >= 3, otherCourseNames);
       if (base.circuitBroken) break;
@@ -1679,12 +1750,13 @@ const SweepRunner = {
         };
       }
     }
+    const diagHint = ' [shared=' + (openState && openState.opened ? 'ok' : 'no') + (Array.isArray(base.debugFrames) && base.debugFrames.length ? ('; frames=' + base.debugFrames.join(',')) : '') + ']';
     const skipReason = (!allFiles.length && !allFolders.size)
       ? (base.staleOtherCourse
-        ? ('إطار Teams عالق على ملفات مادة أخرى («' + base.staleOtherCourse + '») — اضغط F5 لتحديث صفحة Teams داخل هذه المادة ثم أعد المحاولة')
+        ? ('إطار Teams عالق على ملفات مادة أخرى («' + base.staleOtherCourse + '») — اضغط F5 لتحديث صفحة Teams داخل هذه المادة ثم أعد المحاولة' + diagHint)
         : (base.skippedMismatchInfo
-          ? ('عدم تطابق اسم موقع SharePoint: ' + (base.skippedMismatchInfo.webTitle || base.skippedMismatchInfo.sitePath || base.skippedMismatchInfo.siteUrl))
-          : (base.skippedStaleCount ? 'إطار SharePoint قديم من مادة سابقة — اضغط F5 في Teams ثم أعد المحاولة' : 'لم يتم فتح تبويب Shared أو المجلد فارغ')))
+          ? ('عدم تطابق اسم موقع SharePoint: ' + (base.skippedMismatchInfo.webTitle || base.skippedMismatchInfo.sitePath || base.skippedMismatchInfo.siteUrl) + diagHint)
+          : (base.skippedStaleCount ? ('إطار SharePoint قديم من مادة سابقة — اضغط F5 في Teams ثم أعد المحاولة' + diagHint) : ('لم يتم فتح تبويب Shared أو المجلد فارغ' + diagHint))))
       : '';
     return {
       circuitBroken: false,
@@ -2280,10 +2352,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
       }
       const safeCfg = { ...cfg, hasAdminPasscode: Boolean(cfg.adminPasscode) };
-      const popupUrl = chrome.runtime.getURL('popup.html');
-      const isExtensionUi = Boolean(sender && typeof sender.url === 'string' && sender.url.startsWith(popupUrl));
       // SECURITY: Never expose syncToken or adminPasscode to web page content scripts!
-      if (!isExtensionUi || (sender && sender.tab)) {
+      if (!isAuthorizedPopupSender(sender)) {
         delete safeCfg.syncToken;
         delete safeCfg.adminPasscode;
       }
@@ -2393,6 +2463,136 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'MASAR_PUSH_SYNC') {
     executePushSync(msg, sender).then((res) => sendResponse(res));
     return true;
+  }
+
+  if (msg.type === 'MASAR_AUTO_DEEP_SHARED') {
+    const senderUrl = typeof (sender && sender.url) === 'string' ? sender.url : '';
+    const tabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
+    if (!sender || sender.id !== chrome.runtime.id || tabId == null || !isAllowedTeamsOrSpSenderUrl(senderUrl)) {
+      sendResponse({ ok: false, error: 'مصدر غير مصرح به.' });
+      return;
+    }
+    if (SweepRunner.state.running || autoDeepSharedBusy || TeamsSafetyBreaker.isTripped()) {
+      sendResponse({ ok: false, skipped: true });
+      return;
+    }
+    // Acquire lock synchronously BEFORE any await to eliminate TOCTOU races across frames!
+    autoDeepSharedBusy = true;
+    sendResponse({ ok: true, accepted: true });
+    void (async () => {
+      try {
+        await TeamsSafetyBreaker.hydrate();
+        if (SweepRunner.state.running || TeamsSafetyBreaker.isTripped()) return;
+        const cfg = await getConfig();
+        if (!cfg || !cfg.autoSync) return;
+        const st = await chrome.storage.local.get(['confirmedCourses', 'excludedCourses', 'catalogCourses']);
+        const excl = new Set((Array.isArray(st.excludedCourses) ? st.excludedCourses : []).map(normCourse).filter(Boolean));
+        const confirmed = (Array.isArray(st.confirmedCourses) ? st.confirmedCourses : []).filter((c) => !excl.has(normCourse(c)));
+        if (!confirmed.length) return;
+
+        let candidate = '';
+        try {
+          const hdrRes = await chrome.scripting.executeScript({ target: { tabId }, func: getVisibleTeamsChannelHeader });
+          candidate = (hdrRes && hdrRes[0] && hdrRes[0].result) || '';
+        } catch {}
+        let senderHost = '';
+        try { senderHost = new URL(senderUrl).hostname.toLowerCase(); } catch {}
+        const isTeamsSender = /^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(senderHost);
+        if (!candidate && isTeamsSender) candidate = String(msg.courseName || '').trim();
+        const candNorm = normCourse(candidate);
+        if (candNorm.length < 3) return;
+
+        const cStop = new Set(['fall', 'spring', 'summer', 'winter', '2024', '2025', '2026', '2027', '24', '25', '26', '27', 'anu', 'fcds', 'intro', 'introduction', 'to', 'and', 'of', 'the', 'in', 'for', 'level', 'course']);
+        const cToks = (s) => normCourse(s).split(' ').filter((t) => t.length >= 3 && !cStop.has(t));
+        const candToks = cToks(candidate);
+        const matchedCourse = confirmed.find((c) => {
+          const cn = normCourse(c);
+          if (!cn) return false;
+          if (cn === candNorm || cn.includes(candNorm) || candNorm.includes(cn)) return true;
+          const ct = cToks(c);
+          if (!ct.length || !candToks.length) return false;
+          const sharedToks = ct.filter((tk) => candToks.includes(tk)).length;
+          return (ct.length === 1 && sharedToks === 1) || sharedToks >= Math.min(2, ct.length);
+        }) || '';
+        if (!matchedCourse) return;
+
+        const cdKey = normCourse(matchedCourse);
+        try {
+          const sCooldown = await chrome.storage.session.get('masarAutoDeepCooldown');
+          if (sCooldown && sCooldown.masarAutoDeepCooldown && typeof sCooldown.masarAutoDeepCooldown === 'object') {
+            for (const [k, v] of Object.entries(sCooldown.masarAutoDeepCooldown)) {
+              if (!autoDeepSharedCooldown.has(k) && Number(v) > 0) autoDeepSharedCooldown.set(k, Number(v));
+            }
+          }
+        } catch {}
+        const lastAt = autoDeepSharedCooldown.get(cdKey) || 0;
+        if ((Date.now() - lastAt) < 5 * 60 * 1000) return;
+
+        const setCooldown = async (ts) => {
+          if (autoDeepSharedCooldown.size > 50) {
+            const oldestKey = autoDeepSharedCooldown.keys().next().value;
+            if (oldestKey !== undefined) autoDeepSharedCooldown.delete(oldestKey);
+          }
+          autoDeepSharedCooldown.set(cdKey, ts);
+          try {
+            await chrome.storage.session.set({ masarAutoDeepCooldown: Object.fromEntries(autoDeepSharedCooldown.entries()) });
+          } catch {}
+        };
+
+        await sleep(1500);
+        if (SweepRunner.state.running || TeamsSafetyBreaker.isTripped()) return;
+        const knownAll = Array.from(new Set([
+          ...confirmed,
+          ...(Array.isArray(st.catalogCourses) ? st.catalogCourses : []),
+          ...(Array.isArray(st.excludedCourses) ? st.excludedCourses : []),
+        ].map((x) => String(x || '').trim()).filter((x) => x.length >= 3)));
+        const otherCourseNames = knownAll.filter((c) => normCourse(c) !== cdKey);
+        // Passive auto-crawl MUST be REST-only (never scrape DOM or hijack scroll position!)
+        const scan = await SweepRunner.scanSharedAcrossFrames(tabId, matchedCourse, [], false, otherCourseNames, true);
+        if (scan.circuitBroken || TeamsSafetyBreaker.isTripped()) return;
+        if (!scan.usedRest || (!scan.files.length && !scan.discoveredFolders.length)) {
+          // Record a 60s backoff so empty/DOM-only/stale tabs don't re-scan every pathname tweak
+          await setCooldown(Date.now() - 4 * 60 * 1000);
+          return;
+        }
+        await setCooldown(Date.now());
+
+        let added = 0;
+        if (!scan.files.length && scan.discoveredFolders.length > 0) {
+          const res = await executePushSync({
+            type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: matchedCourse, activeCourse: matchedCourse,
+            sourceTabId: tabId, sharePointFrameId: scan.sharePointFrameId,
+            channelUrl: scan.channelUrl || '', confirmedCoursesOnly: true, courses: [matchedCourse],
+            items: [], sharedFiles: [], sharedFolders: scan.discoveredFolders.slice(0, 300), force: false,
+          });
+          if (res && res.ok) added += Number(res.addedCount || 0);
+        } else {
+          for (let off = 0; off < scan.files.length; off += 40) {
+            const chunk = scan.files.slice(off, off + 40);
+            const res = await executePushSync({
+              type: 'MASAR_PUSH_SYNC', sourceType: 'teams', sourceName: matchedCourse, activeCourse: matchedCourse,
+              sourceTabId: tabId, sharePointFrameId: scan.sharePointFrameId,
+              channelUrl: scan.channelUrl || '', confirmedCoursesOnly: true, courses: [matchedCourse],
+              items: [], sharedFiles: chunk, sharedFolders: off === 0 ? scan.discoveredFolders.slice(0, 300) : [], force: false,
+            });
+            if (res && res.ok) added += Number(res.addedCount || 0);
+          }
+        }
+        if (added > 0) {
+          badgeCount += added;
+          updateBadge(String(badgeCount), '#197a5a');
+        }
+        await appendSyncLog({
+          kind: 'auto_shared',
+          title: 'مسح عميق تلقائي: ' + matchedCourse.slice(0, 40),
+          detail: scan.files.length + ' ملف' + (scan.discoveredFolders.length ? (' · ' + scan.discoveredFolders.length + ' مجلد') : '') + (added ? (' · جديد ' + added) : ''),
+        });
+      } catch {}
+      finally {
+        autoDeepSharedBusy = false;
+      }
+    })();
+    return;
   }
 
   if (msg.type === 'MASAR_PUBLISH_CATALOG') {
@@ -2659,7 +2859,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         </svg>
       </div>
       <div>
-        <h1>مسار — المزامنة v4.5.1</h1>
+        <h1>مسار — المزامنة v4.5.2</h1>
         <small>Teams Multi-Channel · PDF · WhatsApp</small>
       </div>
     </div>
@@ -4106,6 +4306,8 @@ let autoTimer = null;
 let autoFirstQueuedAt = 0;
 let lastTrackedHref = location.href;
 let lastTrackedCourse = '';
+let lastAutoDeepKey = '';
+let lastAutoDeepAt = 0;
 
 function safeSendExtMsg(payload, cb) {
   try {
@@ -4115,6 +4317,24 @@ function safeSendExtMsg(payload, cb) {
       if (typeof cb === 'function') cb(resp);
     });
   } catch {}
+}
+
+function isCurrentlyViewingShared() {
+  const host = String(location.hostname || '').toLowerCase();
+  const isSpSharedHost = /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(host)
+    || host === 'onedrive.cloud.microsoft'
+    || host === 'onedrive.live.com';
+  if (isSpSharedHost) {
+    return window.innerWidth > 0 && window.innerHeight > 0;
+  }
+  const tabs = document.querySelectorAll('[role="tablist"] [role="tab"][aria-selected="true"], [data-tid*="channel-tab"][aria-selected="true"], [role="tab"][aria-selected="true"]');
+  for (const t of tabs) {
+    const rect = t.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+    const lbl = String(t.textContent || t.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    if (/^shared(?:\s|$)|^files(?:\s|$)|^(?:المشتركة|الملفات)$/i.test(lbl)) return true;
+  }
+  return false;
 }
 
 function runTeamsAutoSyncNow() {
@@ -4139,6 +4359,14 @@ function runTeamsAutoSyncNow() {
       const cl = String(c || '').replace(/\s+/g, ' ').trim().toLowerCase();
       return cl && !excluded.has(cl) && activeLower && (activeLower.includes(cl) || cl.includes(activeLower));
     }) || '';
+    if (isCurrentlyViewingShared()) {
+      const deepKey = (matchedCourse || result.activeCourse || location.hostname) + '|' + location.pathname;
+      if (deepKey !== lastAutoDeepKey || (Date.now() - lastAutoDeepAt) > 120000) {
+        lastAutoDeepKey = deepKey;
+        lastAutoDeepAt = Date.now();
+        safeSendExtMsg({ type: 'MASAR_AUTO_DEEP_SHARED', courseName: matchedCourse || result.activeCourse || '' });
+      }
+    }
     const structured = [...capturedNetItems.assignments, ...capturedNetItems.calendar];
     if (!matchedCourse) {
       if (!structured.length) return;
@@ -5493,24 +5721,36 @@ function clickCourseInTeams(targetCourseName) {
       || (txt.includes(targetClean) && txt.length <= targetClean.length + 18)
       || (targetClean.includes(txt) && txt.length >= 5 && txt.length >= targetClean.length * 0.45);
     if (directMatch || (tokMatches && txt.length <= 120)) {
+      const humanClick = (node) => {
+        if (!node) return;
+        node.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const r = node.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+        try { node.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+        try { node.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+        try { node.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+        try { node.focus({ preventScroll: true }); } catch {}
+        try { node.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+        try { node.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+        try { node.dispatchEvent(new MouseEvent('click', opts)); } catch { node.click(); }
+      };
       const treeItem = el.closest('[role="treeitem"]');
       if (treeItem && treeItem.getAttribute('aria-level') === '1') {
-        treeItem.scrollIntoView({ block: 'center', behavior: 'instant' });
         if (treeItem.getAttribute('aria-expanded') === 'true') {
           const gen = findGeneralChild(treeItem);
           if (gen) {
-            gen.scrollIntoView({ block: 'center', behavior: 'instant' });
-            gen.click();
+            humanClick(gen);
             return { clicked: true, openedChannel: true };
           }
           return { clicked: true, openedChannel: false, alreadyExpanded: true };
         }
-        treeItem.click();
+        humanClick(treeItem);
         return { clicked: true, openedChannel: false, wasCollapsed: true };
       }
       const clickable = el.closest('[data-tid*="team-card"], [role="treeitem"], [role="listitem"], [role="button"], button, a') || el;
-      clickable.scrollIntoView({ block: 'center', behavior: 'instant' });
-      clickable.click();
+      humanClick(clickable);
       return { clicked: true, openedChannel: true };
     }
   }
@@ -5585,8 +5825,22 @@ function clickChannelInTeam(targetCourseName, channelName) {
       if (it.getAttribute('aria-level') === '1') break;
       const txt = norm(it.textContent);
       if (txt === chan || txt.startsWith(chan)) {
-        it.scrollIntoView({ block: 'center', behavior: 'instant' });
-        it.click();
+        const humanClick = (node) => {
+          if (!node) return;
+          node.scrollIntoView({ block: 'center', behavior: 'instant' });
+          const r = node.getBoundingClientRect();
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+          try { node.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+          try { node.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+          try { node.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+          try { node.focus({ preventScroll: true }); } catch {}
+          try { node.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+          try { node.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+          try { node.dispatchEvent(new MouseEvent('click', opts)); } catch { node.click(); }
+        };
+        humanClick(it);
         return { clicked: true, channel: channelName };
       }
     }
@@ -5635,6 +5889,25 @@ function goBackToAllTeams() {
 }
 
 function ensurePostsStreamOpen(targetCourseName) {
+  const host = String(location.hostname || '').toLowerCase();
+  if (!/^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(host)) {
+    return { switchedToPosts: false, skippedNonTeams: true };
+  }
+  const humanClick = (node) => {
+    if (!node) return;
+    node.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const r = node.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    try { node.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+    try { node.focus({ preventScroll: true }); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('click', opts)); } catch { node.click(); }
+  };
   const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
   const target = norm(targetCourseName);
   let foundTeam = false;
@@ -5642,17 +5915,19 @@ function ensurePostsStreamOpen(targetCourseName) {
     const txt = norm(item.textContent);
     if (!foundTeam && (txt === target || txt.includes(target))) { foundTeam = true; continue; }
     if (foundTeam) {
-      if (txt === 'general' || txt === 'عامة' || item.getAttribute('aria-level') === '2') { item.click(); break; }
+      if (txt === 'general' || txt === 'عامة' || item.getAttribute('aria-level') === '2') { humanClick(item); break; }
       if (item.getAttribute('aria-level') === '1') break;
     }
   }
   let hasChannelTabs = false;
-  for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"], button, a')) {
-    const txt = norm(tabEl.textContent);
-    if (txt === 'posts' || txt === 'المنشورات' || txt === 'shared' || txt === 'files' || txt === 'المشتركة' || txt === 'الملفات') {
+  for (const tabEl of document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]')) {
+    const txt = norm(tabEl.textContent || tabEl.getAttribute('aria-label') || '');
+    if (txt === 'posts' || txt === 'المنشورات' || txt === 'shared' || txt === 'files' || txt === 'المشتركة' || txt === 'الملفات' || /^shared(?:\s|$)/.test(txt) || /^files(?:\s|$)/.test(txt)) {
       hasChannelTabs = true;
       if (txt === 'posts' || txt === 'المنشورات') {
-        if (tabEl.getAttribute('aria-selected') !== 'true') { tabEl.click(); return { switchedToPosts: true }; }
+        const rect = tabEl.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+        if (tabEl.getAttribute('aria-selected') !== 'true') { humanClick(tabEl); return { switchedToPosts: true }; }
       }
     }
   }
@@ -5663,8 +5938,7 @@ function ensurePostsStreamOpen(targetCourseName) {
       if (rect.width === 0 || rect.height === 0) continue;
       const t = norm(el.textContent);
       if (t === 'general' || t === 'عامة') {
-        el.scrollIntoView({ block: 'center', behavior: 'instant' });
-        el.click();
+        humanClick(el);
         return { switchedToPosts: true, clickedGeneralFallback: true };
       }
     }
@@ -5673,63 +5947,253 @@ function ensurePostsStreamOpen(targetCourseName) {
 }
 
 function ensurePostsTabSelectedOnly() {
+  const host = String(location.hostname || '').toLowerCase();
+  if (!/^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(host)) {
+    return { switchedToPosts: false, skippedNonTeams: true };
+  }
+  const humanClick = (node) => {
+    if (!node) return;
+    node.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const r = node.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    try { node.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+    try { node.focus({ preventScroll: true }); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('click', opts)); } catch { node.click(); }
+  };
   const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"], button, a')) {
-    const txt = norm(tabEl.textContent);
-    if (txt === 'posts' || txt === 'المنشورات') {
+  for (const tabEl of document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]')) {
+    const txt = norm(tabEl.textContent || tabEl.getAttribute('aria-label') || '');
+    if (txt === 'posts' || txt === 'المنشورات' || /^posts(?:\s|$)/.test(txt)) {
       const rect = tabEl.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) continue;
-      if (tabEl.getAttribute('aria-selected') !== 'true') { tabEl.click(); return { switchedToPosts: true }; }
+      if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+      if (tabEl.getAttribute('aria-selected') !== 'true') { humanClick(tabEl); return { switchedToPosts: true }; }
     }
   }
   return { switchedToPosts: false };
 }
 
 function bounceTeamsSharedTab() {
+  const host = String(location.hostname || '').toLowerCase();
+  if (!/^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(host)) {
+    return { bouncedToPosts: false, skippedNonTeams: true };
+  }
+  const humanClick = (node) => {
+    if (!node) return;
+    node.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const r = node.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    try { node.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+    try { node.focus({ preventScroll: true }); } catch {}
+    try { node.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+    try { node.dispatchEvent(new MouseEvent('click', opts)); } catch { node.click(); }
+  };
   const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"]')) {
+  for (const tabEl of document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]')) {
     const txt = norm(tabEl.textContent || tabEl.getAttribute('aria-label') || '');
-    if (txt === 'posts' || txt === 'المنشورات' || /^posts\b/.test(txt)) {
+    if (txt === 'posts' || txt === 'المنشورات' || /^posts(?:\s|$)/.test(txt)) {
       const rect = tabEl.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) continue;
-      tabEl.click();
+      if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+      humanClick(tabEl);
       return { bouncedToPosts: true };
     }
   }
   return { bouncedToPosts: false };
 }
 
-function ensureSharedTabOpen(forceClick = false) {
+function isSharedTabSelectedOnly() {
+  const host = String(location.hostname || '').toLowerCase();
+  if (!/^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(host)) {
+    return { selected: false, skippedNonTeams: true };
+  }
   const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  for (const tabEl of document.querySelectorAll('[role="tab"], [data-tid*="channel-tab"], button, a')) {
-    const txt = norm(tabEl.textContent || tabEl.getAttribute('aria-label') || '');
-    if (txt === 'shared' || txt === 'files' || txt === 'المشتركة' || txt === 'الملفات' || /^shared\b/.test(txt) || /^files\b/.test(txt)) {
-      const rect = tabEl.getBoundingClientRect();
-      if (rect.width === 0 || rect.height === 0) continue;
-      const isSelected = tabEl.getAttribute('aria-selected') === 'true';
-      if (forceClick || !isSelected) {
-        tabEl.click();
-        return { switched: true };
-      }
-      return { switched: false, alreadyOpen: true };
+  const isSharedTabText = (raw) => {
+    const t = norm(raw);
+    if (!t || t.length > 36) return false;
+    if (/\b(shared with|share|copy link|my files|all files|recent files|options|menu|more|actions|dropdown|settings)\b/i.test(t)) return false;
+    return t === 'shared' || t === 'files' || t === 'المشتركة' || t === 'الملفات'
+      || /^shared(?:\s|$)/i.test(t) || /^files(?:\s|$)/i.test(t);
+  };
+  const tabs = document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]');
+  for (const el of tabs) {
+    if (el.getAttribute('aria-haspopup') === 'menu') continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+    if (!isSharedTabText(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '')) continue;
+    const parentTab = el.closest('[role="tab"]');
+    const isSelected = el.getAttribute('aria-selected') === 'true'
+      || el.getAttribute('aria-current') === 'page'
+      || Boolean(parentTab && parentTab.getAttribute('aria-selected') === 'true');
+    if (isSelected) return { selected: true, foundTab: true };
+  }
+  return { selected: false };
+}
+
+function ensureSharedTabOpen(forceClick = false) {
+  const host = String(location.hostname || '').toLowerCase();
+  if (!/^(?:[a-z0-9-]+\.)*teams\.microsoft\.com$|^teams\.cloud\.microsoft$|^teams\.live\.com$/i.test(host)) {
+    return { switched: false, skippedNonTeams: true };
+  }
+  const humanClick = (el, avoidChevron = false) => {
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const rect = el.getBoundingClientRect();
+    const isRtl = (window.getComputedStyle && getComputedStyle(el).direction === 'rtl');
+    const offset = Math.min(26, Math.max(8, rect.width * 0.32));
+    const cx = avoidChevron
+      ? (isRtl ? (rect.right - offset) : (rect.left + offset))
+      : (rect.left + rect.width / 2);
+    const cy = rect.top + rect.height / 2;
+    const opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    try { el.dispatchEvent(new PointerEvent('pointerover', opts)); } catch {}
+    try { el.dispatchEvent(new PointerEvent('pointerdown', opts)); } catch {}
+    try { el.dispatchEvent(new MouseEvent('mousedown', opts)); } catch {}
+    try { el.focus({ preventScroll: true }); } catch {}
+    try { el.dispatchEvent(new PointerEvent('pointerup', opts)); } catch {}
+    try { el.dispatchEvent(new MouseEvent('mouseup', opts)); } catch {}
+    try {
+      el.dispatchEvent(new MouseEvent('click', opts));
+    } catch {
+      try { el.click(); } catch {}
+    }
+  };
+  const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const isSharedTabText = (raw) => {
+    const t = norm(raw);
+    if (!t || t.length > 36) return false;
+    if (/\b(shared with|share|copy link|my files|all files|recent files|options|menu|more|actions|dropdown|settings)\b/i.test(t)) return false;
+    return t === 'shared' || t === 'files' || t === 'المشتركة' || t === 'الملفات'
+      || /^shared(?:\s|$)/i.test(t) || /^files(?:\s|$)/i.test(t);
+  };
+  const isPostsTabText = (raw) => {
+    const t = norm(raw);
+    return t === 'posts' || t === 'المنشورات' || /^posts(?:\s|$)/i.test(t);
+  };
+  const tablistHasPosts = (el) => {
+    const list = el && el.closest ? el.closest('[role="tablist"]') : null;
+    if (!list) return false;
+    return Array.from(list.querySelectorAll('[role="tab"], button, a')).some((t) => isPostsTabText(t.textContent || t.getAttribute('aria-label') || ''));
+  };
+
+  let foundTab = null;
+  let fromOverflowMenu = false;
+
+  // Pass 1: Channel [role="tab"] elements near top of viewport, preferring tablist that contains Posts
+  const pass1 = Array.from(document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]'));
+  const pass1Matches = pass1.filter((el) => {
+    if (el.getAttribute('aria-haspopup') === 'menu') return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || rect.top >= 260) return false;
+    return isSharedTabText(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '');
+  });
+  if (pass1Matches.length > 0) {
+    foundTab = pass1Matches.find((el) => tablistHasPosts(el)) || pass1Matches[0];
+  }
+
+  // Pass 2: Header button/link fallback (excluding chevron-only menu buttons)
+  if (!foundTab) {
+    const pass2 = Array.from(document.querySelectorAll('[data-tid*="channel-header"] button, [data-tid*="channel-header"] a, header [role="tablist"] button, [role="tablist"] button'));
+    const pass2Matches = pass2.filter((el) => {
+      if (el.getAttribute('aria-haspopup') === 'menu') return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0 || rect.top >= 260) return false;
+      return isSharedTabText(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '');
+    });
+    if (pass2Matches.length > 0) {
+      foundTab = pass2Matches.find((el) => tablistHasPosts(el)) || pass2Matches[0];
     }
   }
-  // Single-team sidebar (teams.cloud.microsoft): course may open on Home page/Classwork where Shared tab is hidden until General is clicked
+
+  // Pass 3: Already-open overflow menu item
+  if (!foundTab) {
+    const pass3 = Array.from(document.querySelectorAll('[role="menu"] [role="menuitem"], [role="menu"] button'));
+    const pass3Match = pass3.find((el) => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return false;
+      return isSharedTabText(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '');
+    });
+    if (pass3Match) {
+      foundTab = pass3Match;
+      fromOverflowMenu = true;
+    }
+  }
+
+  if (foundTab) {
+    const parentTab = foundTab.closest('[role="tab"]');
+    const isSelected = !fromOverflowMenu && (
+      foundTab.getAttribute('aria-selected') === 'true'
+      || foundTab.getAttribute('aria-current') === 'page'
+      || Boolean(parentTab && parentTab.getAttribute('aria-selected') === 'true')
+    );
+    // NEVER click Shared when already selected — clicking again opens the "Shared v" dropdown menu!
+    if (isSelected) {
+      return { switched: false, alreadyOpen: true, selected: true, needsBounce: Boolean(forceClick), foundTab: true };
+    }
+    let target = foundTab;
+    if (!fromOverflowMenu) {
+      const innerCandidates = Array.from(foundTab.querySelectorAll('span, button')).filter((c) => {
+        if (c.getAttribute && c.getAttribute('aria-haspopup') === 'menu') return false;
+        if (c.closest && c.closest('[aria-haspopup="menu"]')) return false;
+        if (c.querySelector && c.querySelector('svg')) return false;
+        return isSharedTabText(c.textContent || '');
+      });
+      if (innerCandidates.length > 0) target = innerCandidates[innerCandidates.length - 1];
+    }
+    humanClick(target, !fromOverflowMenu);
+    const selectedAfter = foundTab.getAttribute('aria-selected') === 'true'
+      || foundTab.getAttribute('aria-current') === 'page'
+      || Boolean(parentTab && parentTab.getAttribute('aria-selected') === 'true');
+    return { switched: true, foundTab: true, selected: selectedAfter };
+  }
+
+  // Pass 4: Channel tablist overflow ("More" / "...") button
+  const tablists = Array.from(document.querySelectorAll('[role="tablist"]'));
+  for (const tl of tablists) {
+    const rect = tl.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+    const hasPosts = Array.from(tl.querySelectorAll('[role="tab"], button, a')).some((t) => isPostsTabText(t.textContent || t.getAttribute('aria-label') || ''));
+    if (!hasPosts) continue;
+    const moreBtn = Array.from(tl.querySelectorAll('button, [role="button"], [role="tab"]')).find((b) => {
+      const br = b.getBoundingClientRect();
+      if (br.width === 0 || br.height === 0 || br.top >= 260) return false;
+      const lbl = norm((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.textContent || ''));
+      const tid = String(b.getAttribute('data-tid') || '').toLowerCase();
+      return tid.includes('overflow') || /\bmore\b|المزيد|^\.\.\.$|^…$/i.test(lbl);
+    });
+    if (moreBtn) {
+      if (moreBtn.getAttribute('aria-expanded') === 'true') {
+        return { switched: false, openedOverflow: true, foundTab: false };
+      }
+      humanClick(moreBtn, false);
+      return { switched: false, openedOverflow: true, foundTab: false };
+    }
+  }
+
+  // Pass 5: Single-team sidebar (teams.cloud.microsoft): course may open on Home page/Classwork where Shared tab is hidden until General is clicked
   for (const el of document.querySelectorAll('[role="treeitem"], nav a, nav button, aside a, aside button, [data-tid*="channel-list"] [role="button"], [data-tid*="channel-list"] a')) {
     if (el.closest('[data-automationid*="breadcrumb" i], [role="row"], [role="tablist"], [role="main"]')) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) continue;
     const t = norm(el.textContent);
     if (t === 'general' || t === 'عامة') {
-      el.scrollIntoView({ block: 'center', behavior: 'instant' });
-      el.click();
-      return { switched: false, switchedToGeneral: true, alreadyOpen: false };
+      humanClick(el, false);
+      return { switched: false, switchedToGeneral: true, alreadyOpen: false, foundTab: false };
     }
   }
-  return { switched: false, alreadyOpen: false };
+  return { switched: false, alreadyOpen: false, foundTab: false };
 }
 
-async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFallback = false, otherCourseNames = []) {
+async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFallback = false, otherCourseNames = [], restOnly = false) {
   const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const safeDecode = (s) => { try { return decodeURIComponent(String(s || '')); } catch { return String(s || ''); } };
   const isSpHost = (h) => /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(String(h || ''));
@@ -6288,6 +6752,9 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
     } catch {}
   }
 
+  if (restOnly) {
+    return { skippedRestOnly: true, siteUrl: results.siteUrl, activeCourse: results.activeCourse, usedRest: false, files: [], folders: [] };
+  }
   if (courseFallback && results.activeCourse && !courseMatchesSp(courseFallback, results.activeCourse, '', true, Boolean(allowUnseenFallback))) {
     return { skippedMismatch: true, mismatchInfo: { siteUrl: results.siteUrl, webTitle: results.activeCourse, sitePath: '' }, siteUrl: results.siteUrl, activeCourse: results.activeCourse, usedRest: false, files: [], folders: [] };
   }

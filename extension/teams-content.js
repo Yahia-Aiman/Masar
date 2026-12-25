@@ -237,6 +237,8 @@ let autoTimer = null;
 let autoFirstQueuedAt = 0;
 let lastTrackedHref = location.href;
 let lastTrackedCourse = '';
+let lastAutoDeepKey = '';
+let lastAutoDeepAt = 0;
 
 function safeSendExtMsg(payload, cb) {
   try {
@@ -246,6 +248,24 @@ function safeSendExtMsg(payload, cb) {
       if (typeof cb === 'function') cb(resp);
     });
   } catch {}
+}
+
+function isCurrentlyViewingShared() {
+  const host = String(location.hostname || '').toLowerCase();
+  const isSpSharedHost = /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(host)
+    || host === 'onedrive.cloud.microsoft'
+    || host === 'onedrive.live.com';
+  if (isSpSharedHost) {
+    return window.innerWidth > 0 && window.innerHeight > 0;
+  }
+  const tabs = document.querySelectorAll('[role="tablist"] [role="tab"][aria-selected="true"], [data-tid*="channel-tab"][aria-selected="true"], [role="tab"][aria-selected="true"]');
+  for (const t of tabs) {
+    const rect = t.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
+    const lbl = String(t.textContent || t.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    if (/^shared(?:\s|$)|^files(?:\s|$)|^(?:المشتركة|الملفات)$/i.test(lbl)) return true;
+  }
+  return false;
 }
 
 function runTeamsAutoSyncNow() {
@@ -270,6 +290,14 @@ function runTeamsAutoSyncNow() {
       const cl = String(c || '').replace(/\s+/g, ' ').trim().toLowerCase();
       return cl && !excluded.has(cl) && activeLower && (activeLower.includes(cl) || cl.includes(activeLower));
     }) || '';
+    if (isCurrentlyViewingShared()) {
+      const deepKey = (matchedCourse || result.activeCourse || location.hostname) + '|' + location.pathname;
+      if (deepKey !== lastAutoDeepKey || (Date.now() - lastAutoDeepAt) > 120000) {
+        lastAutoDeepKey = deepKey;
+        lastAutoDeepAt = Date.now();
+        safeSendExtMsg({ type: 'MASAR_AUTO_DEEP_SHARED', courseName: matchedCourse || result.activeCourse || '' });
+      }
+    }
     const structured = [...capturedNetItems.assignments, ...capturedNetItems.calendar];
     if (!matchedCourse) {
       if (!structured.length) return;

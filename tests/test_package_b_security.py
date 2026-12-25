@@ -145,7 +145,7 @@ class TestPackageBExternalAndClientSecurity(unittest.TestCase):
 
     def test_extension_hardening_v350(self):
         files = extension_builder.build_extension_files("http://127.0.0.1:47821", "msr_test", [])
-        self.assertIn('"4.5.1"', files["manifest.json"])
+        self.assertIn('"4.5.2"', files["manifest.json"])
         self.assertNotIn("u.includes('teams')", files["popup.js"])
         self.assertIn("isAllowedLocalAppUrl(cfg.appUrl)", files["background.js"])
         self.assertIn("delete safeCfg.syncToken", files["background.js"])
