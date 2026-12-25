@@ -741,6 +741,8 @@ def normalize_grade_sheet(raw, now_iso: str = ""):
     else:
         items = []
 
+    seen_dup_ids = set()
+    strict_dups = bool(raw.get("rejectDuplicates"))
     for k, rec in items:
         if len(records) >= MAX_RECORDS_PER_SHEET:
             break
@@ -749,23 +751,42 @@ def normalize_grade_sheet(raw, now_iso: str = ""):
         sid = normalize_university_id(rec.get("studentId") or k)
         if not sid:
             continue
+        if strict_dups and sid in seen_dup_ids:
+            raise ValueError(f"الرقم الجامعي مكرر داخل الكشف: {sid}")
+        seen_dup_ids.add(sid)
         score_raw = rec.get("score")
-        if score_raw is None or rec.get("absent"):
+        raw_status = str(rec.get("status") or "").strip().lower()
+        if isinstance(score_raw, bool):
+            continue
+        if isinstance(score_raw, str) and score_raw.strip() == "":
+            score_raw = None
+        if raw_status == "ungraded" or (score_raw is None and not rec.get("absent")):
+            score_val = None
+            is_absent = False
+            rec_status = "ungraded"
+        elif raw_status == "absent" or rec.get("absent"):
             score_val = None
             is_absent = True
+            rec_status = "absent"
         else:
             try:
                 score_val = round(float(score_raw), 2)
                 if not math.isfinite(score_val) or score_val < 0 or score_val > 1000:
                     continue
+                if strict_dups and score_val > max_score:
+                    raise ValueError(f"الدرجة ({score_val}) تتجاوز الدرجة العظمى ({max_score}) للطالب {sid}")
                 is_absent = False
-            except (TypeError, ValueError):
+                rec_status = "graded"
+            except (TypeError, ValueError) as exc:
+                if strict_dups and "تتجاوز" in str(exc):
+                    raise
                 continue
         records[sid] = {
             "studentId": sid,
             "studentName": normalize_student_name(rec.get("studentName") or ""),
             "score": score_val,
             "absent": is_absent,
+            "status": rec_status,
         }
 
     return {
@@ -782,16 +803,49 @@ def normalize_grade_sheet(raw, now_iso: str = ""):
 
 def summarize_grade_sheet_meta(sheet: dict) -> dict:
     recs = sheet.get("records") if isinstance(sheet.get("records"), dict) else {}
-    scored = sum(1 for r in recs.values() if isinstance(r, dict) and r.get("score") is not None and not r.get("absent"))
+    try:
+        max_s = float(sheet.get("maxScore") or 10.0)
+        if not math.isfinite(max_s) or max_s <= 0:
+            max_s = 10.0
+    except (TypeError, ValueError):
+        max_s = 10.0
+    graded_scores = []
+    absent_cnt = 0
+    ungraded_cnt = 0
+    for r in recs.values():
+        if not isinstance(r, dict):
+            continue
+        st = str(r.get("status") or "").strip().lower()
+        if st == "absent" or r.get("absent"):
+            absent_cnt += 1
+        elif st == "ungraded" or r.get("score") is None:
+            ungraded_cnt += 1
+        else:
+            try:
+                val = float(r.get("score"))
+                if math.isfinite(val):
+                    graded_scores.append(val)
+            except (TypeError, ValueError):
+                ungraded_cnt += 1
+    avg_val = round(sum(graded_scores) / len(graded_scores), 2) if graded_scores else None
+    pass_cnt = sum(1 for v in graded_scores if max_s > 0 and v >= (max_s * 0.5))
     return {
         "id": sheet.get("id", ""),
         "courseId": sheet.get("courseId", ""),
         "courseName": sheet.get("courseName", ""),
         "courseCode": sheet.get("courseCode", ""),
         "assessmentName": sheet.get("assessmentName", ""),
-        "maxScore": sheet.get("maxScore", 10.0),
+        "maxScore": max_s,
         "recordCount": len(recs),
-        "scoredCount": scored,
+        "scoredCount": len(graded_scores),
+        "gradedCount": len(graded_scores),
+        "absentCount": absent_cnt,
+        "ungradedCount": ungraded_cnt,
+        "average": avg_val,
+        "highest": round(max(graded_scores), 2) if graded_scores else None,
+        "lowest": round(min(graded_scores), 2) if graded_scores else None,
+        "passCount": pass_cnt,
+        "statsNote": "الإحصاءات محسوبة من الدرجات المرصودة فقط (الغائب وغير المرصود لا يُحسبان صفراً).",
         "updatedAt": sheet.get("updatedAt", ""),
     }
 
@@ -857,10 +911,38 @@ def build_student_personal_grades(grade_sheets: list, student_profile: dict, cou
                 "hasPublishedGrades": True,
             }
 
-        max_s = float(sheet.get("maxScore") or 10.0)
-        is_absent = bool(rec.get("absent") or rec.get("score") is None)
-        score_val = None if is_absent else round(float(rec.get("score")), 2)
-        pct = None if is_absent or max_s <= 0 else round((score_val / max_s) * 100.0, 1)
+        try:
+            max_s = float(sheet.get("maxScore") or 10.0)
+            if not math.isfinite(max_s) or max_s <= 0:
+                max_s = 10.0
+        except (TypeError, ValueError):
+            max_s = 10.0
+        raw_st = str(rec.get("status") or "").strip().lower()
+        raw_sc = rec.get("score")
+        if raw_st == "absent" or rec.get("absent"):
+            rec_status = "absent"
+            is_absent = True
+            score_val = None
+        elif raw_st == "ungraded" or raw_sc is None or isinstance(raw_sc, bool):
+            rec_status = "ungraded"
+            is_absent = False
+            score_val = None
+        else:
+            try:
+                parsed_sc = round(float(raw_sc), 2)
+                if math.isfinite(parsed_sc):
+                    rec_status = "graded"
+                    is_absent = False
+                    score_val = parsed_sc
+                else:
+                    rec_status = "ungraded"
+                    is_absent = False
+                    score_val = None
+            except (TypeError, ValueError):
+                rec_status = "ungraded"
+                is_absent = False
+                score_val = None
+        pct = None if rec_status != "graded" or score_val is None or max_s <= 0 else round((score_val / max_s) * 100.0, 1)
 
         grouped[group_key]["assessments"].append({
             "sheetId": str(sheet.get("id") or ""),
@@ -868,11 +950,12 @@ def build_student_personal_grades(grade_sheets: list, student_profile: dict, cou
             "score": score_val,
             "maxScore": round(max_s, 2),
             "absent": is_absent,
+            "status": rec_status,
             "percentage": pct,
             "updatedAt": str(sheet.get("updatedAt") or ""),
         })
         total_assessments += 1
-        if not is_absent and score_val is not None:
+        if rec_status == "graded" and score_val is not None:
             grouped[group_key]["earnedTotal"] = round(grouped[group_key]["earnedTotal"] + score_val, 2)
             grouped[group_key]["gradedMaxTotal"] = round(grouped[group_key]["gradedMaxTotal"] + max_s, 2)
             total_earned = round(total_earned + score_val, 2)

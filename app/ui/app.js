@@ -1171,7 +1171,7 @@ function renderPlanner() {
     (dayKey !== today() ? '<button type="button" class="filter accent" data-act="plannerToday">اليوم</button>' : '') +
     '</div>' +
     '<div class="seg" role="group" aria-label="طريقة عرض المخطط">' +
-    [['list', 'list', 'قائمة'], ['cards', 'cards', 'بطاقات'], ['week', 'week', 'أسبوع'], ['month', 'cal', 'شهر'], ['board', 'board', 'لوحة']].map(([k, ic, lbl]) =>
+    [['list', 'list', 'قائمة'], ['cards', 'cards', 'بطاقات'], ['timeline', 'week', 'خط زمني'], ['week', 'week', 'أسبوع'], ['month', 'cal', 'شهر'], ['board', 'board', 'لوحة']].map(([k, ic, lbl]) =>
       '<button type="button" class="' + (plannerView === k ? 'on' : '') + '" data-act="plannerView" data-v="' + k + '" aria-pressed="' + (plannerView === k) + '">' + icon(ic, '', 16) + lbl + '</button>'
     ).join('') + '</div></div>';
 
@@ -1227,6 +1227,15 @@ function renderPlanner() {
       return '<div class="kanban-col" data-drop-status="' + st + '"><h3>' + lbl + ' <span class="count">' + list.length + '</span></h3>' + cards + '</div>';
     }).join('');
     bodyHtml = '<div class="kanban">' + colHtml + '</div>';
+  } else if (plannerView === 'timeline' && window.MasarTimelinePlanner) {
+    bodyHtml = window.MasarTimelinePlanner.render({
+      courses: semesterCourses(),
+      tasks: semesterDeliverables().filter(matches),
+      isDone,
+      colorOf: (c) => getCourseIdentity(c).color,
+      nameOf: (c) => getCourseIdentity(c).name,
+      taskLocalParts,
+    });
   } else if (plannerView === 'cards') {
     bodyHtml = renderTimelineCardsHTML();
   } else {
@@ -1245,7 +1254,7 @@ function renderPlannerHome() {
   const rawName = String(dbState.settings?.displayName || '').trim();
   const greet = C.greetingForHour(C.getNow().getHours()) + (rawName && rawName !== 'مسار' ? ('، ' + esc(rawName)) : '');
   const reviewCnt = Array.isArray(dbState.reviewInbox) ? dbState.reviewInbox.length : 0;
-  const wide = plannerView === 'week' || plannerView === 'month' || plannerView === 'board';
+  const wide = plannerView === 'week' || plannerView === 'month' || plannerView === 'board' || plannerView === 'timeline';
   const largeTimer = uiPrefs.focus && (uiPrefs.bigTimer || (!uiPrefs.upcoming && !uiPrefs.progress));
   const widgets = [];
   if (uiPrefs.upcoming) widgets.push(upcomingPanelHTML());
@@ -2467,6 +2476,12 @@ function render(top = false) {
   if (screen === 'whatsapp' && waViewMode === 'chat' && window.MasarWhatsAppChat) {
     window.MasarWhatsAppChat.afterRender(mainEl, { scroll: waAutoScrollPending, smooth: false });
     waAutoScrollPending = false;
+  }
+  if (plannerView === 'timeline') {
+    mainEl.querySelector('[data-act-change="mtpCourse"]')?.addEventListener('change', (ev) => {
+      if (window.MasarTimelinePlanner) window.MasarTimelinePlanner.setCourseFilter(ev.target.value);
+      render();
+    });
   }
   if (before && actionName && !before.isConnected && ['tab', 'prev', 'next', 'now', 'fold', 'course', 'done', 'matKind', 'gradeKind', 'waCat', 'waGroup', 'waViewMode', 'viewMode', 'pickMonth', 'day', 'plannerView', 'plannerDay', 'plannerMove'].includes(actionName)) {
     $$('[data-act]').find((node) => node.dataset.act === actionName && node.dataset.v === actionValue && node.getClientRects().length)?.focus({ preventScroll: true });
@@ -3895,12 +3910,35 @@ async function action(a, v) {
       render(true);
       break;
     case 'plannerView':
-      plannerView = ['list', 'cards', 'week', 'month', 'board'].includes(v) ? v : 'list';
+      plannerView = ['list', 'cards', 'timeline', 'week', 'month', 'board'].includes(v) ? v : 'list';
       try { localStorage.setItem('msr.plannerView', plannerView); } catch {}
       if (plannerView === 'board') viewMode = 'board';
       else if (plannerView === 'list' || plannerView === 'cards') viewMode = 'list';
       screen = 'agenda';
       render();
+      break;
+    case 'mtpPrev':
+      if (window.MasarTimelinePlanner) window.MasarTimelinePlanner.move(-1);
+      render();
+      break;
+    case 'mtpNext':
+      if (window.MasarTimelinePlanner) window.MasarTimelinePlanner.move(1);
+      render();
+      break;
+    case 'mtpToday':
+      if (window.MasarTimelinePlanner) window.MasarTimelinePlanner.goToday();
+      render();
+      break;
+    case 'mtpDay':
+      selectedDay = v || today();
+      chosen = selectedDay === today() ? '' : selectedDay;
+      month = mon(selectedDay);
+      plannerView = 'list';
+      render();
+      break;
+    case 'mtpAllExams':
+      if (typeof allDueDrawer === 'function') allDueDrawer('exams');
+      else { plannerView = 'list'; render(); }
       break;
     case 'plannerDay':
       selectedDay = v || today();

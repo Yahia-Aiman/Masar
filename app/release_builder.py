@@ -34,6 +34,7 @@ PROJECT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{4,62}$")
 
 ALLOWED_APP_PY_FILES = (
     "masar_server.py",
+    "admin_studio_engine.py",
     "catalog_engine.py",
     "grades_engine.py",
     "onedrive_watcher.py",

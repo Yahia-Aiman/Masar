@@ -1923,7 +1923,10 @@
     return `
       <div class="mc-status-bar">
         <span>وضع الأدمن مفعّل (v${state.catalog.version || 1}) — تحكّم كامل فيما يظهر «عندي» وما يظهر «لأصحابي».</span>
-        <button type="button" class="mc-btn" data-action="admin-lock">قفل الأدمن</button>
+        <div class="mc-row-actions">
+          ${window.MasarAdminStudio ? '<button type="button" class="mc-btn primary" data-action="open-admin-studio">لوحة الإدارة المتكاملة</button>' : ''}
+          <button type="button" class="mc-btn" data-action="admin-lock">قفل الأدمن</button>
+        </div>
       </div>
 
       ${localSourcesHtml}
@@ -2092,6 +2095,13 @@
       e.preventDefault();
       const mode = e.currentTarget.getAttribute('data-auth-mode') || 'login';
       handleAdminAuthSubmit(e.currentTarget, mode);
+    });
+    dlg.querySelector('[data-action="open-admin-studio"]')?.addEventListener('click', () => {
+      const tok = state.adminToken || '';
+      closeModal();
+      if (window.MasarAdminStudio && typeof window.MasarAdminStudio.open === 'function') {
+        window.MasarAdminStudio.open({ adminToken: tok });
+      }
     });
     dlg.querySelector('[data-action="admin-lock"]')?.addEventListener('click', () => {
       state.adminToken = '';

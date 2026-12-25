@@ -137,14 +137,20 @@ def _normalize_file(rf: dict, now_iso: str):
     name = str(rf.get("name") or "").strip()[:160]
     if not name:
         return None
-    return {
+    out = {
         "id": _safe_entity_id(rf.get("id"), "cat_pdf"),
         "name": name,
         "url": _sanitize_url(rf.get("url")),
         "mimeType": str(rf.get("mimeType") or "application/pdf").strip()[:100],
         "sizeBytes": max(0, int(rf.get("sizeBytes") or 0)) if _is_finite_num(rf.get("sizeBytes")) else 0,
         "addedAt": str(rf.get("addedAt") or now_iso).strip()[:60],
+        "published": bool(rf.get("published", True)),
     }
+    if rf.get("source"):
+        out["source"] = str(rf.get("source") or "").strip()[:60]
+    if rf.get("studioItemId"):
+        out["studioItemId"] = _safe_entity_id(rf.get("studioItemId"), "sl")
+    return out
 
 
 def _normalize_lecture(rl: dict, idx: int, now_iso: str):
@@ -161,14 +167,21 @@ def _normalize_lecture(rl: dict, idx: int, now_iso: str):
             files.append(nf)
     raw_num = rl.get("number")
     number = int(raw_num) if _is_finite_num(raw_num) and int(raw_num) >= 1 else idx + 1
-    return {
+    out = {
         "id": _safe_entity_id(rl.get("id"), "cat_lec"),
         "title": title,
         "number": number,
         "notes": str(rl.get("notes") or "").strip()[:2000],
         "files": files,
+        "published": bool(rl.get("published", True)),
         "updatedAt": str(rl.get("updatedAt") or now_iso).strip()[:60],
     }
+    for extra_k, max_len in (("type", 40), ("instructor", 120), ("folder", 120)):
+        if rl.get(extra_k):
+            out[extra_k] = str(rl.get(extra_k) or "").strip()[:max_len]
+    if "pinned" in rl:
+        out["pinned"] = bool(rl.get("pinned"))
+    return out
 
 
 def _normalize_schedule_item(rs: dict, now_iso: str):
@@ -183,7 +196,7 @@ def _normalize_schedule_item(rs: dict, now_iso: str):
     prio = str(rs.get("priority") or "medium").strip().lower()
     if prio not in ALLOWED_PRIORITIES:
         prio = "medium"
-    return {
+    out = {
         "id": _safe_entity_id(rs.get("id"), "cat_sch"),
         "title": title,
         "type": s_type,
@@ -191,8 +204,13 @@ def _normalize_schedule_item(rs: dict, now_iso: str):
         "location": str(rs.get("location") or "").strip()[:200],
         "notes": str(rs.get("notes") or "").strip()[:2000],
         "priority": prio,
+        "published": bool(rs.get("published", True)),
         "updatedAt": str(rs.get("updatedAt") or now_iso).strip()[:60],
     }
+    for extra_k, max_len in (("date", 16), ("endDate", 16), ("time", 12)):
+        if rs.get(extra_k):
+            out[extra_k] = str(rs.get(extra_k) or "").strip()[:max_len]
+    return out
 
 
 def normalize_catalog(raw) -> dict:
@@ -527,13 +545,22 @@ def merge_catalog_into_user_state(
             courses_updated += 1
 
         for lec in cat_course.get("lectures") or []:
-            res = _merge_lecture(tasks, user_course, cat_course, lec, sem_id, now_iso)
+            if not isinstance(lec, dict) or lec.get("published") is False:
+                continue
+            pub_lec = dict(lec)
+            pub_lec["files"] = [
+                f for f in (lec.get("files") or [])
+                if isinstance(f, dict) and f.get("published") is not False
+            ]
+            res = _merge_lecture(tasks, user_course, cat_course, pub_lec, sem_id, now_iso)
             if res == "added":
                 items_added += 1
             else:
                 items_updated += 1
 
         for item in cat_course.get("schedule") or []:
+            if not isinstance(item, dict) or item.get("published") is False:
+                continue
             res = _merge_schedule_item(
                 tasks, user_course, cat_course, item, sem_id, free_slots, now_iso, generate_blocks_fn
             )

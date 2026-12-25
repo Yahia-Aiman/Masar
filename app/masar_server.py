@@ -35,6 +35,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import admin_studio_engine  # noqa: E402
 import catalog_engine  # noqa: E402
 import extension_builder  # noqa: E402
 import firebase_hosting_deploy  # noqa: E402
@@ -871,6 +872,7 @@ def normalize_db(data: dict) -> dict:
         "studyNotes": normalize_study_notes(data.get("studyNotes")),
         "catalog": catalog_engine.normalize_catalog(data.get("catalog")),
         "enrolledCourseIds": catalog_engine.normalize_enrolled_course_ids(data.get("enrolledCourseIds")),
+        "studio": admin_studio_engine.normalize_studio_state(data.get("studio")),
         "filesMeta": files_meta,
         "deletedIds": data.get("deletedIds") if isinstance(data.get("deletedIds"), dict) else {},
         "cloudSyncedFileIds": data.get("cloudSyncedFileIds") if isinstance(data.get("cloudSyncedFileIds"), list) else [],
@@ -3710,7 +3712,7 @@ class MasarHandler(BaseHTTPRequestHandler):
             or origin in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}")
         ):
             self.send_header("Access-Control-Allow-Origin", origin)
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
             self.send_header(
                 "Access-Control-Allow-Headers",
                 "Content-Type, Authorization, X-Masar-Session, X-Masar-Admin-Token, X-Masar-Admin-Passcode",
@@ -3754,6 +3756,85 @@ class MasarHandler(BaseHTTPRequestHandler):
             raise ValueError("Payload too large")
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
+
+    def do_PUT(self):
+        try:
+            self._handle_admin_studio_write("PUT")
+        except Exception:
+            LOGGER.exception("Unhandled error in do_PUT %s", urlparse(self.path).path)
+            try:
+                self._send_json({"error": "Internal server error"}, 500)
+            except Exception:
+                pass
+
+    def do_DELETE(self):
+        try:
+            self._handle_admin_studio_write("DELETE")
+        except Exception:
+            LOGGER.exception("Unhandled error in do_DELETE %s", urlparse(self.path).path)
+            try:
+                self._send_json({"error": "Internal server error"}, 500)
+            except Exception:
+                pass
+
+    def _handle_admin_studio_write(self, method: str):
+        global SYNC_VERSION
+        parsed = urlparse(self.path)
+        p = parsed.path
+        if not is_allowed_host(self.headers.get("Host", "")):
+            self._send_json({"error": "Forbidden host"}, 403)
+            return
+        if not p.startswith("/api/admin/studio/"):
+            self._send_json({"error": "Method not allowed"}, 405)
+            return
+        if not is_authorized_api_request(method, p, dict(self.headers), parse_qs(parsed.query)):
+            self._send_json({"error": "Unauthorized"}, 403)
+            return
+        client_ip = str(self.client_address[0] if self.client_address else "local")
+        with DB_LOCK:
+            db_snap = {"settings": dict(DB.get("settings") or {})}
+        adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+        if not adm_ok:
+            self._send_json(adm_err, adm_status)
+            return
+        try:
+            body = self._read_json() if method in ("PUT", "POST") else {}
+        except Exception:
+            self._send_json({"error": "Invalid JSON body"}, 400)
+            return
+        if not isinstance(body, dict):
+            self._send_json({"error": "JSON object expected"}, 400)
+            return
+
+        if method == "PUT" and p == "/api/admin/studio/autosave":
+            with DB_LOCK:
+                res = admin_studio_engine.save_autosave_buffer(DB, body.get("scope", "default"), body.get("data"))
+                if res.get("ok"):
+                    save_db(DB)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if method == "PUT" and p.startswith("/api/admin/studio/items/"):
+            iid = p[len("/api/admin/studio/items/"):].strip("/")
+            with DB_LOCK:
+                res = admin_studio_engine.upsert_studio_item(DB, body, item_id=iid, actor="admin")
+                if res.get("ok"):
+                    SYNC_VERSION += 1
+                    save_db(DB)
+            self._send_json(res, int(res.get("status", 200 if res.get("ok") else 400)))
+            return
+
+        if p.startswith("/api/admin/studio/schedules/"):
+            sid = p[len("/api/admin/studio/schedules/"):].strip("/")
+            action = "cancel" if method == "DELETE" else str(body.get("action") or "reschedule")
+            with DB_LOCK:
+                res = admin_studio_engine.manage_schedule(DB, sid, action, str(body.get("scheduledAt") or ""), actor="admin")
+                if res.get("ok"):
+                    save_db(DB)
+            self._send_json(res, int(res.get("status", 200 if res.get("ok") else 400)))
+            return
+
+        self._send_json({"error": "Not found"}, 404)
 
     def do_GET(self):
         try:
@@ -4243,7 +4324,22 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 cat = DB.get("catalog") or catalog_engine.default_catalog()
                 courses = list(cat.get("courses") or [])
                 if not can_see_hidden:
-                    courses = [c for c in courses if c.get("published", True)]
+                    filtered_courses = []
+                    for c in courses:
+                        if not isinstance(c, dict) or not c.get("published", True):
+                            continue
+                        cc = dict(c)
+                        cc["lectures"] = [
+                            dict(l, files=[f for f in (l.get("files") or []) if isinstance(f, dict) and f.get("published") is not False])
+                            for l in (c.get("lectures") or [])
+                            if isinstance(l, dict) and l.get("published") is not False
+                        ]
+                        cc["schedule"] = [
+                            s for s in (c.get("schedule") or [])
+                            if isinstance(s, dict) and s.get("published") is not False
+                        ]
+                        filtered_courses.append(cc)
+                    courses = filtered_courses
                 if requested is not None:
                     courses = [c for c in courses if c.get("id") in requested]
                 self._send_json({
@@ -4265,6 +4361,26 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 return
             with DB_LOCK:
                 self._send_json({"ok": True, "courses": catalog_engine.summarize_local_courses_for_catalog(DB)})
+            return
+
+        if p in ("/api/admin/studio/state", "/api/admin/studio/schedules"):
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            with DB_LOCK:
+                studio = admin_studio_engine.ensure_studio_state(DB)
+                if p.endswith("/schedules"):
+                    self._send_json({"ok": True, "schedules": studio.get("schedules") or []})
+                else:
+                    self._send_json({
+                        "ok": True,
+                        "studio": studio,
+                        "catalogVersion": int((DB.get("catalog") or {}).get("version") or 0),
+                    })
             return
 
         if p == "/api/catalog/admin/status":
@@ -4448,6 +4564,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 is_adm, _ = _is_request_admin_authenticated(self.headers, DB, client_ip)
                 if not is_adm:
                     export_db.pop("gradeSheets", None)
+                    export_db.pop("studio", None)
                 raw = json.dumps(export_db, ensure_ascii=False, indent=2).encode("utf-8")
             self._send_bytes(
                 raw,
@@ -4875,15 +4992,20 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 for raw_sh in incoming_sheets[:20]:
                     if not isinstance(raw_sh, dict):
                         continue
-                    norm_sh = grades_engine.normalize_grade_sheet({
-                        "courseId": course_id,
-                        "courseName": course_name,
-                        "courseCode": course_code,
-                        "assessmentName": raw_sh.get("assessmentName") or "",
-                        "maxScore": raw_sh.get("maxScore") or 10,
-                        "records": raw_sh.get("rows") or raw_sh.get("records") or [],
-                        "updatedAt": now,
-                    }, now)
+                    try:
+                        norm_sh = grades_engine.normalize_grade_sheet({
+                            "courseId": course_id,
+                            "courseName": course_name,
+                            "courseCode": course_code,
+                            "assessmentName": raw_sh.get("assessmentName") or "",
+                            "maxScore": raw_sh.get("maxScore") or 10,
+                            "records": raw_sh.get("rows") or raw_sh.get("records") or [],
+                            "rejectDuplicates": True,
+                            "updatedAt": now,
+                        }, now)
+                    except ValueError as ve:
+                        self._send_json({"error": str(ve)}, 400)
+                        return
                     if not norm_sh or not norm_sh["records"]:
                         continue
                     existing = next(
@@ -5005,16 +5127,21 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 else:
                     raw_rows = target.get("records") or {}
                 now = iso_now()
-                norm_sh = grades_engine.normalize_grade_sheet({
-                    "id": target["id"],
-                    "courseId": course_id,
-                    "courseName": course_name,
-                    "courseCode": course_code,
-                    "assessmentName": assessment_name,
-                    "maxScore": max_score_val,
-                    "records": raw_rows,
-                    "updatedAt": now,
-                }, now)
+                try:
+                    norm_sh = grades_engine.normalize_grade_sheet({
+                        "id": target["id"],
+                        "courseId": course_id,
+                        "courseName": course_name,
+                        "courseCode": course_code,
+                        "assessmentName": assessment_name,
+                        "maxScore": max_score_val,
+                        "records": raw_rows,
+                        "rejectDuplicates": True,
+                        "updatedAt": now,
+                    }, now)
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
+                    return
                 if not norm_sh:
                     self._send_json({"error": "تأكد من اسم المادة والتقييم والدرجة العظمى (أكبر من 0 وحتى 1000)."}, 400)
                     return
@@ -5037,6 +5164,51 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 save_db(DB)
                 meta = grades_engine.summarize_grade_sheet_meta(target)
             self._send_json({"ok": True, "sheet": meta})
+            return
+
+        if p.startswith("/api/admin/studio/"):
+            if not isinstance(body, dict):
+                self._send_json({"error": "JSON object expected"}, 400)
+                return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            with DB_LOCK:
+                if p == "/api/admin/studio/items":
+                    res = admin_studio_engine.upsert_studio_item(DB, body, actor="admin")
+                elif p.startswith("/api/admin/studio/items/"):
+                    iid = p[len("/api/admin/studio/items/"):].strip("/")
+                    res = admin_studio_engine.upsert_studio_item(DB, body, item_id=iid, actor="admin")
+                elif p == "/api/admin/studio/bulk":
+                    res = admin_studio_engine.bulk_edit_studio_items(DB, body.get("ids") or [], body.get("patch") or {}, actor="admin")
+                elif p == "/api/admin/studio/paste":
+                    res = admin_studio_engine.parse_studio_paste(body.get("kind") or "", body.get("text") or "")
+                elif p == "/api/admin/studio/publish":
+                    res = admin_studio_engine.publish_studio_items(DB, body.get("ids") or [], actor="admin", schedule_at_iso=str(body.get("scheduledAt") or ""))
+                elif p == "/api/admin/studio/rollback":
+                    res = admin_studio_engine.rollback_studio_version(DB, str(body.get("versionId") or ""), actor="admin")
+                elif p == "/api/admin/studio/trash":
+                    res = admin_studio_engine.soft_delete_studio_items(DB, body.get("ids") or [], actor="admin")
+                elif p == "/api/admin/studio/restore":
+                    res = admin_studio_engine.restore_studio_items(DB, body.get("ids") or [], actor="admin")
+                elif p == "/api/admin/studio/autosave":
+                    res = admin_studio_engine.save_autosave_buffer(DB, body.get("scope", "default"), body.get("data"))
+                elif p == "/api/admin/studio/preview-student":
+                    res = admin_studio_engine.build_student_safe_preview(DB, body.get("ids"))
+                elif p.startswith("/api/admin/studio/schedules/"):
+                    sid = p[len("/api/admin/studio/schedules/"):].strip("/")
+                    res = admin_studio_engine.manage_schedule(DB, sid, str(body.get("action") or "cancel"), str(body.get("scheduledAt") or ""), actor="admin")
+                else:
+                    self._send_json({"error": "Not found"}, 404)
+                    return
+                if res.get("ok") and p not in ("/api/admin/studio/paste", "/api/admin/studio/preview-student"):
+                    SYNC_VERSION += 1
+                    save_db(DB)
+            self._send_json(res, int(res.get("status", 200 if res.get("ok") else 400)))
             return
 
         if p.startswith("/api/grades/admin/sheets/") and p.endswith("/delete"):
@@ -6248,11 +6420,17 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 allow_grade_sheets = bool(ok_adm)
             with DB_LOCK:
                 restored = normalize_db(incoming)
-                # Preserve existing server-only gradeSheets unless caller is authenticated as Admin
+                # Preserve existing server-only gradeSheets and studio unless caller is authenticated as Admin
                 if not allow_grade_sheets:
                     restored["gradeSheets"] = list(DB.get("gradeSheets") or [])
                 elif not restored.get("gradeSheets") and DB.get("gradeSheets"):
                     restored["gradeSheets"] = list(DB.get("gradeSheets") or [])
+                allow_studio = allow_grade_sheets
+                if not allow_studio:
+                    with_studio_ok, _st2, _err2 = _check_admin_auth(self.headers, {"settings": dict(DB.get("settings") or {})}, client_ip)
+                    allow_studio = bool(with_studio_ok)
+                if not allow_studio:
+                    restored["studio"] = admin_studio_engine.normalize_studio_state(DB.get("studio"))
                 for sk in ("geminiApiKey", "telegramBotToken", "firebaseRefreshToken", "syncToken", "adminPasscodeHash"):
                     if sk == "adminPasscodeHash" and str(DB["settings"].get(sk) or "").strip():
                         restored["settings"][sk] = DB["settings"].get(sk, "")
@@ -6531,6 +6709,25 @@ ONEDRIVE_WATCHER = onedrive_watcher.OneDriveAutoWatcher(
 )
 
 
+def studio_scheduler_loop():
+    """Executes due persistent Admin Studio scheduled publications every 30s."""
+    while True:
+        time.sleep(30)
+        try:
+            with DB_LOCK:
+                if isinstance(DB.get("studio"), dict) and any(
+                    isinstance(s, dict) and s.get("status") == "pending"
+                    for s in (DB["studio"].get("schedules") or [])
+                ):
+                    fired = admin_studio_engine.process_due_schedules(DB)
+                    if fired > 0:
+                        global SYNC_VERSION
+                        SYNC_VERSION += 1
+                        save_db(DB)
+        except Exception:
+            LOGGER.exception("studio_scheduler_loop error")
+
+
 def main():
     global SERVER_INSTANCE
     ensure_sync_token_and_extension()
@@ -6550,6 +6747,8 @@ def main():
     cloud_t.start()
     ver_t = threading.Thread(target=web_version_watcher_loop, daemon=True)
     ver_t.start()
+    sched_t = threading.Thread(target=studio_scheduler_loop, daemon=True)
+    sched_t.start()
     SERVER_INSTANCE = ThreadingHTTPServer((HOST, PORT), MasarHandler)
     print(f"Masar Desktop Backend listening on http://{HOST}:{PORT}", flush=True)
     try:

@@ -1,0 +1,917 @@
+/* Masar Admin Studio — Theme-Native Protected Mode (shared Desktop & Mobile PWA) */
+(function (global) {
+  'use strict';
+
+  const NAV_GROUPS = [
+    {
+      label: 'مساحة العمل',
+      items: [
+        ['home', 'نظرة عامة'],
+        ['courses', 'المواد الدراسية'],
+        ['content', 'المحتوى'],
+        ['dates', 'المواعيد'],
+        ['files', 'مدير الملفات'],
+        ['grades', 'كشوف الدرجات'],
+      ],
+    },
+    {
+      label: 'النشر والمتابعة',
+      items: [
+        ['publish', 'مركز النشر'],
+        ['sync', 'الربط والمزامنة'],
+        ['log', 'سجل النشاط'],
+      ],
+    },
+    {
+      label: 'النظام',
+      items: [
+        ['trash', 'سلة المحذوفات'],
+        ['settings', 'الإعدادات'],
+      ],
+    },
+  ];
+
+  const KIND_LABELS = {
+    courses: 'مادة',
+    content: 'محتوى',
+    dates: 'موعد',
+    files: 'ملف',
+    grades: 'كشف درجات',
+  };
+
+  const state = {
+    open: false,
+    page: 'home',
+    layout: 'rows',
+    tab: 'all',
+    search: '',
+    courseFilter: '',
+    pageNo: 0,
+    inlineId: '',
+    selected: new Set(),
+    drawer: null, // { kind: 'edit'|'bulk'|'paste'|'publish'|'preview'|'search', data }
+    sidebarOpen: false,
+    adminToken: '',
+    hasPasscode: true,
+    unlocked: false,
+    desktopAvailable: true,
+    studio: { items: [], versions: [], schedules: [], activityLog: [], autosave: {} },
+    catalogVersion: 0,
+    savedScrollY: 0,
+    loading: false,
+    error: '',
+    pasteResult: null,
+  };
+
+  let rootEl = null;
+  let drawerBackdrop = null;
+  let toastEl = null;
+  let toastTimer = null;
+  let autosaveTimer = null;
+
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, (ch) => (
+      ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '"' ? '&quot;' : '&#39;'
+    ));
+  }
+
+  function showToast(msg) {
+    if (!toastEl) return;
+    toastEl.textContent = String(msg || '');
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { if (toastEl) toastEl.hidden = true; }, 3200);
+  }
+
+  function getSessionToken() {
+    const m = document.querySelector('meta[name="masar-token"]');
+    return m ? String(m.getAttribute('content') || '').trim() : '';
+  }
+
+  function apiHeaders(extra) {
+    const h = { 'Content-Type': 'application/json', ...(extra || {}) };
+    const sess = getSessionToken();
+    if (sess) h['X-Masar-Session'] = sess;
+    if (state.adminToken) h['X-Masar-Admin-Token'] = state.adminToken;
+    return h;
+  }
+
+  async function apiReq(method, url, body) {
+    const opts = { method, headers: apiHeaders() };
+    if (body !== undefined && method !== 'GET') opts.body = JSON.stringify(body);
+    const resp = await fetch(url, opts);
+    const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401 || resp.status === 403) {
+      if (url.startsWith('/api/admin/studio/')) {
+        state.unlocked = false;
+        state.adminToken = '';
+      }
+    }
+    return { ok: resp.ok, status: resp.status, data };
+  }
+
+  function getItems(kind, includeTrash) {
+    const arr = Array.isArray(state.studio.items) ? state.studio.items : [];
+    return arr.filter((it) => it && (includeTrash ? Boolean(it.trash) : !it.trash) && (!kind || it.kind === kind));
+  }
+
+  function getCourseById(cid) {
+    return getItems('courses', false).find((c) => c.id === cid) || null;
+  }
+
+  function getCourseName(it) {
+    const c = getCourseById(it.kind === 'courses' ? it.id : it.courseId);
+    return c ? (c.title || 'مادة') : 'عام';
+  }
+
+  function getCourseColor(it) {
+    const c = getCourseById(it.kind === 'courses' ? it.id : it.courseId);
+    const raw = (c && c.draft && c.draft.color) || '#bba6ff';
+    return /^#[0-9a-fA-F]{6}$/.test(raw) ? raw : '#bba6ff';
+  }
+
+  function getDraftCount() {
+    return getItems('', false).filter((it) => it.status === 'draft').length;
+  }
+
+  function filteredRows(kind) {
+    const q = state.search.trim().toLowerCase();
+    return getItems(kind, false)
+      .filter((it) => {
+        if (state.courseFilter && it.kind !== 'courses' && it.courseId !== state.courseFilter) return false;
+        if (state.tab === 'draft' && it.status !== 'draft') return false;
+        if (state.tab === 'published' && it.status !== 'published') return false;
+        if (state.tab === 'pinned' && !it.pinned) return false;
+        if (!q) return true;
+        const hay = [it.title, getCourseName(it), it.draft && it.draft.code, it.draft && it.draft.instructor, it.draft && it.draft.location, it.draft && it.draft.type].join(' ').toLowerCase();
+        return hay.includes(q);
+      })
+      .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')) || String(a.id).localeCompare(String(b.id)));
+  }
+
+  function ensureDom() {
+    if (rootEl) return;
+    rootEl = document.createElement('div');
+    rootEl.id = 'masarAdminStudioRoot';
+    rootEl.className = 'mas-root';
+    rootEl.hidden = true;
+    document.body.appendChild(rootEl);
+
+    drawerBackdrop = document.createElement('div');
+    drawerBackdrop.id = 'masarAdminStudioDrawer';
+    drawerBackdrop.className = 'mas-drawer-backdrop';
+    drawerBackdrop.hidden = true;
+    document.body.appendChild(drawerBackdrop);
+
+    toastEl = document.createElement('div');
+    toastEl.className = 'mas-toast';
+    toastEl.hidden = true;
+    document.body.appendChild(toastEl);
+
+    rootEl.addEventListener('click', onRootClick);
+    rootEl.addEventListener('submit', onRootSubmit);
+    rootEl.addEventListener('input', onRootInput);
+    rootEl.addEventListener('change', onRootChange);
+    rootEl.addEventListener('keydown', onRootKeydown);
+    rootEl.addEventListener('focusout', onRootBlur);
+    drawerBackdrop.addEventListener('click', (e) => {
+      if (e.target === drawerBackdrop) closeDrawer();
+      else onDrawerClick(e);
+    });
+    drawerBackdrop.addEventListener('submit', onDrawerSubmit);
+    drawerBackdrop.addEventListener('input', onDrawerInput);
+    document.addEventListener('keydown', onGlobalKeydown);
+  }
+
+  async function refreshState() {
+    state.loading = true;
+    state.error = '';
+    render();
+    try {
+      const st = await apiReq('GET', '/api/catalog/admin/status');
+      if (!st.ok) {
+        state.desktopAvailable = false;
+        state.error = 'لوحة الإدارة المتكاملة تتطلب تشغيل برنامج مسار على الكمبيوتر بحساب الأدمن.';
+        return;
+      }
+      state.desktopAvailable = true;
+      state.hasPasscode = Boolean(st.data.hasPasscode);
+      state.unlocked = Boolean(st.data.unlocked);
+      if (state.unlocked) {
+        const res = await apiReq('GET', '/api/admin/studio/state');
+        if (res.ok && res.data && res.data.studio) {
+          state.studio = res.data.studio;
+          state.catalogVersion = Number(res.data.catalogVersion || 0);
+          const activeIds = new Set(getItems('', false).map((x) => x.id));
+          for (const sid of Array.from(state.selected)) {
+            if (!activeIds.has(sid)) state.selected.delete(sid);
+          }
+        } else if (res.status === 401 || res.status === 403) {
+          state.unlocked = false;
+        }
+      }
+    } catch {
+      state.desktopAvailable = false;
+      state.error = 'تعذر الاتصال بخادم مسار المحلي.';
+    } finally {
+      state.loading = false;
+      render();
+    }
+  }
+
+  function open(opts) {
+    ensureDom();
+    if (opts && opts.adminToken) state.adminToken = String(opts.adminToken);
+    if (!state.open) {
+      state.savedScrollY = global.scrollY || 0;
+    }
+    state.open = true;
+    rootEl.hidden = false;
+    document.body.style.overflow = 'hidden';
+    refreshState();
+  }
+
+  function close() {
+    if (!rootEl) return;
+    closeDrawer();
+    state.open = false;
+    state.sidebarOpen = false;
+    rootEl.hidden = true;
+    document.body.style.overflow = '';
+    try { global.scrollTo({ top: state.savedScrollY || 0 }); } catch {}
+  }
+
+  function closeDrawer() {
+    state.drawer = null;
+    state.pasteResult = null;
+    if (drawerBackdrop) {
+      drawerBackdrop.hidden = true;
+      drawerBackdrop.innerHTML = '';
+    }
+  }
+
+  function pageTitle(pg) {
+    for (const grp of NAV_GROUPS) {
+      for (const [id, lbl] of grp.items) if (id === pg) return lbl;
+    }
+    return 'نظرة عامة';
+  }
+
+  function renderAuthScreen() {
+    if (!state.desktopAvailable) {
+      return '<div class="mas-auth-card">' +
+        '<h2>لوحة الإدارة المتكاملة (Admin Studio)</h2>' +
+        '<p class="muted">' + esc(state.error || 'متاحة على نسخة الكمبيوتر فقط لحماية بيانات الأدمن.') + '</p>' +
+        '<button type="button" class="primary" data-mas="close">العودة لوضع الطالب</button>' +
+        '</div>';
+    }
+    const mode = state.hasPasscode ? 'login' : 'setup';
+    return '<div class="mas-auth-card">' +
+      '<h2>' + (mode === 'setup' ? 'إعداد كلمة مرور الأدمن' : 'فتح لوحة الإدارة المتكاملة') + '</h2>' +
+      '<p class="muted">' + (mode === 'setup' ? 'عيّن كلمة مرور الأدمن لحماية التعديلات والنشر.' : 'أدخل كلمة مرور الأدمن للمتابعة.') + '</p>' +
+      '<form data-mas-form="auth" data-auth-mode="' + mode + '">' +
+      '<label class="field">كلمة مرور الأدمن<input type="password" name="passcode" required minlength="4" autocomplete="current-password"></label>' +
+      (state.error ? '<p style="color:var(--bad);font-size:13px;margin:8px 0 0">' + esc(state.error) + '</p>' : '') +
+      '<div class="row wrap" style="margin-top:14px">' +
+      '<button type="submit" class="primary grow">' + (mode === 'setup' ? 'حفظ والدخول' : 'دخول الإدارة') + '</button>' +
+      '<button type="button" class="outline" data-mas="close">وضع الطالب</button>' +
+      '</div></form></div>';
+  }
+
+  function renderSidebar() {
+    const draftCnt = getDraftCount();
+    let html = '<aside class="mas-side' + (state.sidebarOpen ? ' is-open' : '') + '">';
+    html += '<div class="mas-brand"><span>مسار</span><span class="mas-badge">إدارة</span></div>';
+    for (const grp of NAV_GROUPS) {
+      html += '<div class="mas-side-label">' + esc(grp.label) + '</div>';
+      for (const [id, lbl] of grp.items) {
+        const badge = id === 'publish' && draftCnt > 0 ? '<span class="mas-pill-count">' + draftCnt + '</span>' : '';
+        html += '<button type="button" class="mas-nav-btn' + (state.page === id ? ' is-active' : '') + '" data-mas="go" data-v="' + id + '">' +
+          '<span>' + esc(lbl) + '</span>' + badge + '</button>';
+      }
+    }
+    html += '<div class="mas-side-foot">' +
+      '<button type="button" class="soft wide" data-mas="close">وضع الطالب</button>' +
+      '<button type="button" class="outline wide" data-mas="lock">قفل الإدارة</button>' +
+      '</div></aside>';
+    return html;
+  }
+
+  function renderTableOrCards(list, perPage) {
+    const total = list.length;
+    const maxPage = Math.max(0, Math.ceil(total / perPage) - 1);
+    if (state.pageNo > maxPage) state.pageNo = maxPage;
+    const startIdx = state.pageNo * perPage;
+    const pageRows = list.slice(startIdx, startIdx + perPage);
+
+    if (!total) {
+      return '<div class="panel pad" style="text-align:center;color:var(--sub)">لا توجد عناصر مطابقة حالياً.</div>';
+    }
+
+    let body = '';
+    if (state.layout === 'cards') {
+      body = '<div class="mas-cards-grid">' + pageRows.map((it) => {
+        const sel = state.selected.has(it.id);
+        const cColor = getCourseColor(it);
+        return '<article class="mas-card' + (sel ? ' is-selected' : '') + '" style="--c:' + esc(cColor) + '">' +
+          '<div class="space"><div class="row tight">' +
+          '<input type="checkbox" data-mas-check="' + esc(it.id) + '"' + (sel ? ' checked' : '') + ' aria-label="تحديد ' + esc(it.title) + '">' +
+          '<span class="mas-folder-dot">' + esc((KIND_LABELS[it.kind] || 'ع')[0]) + '</span></div>' +
+          '<span class="mas-status-pill is-' + esc(it.status) + '">' + (it.status === 'published' ? 'منشور' : 'مسودة') + '</span></div>' +
+          '<button type="button" class="mas-title-btn" data-mas="edit" data-v="' + esc(it.id) + '"><bdi>' + esc(it.title) + '</bdi></button>' +
+          '<small class="muted">' + esc(getCourseName(it)) + ' · ' + esc(KIND_LABELS[it.kind] || '') + '</small>' +
+          '<div class="row tight wrap">' +
+          '<button type="button" class="outline" style="height:32px;padding:0 10px;font-size:12px" data-mas="edit" data-v="' + esc(it.id) + '">تعديل</button>' +
+          (it.status === 'draft' ? '<button type="button" class="soft" style="height:32px;padding:0 10px;font-size:12px" data-mas="pubOne" data-v="' + esc(it.id) + '">نشر</button>' : '') +
+          '</div></article>';
+      }).join('') + '</div>';
+    } else {
+      const allPageChecked = pageRows.length > 0 && pageRows.every((r) => state.selected.has(r.id));
+      body = '<div class="mas-table-wrap"><table class="mas-table"><thead><tr>' +
+        '<th style="width:36px"><input type="checkbox" data-mas-check="__ALL__"' + (allPageChecked ? ' checked' : '') + ' aria-label="تحديد كل المعروض"></th>' +
+        '<th>العنوان (انقر للتعديل السريع)</th><th>المادة</th><th>النوع</th><th>الحالة</th><th style="width:155px">إجراءات</th>' +
+        '</tr></thead><tbody>' + pageRows.map((it) => {
+          const sel = state.selected.has(it.id);
+          const titleCell = state.inlineId === it.id
+            ? '<input class="mas-inline-input" data-mas-inline="' + esc(it.id) + '" value="' + esc(it.title) + '" aria-label="تعديل العنوان">'
+            : '<button type="button" class="mas-title-btn" data-mas="inlineStart" data-v="' + esc(it.id) + '"><bdi>' + esc(it.title) + '</bdi></button>';
+          return '<tr class="' + (sel ? 'is-selected' : '') + '">' +
+            '<td><input type="checkbox" data-mas-check="' + esc(it.id) + '"' + (sel ? ' checked' : '') + ' aria-label="تحديد"></td>' +
+            '<td>' + titleCell + '</td>' +
+            '<td><bdi>' + esc(getCourseName(it)) + '</bdi></td>' +
+            '<td>' + esc((it.draft && it.draft.type) || KIND_LABELS[it.kind] || '') + '</td>' +
+            '<td><span class="mas-status-pill is-' + esc(it.status) + '">' + (it.status === 'published' ? 'منشور' : 'مسودة') + '</span></td>' +
+            '<td><div class="row tight">' +
+            '<button type="button" class="outline" style="height:30px;padding:0 9px;font-size:12px" data-mas="edit" data-v="' + esc(it.id) + '">تفاصيل</button>' +
+            (it.status === 'draft' ? '<button type="button" class="soft" style="height:30px;padding:0 9px;font-size:12px" data-mas="pubOne" data-v="' + esc(it.id) + '">نشر</button>' : '') +
+            '<button type="button" class="ico" style="width:30px;height:30px;color:var(--bad)" data-mas="trashOne" data-v="' + esc(it.id) + '" title="نقل للسلة" aria-label="نقل للسلة">×</button>' +
+            '</div></td></tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+
+    const from = startIdx + 1;
+    const to = Math.min(total, startIdx + pageRows.length);
+    return body + '<div class="mas-pager">' +
+      '<span>عرض ' + from + '–' + to + ' من ' + total + '</span>' +
+      '<div class="row tight">' +
+      '<button type="button" class="outline" style="height:32px;padding:0 10px" data-mas="pgPrev"' + (state.pageNo <= 0 ? ' disabled' : '') + '>السابق</button>' +
+      '<button type="button" class="outline" style="height:32px;padding:0 10px" data-mas="pgNext"' + (state.pageNo >= maxPage ? ' disabled' : '') + '>التالي</button>' +
+      '</div></div>';
+  }
+
+  function renderHome() {
+    const cCnt = getItems('courses', false).length;
+    const lCnt = getItems('content', false).length;
+    const dCnt = getItems('dates', false).length;
+    const fCnt = getItems('files', false).length;
+    const draftCnt = getDraftCount();
+    const recent = filteredRows('');
+    return '<div class="mas-head"><div><h1>نظرة عامة</h1><small>إصدار الكتالوج المنشور: v' + state.catalogVersion + ' · مسودات بانتظار النشر: ' + draftCnt + '</small></div>' +
+      '<div class="row tight wrap">' +
+      '<button type="button" class="primary" data-mas="new" data-v="courses">+ إضافة جديدة</button>' +
+      '<button type="button" class="soft" data-mas="go" data-v="publish">مراجعة النشر (' + draftCnt + ')</button>' +
+      '</div></div>' +
+      '<div class="mas-shortcuts">' +
+      '<button type="button" class="mas-shortcut-card" data-mas="go" data-v="courses"><strong>' + cCnt + '</strong><span>المواد الدراسية</span></button>' +
+      '<button type="button" class="mas-shortcut-card" data-mas="go" data-v="content"><strong>' + lCnt + '</strong><span>المحتوى والمحاضرات</span></button>' +
+      '<button type="button" class="mas-shortcut-card" data-mas="go" data-v="dates"><strong>' + dCnt + '</strong><span>المواعيد والامتحانات</span></button>' +
+      '<button type="button" class="mas-shortcut-card" data-mas="go" data-v="files"><strong>' + fCnt + '</strong><span>مدير الملفات</span></button>' +
+      '</div>' +
+      '<h2 style="font-size:16px;margin-bottom:10px">آخر التعديلات</h2>' +
+      renderTableOrCards(recent, 5);
+  }
+
+  function renderSection(kind) {
+    const list = filteredRows(kind);
+    const courseOpts = '<option value="">كل المواد</option>' + getItems('courses', false).map((c) => (
+      '<option value="' + esc(c.id) + '"' + (state.courseFilter === c.id ? ' selected' : '') + '>' + esc(c.title) + '</option>'
+    )).join('');
+    const bulkBar = state.selected.size > 0
+      ? '<div class="mas-bulk-bar"><span>تم تحديد <strong>' + state.selected.size + '</strong> عنصر</span>' +
+        '<div class="row tight wrap">' +
+        '<button type="button" class="outline" style="height:32px;padding:0 10px" data-mas="openBulk">تعديل جماعي</button>' +
+        '<button type="button" class="soft" style="height:32px;padding:0 10px" data-mas="pubSelected">نشر المحدد</button>' +
+        '<button type="button" class="danger" style="height:32px;padding:0 10px" data-mas="trashSelected">نقل للسلة</button>' +
+        '<button type="button" class="outline" style="height:32px;padding:0 10px" data-mas="clearSel">إلغاء</button>' +
+        '</div></div>'
+      : '';
+    const extraGradeBtn = kind === 'grades'
+      ? '<button type="button" class="outline" data-mas="openLegacyGrades">رفع / تحليل PDF أو Excel</button>'
+      : '';
+    return '<div class="mas-head"><div><h1>' + esc(pageTitle(kind)) + '</h1><small>انقر على أي عنوان لتعديل سريع، أو «تفاصيل» للدرج الجانبي.</small></div>' +
+      '<div class="row tight wrap">' +
+      extraGradeBtn +
+      '<button type="button" class="outline" data-mas="openPaste" data-v="' + kind + '">لصق من جدول</button>' +
+      '<button type="button" class="primary" data-mas="new" data-v="' + kind + '">+ إضافة ' + esc(KIND_LABELS[kind] || '') + '</button>' +
+      '</div></div>' +
+      '<div class="mas-toolbar">' +
+      '<div class="mas-tabs">' +
+      [['all', 'الكل'], ['draft', 'مسودة'], ['published', 'منشور'], ['pinned', 'مثبّت']].map(([k, lbl]) => (
+        '<button type="button" class="mas-tab' + (state.tab === k ? ' is-on' : '') + '" data-mas="tab" data-v="' + k + '">' + lbl + '</button>'
+      )).join('') + '</div>' +
+      '<div class="row tight wrap">' +
+      '<input class="mas-filter-input" data-mas-filter="search" value="' + esc(state.search) + '" placeholder="بحث..." aria-label="بحث في القسم">' +
+      (kind !== 'courses' ? '<select class="mas-filter-input" style="width:auto;min-width:140px" data-mas-filter="course" aria-label="تصفية المادة">' + courseOpts + '</select>' : '') +
+      '<button type="button" class="outline" style="height:38px;padding:0 12px" data-mas="toggleLayout">' + (state.layout === 'rows' ? 'عرض كروت' : 'عرض جدول') + '</button>' +
+      '</div></div>' +
+      bulkBar +
+      renderTableOrCards(list, 9);
+  }
+
+  function renderPublishCenter() {
+    const drafts = getItems('', false).filter((it) => it.status === 'draft');
+    const schedules = Array.isArray(state.studio.schedules) ? state.studio.schedules : [];
+    const versions = Array.isArray(state.studio.versions) ? state.studio.versions : [];
+    const pendingScheds = schedules.filter((s) => s.status === 'pending');
+    const failedScheds = schedules.filter((s) => s.status === 'failed');
+    const recentExecScheds = schedules.filter((s) => s.status === 'executed').slice(0, 5);
+
+    let html = '<div class="mas-head"><div><h1>مركز النشر</h1><small>مسودات معلّقة: ' + drafts.length + ' · إصدار الكتالوج الحالي: v' + state.catalogVersion + '</small></div>' +
+      '<div class="row tight wrap">' +
+      '<button type="button" class="outline" data-mas="previewStudent">معاينة الطالب الآمنة</button>' +
+      (drafts.length ? '<button type="button" class="soft" data-mas="openSchedule">جدولة نشر</button><button type="button" class="primary" data-mas="pubAllDrafts">نشر كل المسودات (' + drafts.length + ')</button>' : '') +
+      '</div></div>';
+
+    html += '<section class="panel pad" style="margin-bottom:16px"><h2 style="margin-bottom:10px">المسودات الجاهزة للنشر (' + drafts.length + ')</h2>';
+    if (!drafts.length) {
+      html += '<p class="muted">لا توجد مسودات غير منشورة حالياً.</p>';
+    } else {
+      html += drafts.map((d) => (
+        '<div class="mas-diff-row"><div><strong><bdi>' + esc(d.title) + '</bdi></strong><br><small class="muted">' + esc(getCourseName(d)) + ' · ' + esc(KIND_LABELS[d.kind] || '') + ' · مراجعة #' + (d.revision || 1) + '</small></div>' +
+        '<div class="row tight"><button type="button" class="outline" style="height:32px;padding:0 10px" data-mas="edit" data-v="' + esc(d.id) + '">مراجعة</button>' +
+        '<button type="button" class="primary" style="height:32px;padding:0 10px" data-mas="pubOne" data-v="' + esc(d.id) + '">نشر الآن</button></div></div>'
+      )).join('');
+    }
+    html += '</section>';
+
+    html += '<section class="panel pad" style="margin-bottom:16px"><h2 style="margin-bottom:10px">النشر المجدول (' + pendingScheds.length + ')</h2>' +
+      '<small class="muted" style="margin-bottom:8px;display:block">يعمل طالما خادم مسار المحلي قيد التشغيل. المواعيد الفائتة تُنفَّذ عند إعادة التشغيل بعد التحقق من الإصدار.</small>';
+    if (!pendingScheds.length && !failedScheds.length) {
+      html += '<p class="muted">لا توجد عمليات نشر مجدولة.</p>';
+    } else {
+      html += pendingScheds.map((s) => (
+        '<div class="mas-diff-row"><div><strong>' + (s.itemIds ? s.itemIds.length : 0) + ' عنصر</strong><br><small class="muted" dir="ltr">' + esc(s.scheduledAt) + '</small></div>' +
+        '<button type="button" class="danger" style="height:30px;padding:0 10px;font-size:12px" data-mas="cancelSched" data-v="' + esc(s.id) + '">إلغاء</button></div>'
+      )).join('');
+      html += failedScheds.map((s) => (
+        '<div class="mas-diff-row"><div><strong style="color:var(--danger,#ef4444)">فشلت جدولة (' + (s.itemIds ? s.itemIds.length : 0) + ' عنصر)</strong><br><small class="muted">' + esc(s.error || 'تعارض إصدار أو خطأ') + '</small><br><small class="muted" dir="ltr">' + esc(s.scheduledAt) + '</small></div>' +
+        '<span class="mas-status-pill is-draft">فشلت</span></div>'
+      )).join('');
+    }
+    if (recentExecScheds.length) {
+      html += '<small class="muted" style="display:block;margin-top:10px">آخر عمليات مجدولة نُفّذت: ' + recentExecScheds.length + '</small>';
+    }
+    html += '</section>';
+
+    html += '<section class="panel pad"><h2 style="margin-bottom:10px">تاريخ الإصدارات والاستعادة</h2>';
+    if (!versions.length) {
+      html += '<p class="muted">لم يُنشَأ أي إصدار نشر بعد.</p>';
+    } else {
+      html += versions.slice(0, 20).map((v) => (
+        '<div class="mas-diff-row"><div><strong>كتالوج v' + esc(v.catalogVersion) + '</strong> · ' + (v.itemIds ? v.itemIds.length : 0) + ' عنصر<br><small class="muted" dir="ltr">' + esc(v.at) + '</small></div>' +
+        '<button type="button" class="outline" style="height:32px;padding:0 10px" data-mas="rollback" data-v="' + esc(v.id) + '">استعادة ما قبل هذا النشر</button></div>'
+      )).join('');
+    }
+    html += '</section>';
+    return html;
+  }
+
+  function renderSimplePage(pg) {
+    if (pg === 'sync') {
+      return '<div class="mas-head"><div><h1>الربط والمزامنة</h1><small>إدارة Teams و OneDrive و WhatsApp من الأدوات الحقيقية في مسار.</small></div></div>' +
+        '<div class="panel pad" style="display:grid;gap:12px">' +
+        '<p class="muted">الربط الفعلي مع إضافة المتصفح و OneDrive متاح من نافذة الكتالوج والإعدادات الحالية بدون فقدان أي إعداد.</p>' +
+        '<div class="row tight wrap">' +
+        '<button type="button" class="primary" data-mas="openLegacyCatalog">فتح إعدادات الكتالوج و OneDrive</button>' +
+        '<button type="button" class="outline" data-mas="openLegacyGrades">فتح مدير شيتات الدرجات</button>' +
+        '</div></div>';
+    }
+    if (pg === 'log') {
+      const log = Array.isArray(state.studio.activityLog) ? state.studio.activityLog : [];
+      return '<div class="mas-head"><h1>سجل النشاط</h1></div><div class="panel pad">' +
+        (log.length ? log.slice(0, 80).map((e) => (
+          '<div class="mas-diff-row"><div><strong>' + esc(e.summary) + '</strong><br><small class="muted">' + esc(e.actor) + ' · ' + esc(e.action) + '</small></div><small class="muted" dir="ltr">' + esc(e.at) + '</small></div>'
+        )).join('') : '<p class="muted">لا توجد أحداث مسجّلة بعد.</p>') + '</div>';
+    }
+    if (pg === 'trash') {
+      const trashed = getItems('', true);
+      return '<div class="mas-head"><div><h1>سلة المحذوفات</h1><small>العناصر المحذوفة مؤقتاً (' + trashed.length + ')</small></div></div><div class="panel pad">' +
+        (trashed.length ? trashed.map((t) => (
+          '<div class="mas-diff-row"><div><strong><bdi>' + esc(t.title) + '</bdi></strong><br><small class="muted">' + esc(KIND_LABELS[t.kind] || '') + '</small></div>' +
+          '<button type="button" class="soft" style="height:32px;padding:0 12px" data-mas="restoreOne" data-v="' + esc(t.id) + '">استعادة</button></div>'
+        )).join('') : '<p class="muted">سلة المحذوفات فارغة.</p>') + '</div>';
+    }
+    return '<div class="mas-head"><h1>الإعدادات</h1></div><div class="panel pad" style="display:grid;gap:12px">' +
+      '<p class="muted">النشر المجدول يعمل محلياً عبر خادم مسار. كل التعديلات تحفظ كمسودة أولاً ولا تظهر للطلاب إلا بعد نشر صريح.</p>' +
+      '<div class="row tight wrap">' +
+      '<button type="button" class="outline" data-mas="refresh">تحديث البيانات من الخادم</button>' +
+      '<button type="button" class="danger" data-mas="lock">قفل وضع الإدارة</button>' +
+      '</div></div>';
+  }
+
+  function render() {
+    if (!rootEl || !state.open) return;
+    if (state.loading) {
+      rootEl.innerHTML = '<div style="grid-column:1/-1;display:grid;place-items:center;height:100vh;color:var(--sub)">جاري تحميل لوحة الإدارة...</div>';
+      return;
+    }
+    if (!state.unlocked || !state.desktopAvailable) {
+      rootEl.innerHTML = '<div style="grid-column:1/-1;overflow:auto">' + renderAuthScreen() + '</div>';
+      return;
+    }
+    let body = '';
+    if (state.page === 'home') body = renderHome();
+    else if (['courses', 'content', 'dates', 'files', 'grades'].includes(state.page)) body = renderSection(state.page);
+    else if (state.page === 'publish') body = renderPublishCenter();
+    else body = renderSimplePage(state.page);
+
+    rootEl.innerHTML = renderSidebar() +
+      '<div class="mas-main-wrap">' +
+      '<header class="mas-topbar">' +
+      '<div class="mas-top-left">' +
+      '<button type="button" class="ico mas-mobile-menu-btn" data-mas="toggleSide" aria-label="القائمة">☰</button>' +
+      '<span class="mas-crumb">' + esc(pageTitle(state.page)) + '</span></div>' +
+      '<button type="button" class="mas-search-trigger" data-mas="openSearch"><span>بحث سريع...</span><small dir="ltr">Ctrl+K</small></button>' +
+      '<div class="mas-top-right">' +
+      '<button type="button" class="outline" style="height:36px;padding:0 12px" data-mas="close">وضع الطالب</button>' +
+      '</div></header>' +
+      '<main class="mas-content">' + body + '</main></div>';
+
+    if (state.inlineId) {
+      const safeSel = (global.CSS && typeof global.CSS.escape === 'function') ? global.CSS.escape(state.inlineId) : state.inlineId.replace(/[^A-Za-z0-9_\-]/g, '');
+      const inp = rootEl.querySelector('[data-mas-inline="' + safeSel + '"]');
+      if (inp) { inp.focus(); inp.select(); }
+    }
+  }
+
+  function openEditDrawer(item, kindForNew) {
+    const isNew = !item;
+    const kind = isNew ? (kindForNew || 'courses') : item.kind;
+    const d = isNew ? {} : (item.draft || {});
+    const savedAuto = state.studio.autosave && state.studio.autosave[isNew ? ('new:' + kind) : item.id];
+    const autoData = savedAuto && savedAuto.data ? savedAuto.data : null;
+    const v = (k, defVal) => (autoData && autoData[k] !== undefined ? autoData[k] : (d[k] !== undefined ? d[k] : (defVal || '')));
+
+    const selectedCid = (autoData && autoData.courseId !== undefined)
+      ? autoData.courseId
+      : (isNew ? state.courseFilter : item.courseId);
+    const courseOpts = getItems('courses', false).map((c) => (
+      '<option value="' + esc(c.id) + '"' + (selectedCid === c.id ? ' selected' : '') + '>' + esc(c.title) + '</option>'
+    )).join('');
+
+    let fields = '<label class="field">العنوان<input name="title" required value="' + esc(v('title', isNew ? '' : item.title)) + '"></label>';
+    if (kind !== 'courses') {
+      fields += '<label class="field">المادة<select name="courseId">' + courseOpts + '</select></label>';
+    }
+    if (kind === 'courses') {
+      fields += '<label class="field">كود المادة<input name="code" value="' + esc(v('code')) + '"></label>' +
+        '<label class="field">اللون<input type="color" name="color" value="' + esc(v('color', '#bba6ff')) + '"></label>' +
+        '<label class="field">المحاضر<input name="instructor" value="' + esc(v('instructor')) + '"></label>' +
+        '<label class="field">ملخص الجدول<input name="scheduleSummary" value="' + esc(v('scheduleSummary')) + '"></label>';
+    } else if (kind === 'content') {
+      fields += '<label class="field">النوع<select name="type">' + ['محاضرة', 'سكشن', 'معمل', 'شيت', 'فيديو'].map((t) => '<option' + (v('type', 'محاضرة') === t ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>' +
+        '<label class="field">الرابط / المرفق<input name="url" dir="ltr" value="' + esc(v('url')) + '"></label>' +
+        '<label class="field">المجلد<input name="folder" value="' + esc(v('folder', 'General')) + '"></label>';
+    } else if (kind === 'dates') {
+      fields += '<label class="field">النوع<select name="type">' + [['exam', 'امتحان'], ['quiz', 'كويز'], ['assignment', 'تسليم'], ['project', 'مشروع']].map(([k, lbl]) => '<option value="' + k + '"' + (v('type', 'exam') === k ? ' selected' : '') + '>' + lbl + '</option>').join('') + '</select></label>' +
+        '<label class="field">التاريخ<input type="date" name="date" value="' + esc(v('date')) + '"></label>' +
+        '<label class="field">الوقت<input type="time" name="time" value="' + esc(v('time')) + '"></label>' +
+        '<label class="field">القاعة / المكان<input name="location" value="' + esc(v('location')) + '"></label>';
+    } else if (kind === 'files') {
+      fields += '<label class="field">المصدر<input name="source" value="' + esc(v('source', 'Manual')) + '"></label>' +
+        '<label class="field">الرابط<input name="url" dir="ltr" value="' + esc(v('url')) + '"></label>';
+    } else if (kind === 'grades') {
+      fields += '<label class="field">الدرجة العظمى<input type="number" step="0.5" min="1" max="1000" name="maxScore" value="' + esc(v('maxScore', 10)) + '"></label>';
+    }
+    fields += '<label class="field">ملاحظات مشتركة<textarea name="notes" rows="3">' + esc(v('notes')) + '</textarea></label>';
+
+    state.drawer = { kind: 'edit', id: isNew ? '' : item.id, entityKind: kind, rev: isNew ? null : (item.revision || 1) };
+    drawerBackdrop.innerHTML = '<div class="mas-drawer' + (kind === 'grades' ? ' is-wide' : '') + '" role="dialog" aria-modal="true">' +
+      '<div class="mas-drawer-head"><h2>' + (isNew ? ('إضافة ' + esc(KIND_LABELS[kind])) : ('تعديل: ' + esc(item.title))) + '</h2>' +
+      '<button type="button" class="ico" data-mas-d="close" aria-label="إغلاق">×</button></div>' +
+      '<form class="mas-drawer-body" id="masEditForm" data-mas-dform="edit">' +
+      (autoData ? '<small style="color:var(--warn,#d97706)">تم استرجاع مسودة محفوظة تلقائياً.</small>' : '') +
+      fields +
+      '</form>' +
+      '<div class="mas-drawer-foot">' +
+      '<button type="button" class="outline" data-mas-d="close">إلغاء</button>' +
+      '<button type="submit" form="masEditForm" class="primary">حفظ كمسودة</button>' +
+      '</div></div>';
+    drawerBackdrop.hidden = false;
+  }
+
+  function openBulkDrawer() {
+    const ids = Array.from(state.selected);
+    const courseOpts = '<option value="">(بدون تغيير)</option>' + getItems('courses', false).map((c) => '<option value="' + esc(c.id) + '">' + esc(c.title) + '</option>').join('');
+    state.drawer = { kind: 'bulk', ids };
+    drawerBackdrop.innerHTML = '<div class="mas-drawer is-wide" role="dialog" aria-modal="true">' +
+      '<div class="mas-drawer-head"><h2>تعديل جماعي (' + ids.length + ' عنصر)</h2><button type="button" class="ico" data-mas-d="close">×</button></div>' +
+      '<form class="mas-drawer-body" id="masBulkForm" data-mas-dform="bulk">' +
+      '<small class="muted">اترك أي خانة فارغة للحفاظ على القيمة الحالية.</small>' +
+      '<label class="field">بادئة للعنوان (اختياري)<input name="titlePrefix"></label>' +
+      '<label class="field">نقل إلى مادة<select name="courseId">' + courseOpts + '</select></label>' +
+      '<label class="field">المحاضر (للمواد والمحتوى)<input name="instructor"></label>' +
+      '<label class="field">إزاحة أيام للمواعيد (+ / -)<input type="number" name="shiftDays" placeholder="0"></label>' +
+      '<label class="field">القاعة (للمواعيد)<input name="location"></label>' +
+      '</form>' +
+      '<div class="mas-drawer-foot"><button type="button" class="outline" data-mas-d="close">إلغاء</button><button type="submit" form="masBulkForm" class="primary">تطبيق على المحدد</button></div></div>';
+    drawerBackdrop.hidden = false;
+  }
+
+  function openPasteDrawer(kind) {
+    state.drawer = { kind: 'paste', entityKind: kind || 'courses' };
+    state.pasteResult = null;
+    const hint = kind === 'grades' ? 'الرقم الجامعي<Tab>الاسم<Tab>الدرجة (أو غائب)'
+      : kind === 'dates' ? 'العنوان<Tab>YYYY-MM-DD<Tab>HH:mm<Tab>القاعة'
+        : kind === 'files' ? 'اسم الملف<Tab>الرابط'
+          : kind === 'content' ? 'العنوان<Tab>النوع'
+            : 'اسم المادة<Tab>الكود<Tab>المحاضر';
+    drawerBackdrop.innerHTML = '<div class="mas-drawer is-wide" role="dialog" aria-modal="true">' +
+      '<div class="mas-drawer-head"><h2>لصق من جدول (' + esc(KIND_LABELS[kind] || '') + ')</h2><button type="button" class="ico" data-mas-d="close">×</button></div>' +
+      '<form class="mas-drawer-body" id="masPasteForm" data-mas-dform="paste">' +
+      '<small class="muted">التنسيق: ' + esc(hint) + ' — يتم حفظ الأصفار البادئة (مثل 0012) وتحويل الأرقام العربية تلقائياً.</small>' +
+      '<textarea name="text" rows="8" placeholder="الصق الصفوف هنا..." dir="auto"></textarea>' +
+      '<div id="masPastePreview"></div>' +
+      '</form>' +
+      '<div class="mas-drawer-foot"><button type="button" class="outline" data-mas-d="close">إغلاق</button><button type="submit" form="masPasteForm" class="soft">فحص ومعاينة</button><button type="button" class="primary" data-mas-d="commitPaste">إضافة الصفوف الصالحة</button></div></div>';
+    drawerBackdrop.hidden = false;
+  }
+
+  function openScheduleDrawer() {
+    const ids = getItems('', false).filter((it) => it.status === 'draft').map((it) => it.id);
+    if (!ids.length) { showToast('لا توجد مسودات للجدولة'); return; }
+    state.drawer = { kind: 'schedule', ids };
+    const soon = new Date(Date.now() + 3600000);
+    const localIso = new Date(soon.getTime() - soon.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    drawerBackdrop.innerHTML = '<div class="mas-drawer" role="dialog" aria-modal="true">' +
+      '<div class="mas-drawer-head"><h2>جدولة نشر (' + ids.length + ' مسودة)</h2><button type="button" class="ico" data-mas-d="close">×</button></div>' +
+      '<form class="mas-drawer-body" id="masSchedForm" data-mas-dform="schedule">' +
+      '<small class="muted">سيُنفّذ النشر تلقائياً طالما خادم مسار يعمل. إذا كان الجهاز مغلقاً يُنفّذ فور التشغيل.</small>' +
+      '<label class="field">التاريخ والوقت<input type="datetime-local" name="when" required value="' + esc(localIso) + '"></label>' +
+      '</form>' +
+      '<div class="mas-drawer-foot"><button type="button" class="outline" data-mas-d="close">إلغاء</button><button type="submit" form="masSchedForm" class="primary">تأكيد الجدولة</button></div></div>';
+    drawerBackdrop.hidden = false;
+  }
+
+  async function openStudentPreviewDrawer() {
+    const res = await apiReq('POST', '/api/admin/studio/preview-student', {});
+    const items = (res.ok && res.data && res.data.items) || [];
+    state.drawer = { kind: 'preview' };
+    drawerBackdrop.innerHTML = '<div class="mas-drawer is-wide" role="dialog" aria-modal="true">' +
+      '<div class="mas-drawer-head"><h2>معاينة الطالب الآمنة (' + items.length + ')</h2><button type="button" class="ico" data-mas-d="close">×</button></div>' +
+      '<div class="mas-drawer-body">' +
+      '<small class="muted">تعرض هذه القائمة النسخة المنشورة فقط — بدون مسودات، أو كشوف درجات، أو مقاعد، أو ملاحظات خاصة.</small>' +
+      (items.length ? items.map((it) => '<div class="mas-diff-row"><div><strong><bdi>' + esc(it.title) + '</bdi></strong><br><small class="muted">' + esc(KIND_LABELS[it.kind] || '') + (it.fields && it.fields.date ? (' · ' + esc(it.fields.date)) : '') + (it.fields && it.fields.time ? (' · ' + esc(it.fields.time)) : '') + '</small></div></div>').join('') : '<p class="muted">لا توجد عناصر منشورة بعد.</p>') +
+      '</div><div class="mas-drawer-foot"><button type="button" class="primary" data-mas-d="close">إغلاق</button></div></div>';
+    drawerBackdrop.hidden = false;
+  }
+
+  function openSearchDrawer() {
+    state.drawer = { kind: 'search' };
+    drawerBackdrop.innerHTML = '<div class="mas-drawer" role="dialog" aria-modal="true">' +
+      '<div class="mas-drawer-head"><h2>بحث سريع وأوامر</h2><button type="button" class="ico" data-mas-d="close">×</button></div>' +
+      '<div class="mas-drawer-body">' +
+      '<input class="mas-filter-input" style="width:100%" id="masGlobalSearchInp" placeholder="ابحث عن مادة، موعد، ملف، أو قسم...">' +
+      '<div id="masGlobalSearchHits"></div>' +
+      '</div></div>';
+    drawerBackdrop.hidden = false;
+    const inp = drawerBackdrop.querySelector('#masGlobalSearchInp');
+    const renderHits = () => {
+      const q = String(inp.value || '').trim().toLowerCase();
+      const hits = getItems('', false).filter((it) => !q || String(it.title || '').toLowerCase().includes(q) || getCourseName(it).toLowerCase().includes(q)).slice(0, 18);
+      drawerBackdrop.querySelector('#masGlobalSearchHits').innerHTML = hits.map((it) => (
+        '<button type="button" class="mas-nav-btn" data-mas-d="jumpEdit" data-v="' + esc(it.id) + '"><span><bdi>' + esc(it.title) + '</bdi></span><span class="mas-pill-count">' + esc(KIND_LABELS[it.kind] || '') + '</span></button>'
+      )).join('') || '<p class="muted">لا توجد نتائج.</p>';
+    };
+    inp.addEventListener('input', renderHits);
+    renderHits();
+    inp.focus();
+  }
+
+  async function onRootClick(e) {
+    const b = e.target.closest('[data-mas]');
+    if (!b) return;
+    const act = b.dataset.mas;
+    const v = b.dataset.v || '';
+    if (act === 'close') close();
+    else if (act === 'toggleSide') { state.sidebarOpen = !state.sidebarOpen; render(); }
+    else if (act === 'go') { state.page = v; state.pageNo = 0; state.selected.clear(); state.tab = 'all'; state.sidebarOpen = false; render(); }
+    else if (act === 'tab') { state.tab = v; state.pageNo = 0; state.selected.clear(); render(); }
+    else if (act === 'toggleLayout') { state.layout = state.layout === 'rows' ? 'cards' : 'rows'; render(); }
+    else if (act === 'pgPrev') { state.pageNo = Math.max(0, state.pageNo - 1); render(); }
+    else if (act === 'pgNext') { state.pageNo++; render(); }
+    else if (act === 'clearSel') { state.selected.clear(); render(); }
+    else if (act === 'refresh') refreshState();
+    else if (act === 'lock') { state.unlocked = false; state.adminToken = ''; closeDrawer(); render(); }
+    else if (act === 'new') openEditDrawer(null, v);
+    else if (act === 'edit') openEditDrawer(getItems('', false).find((x) => x.id === v) || null);
+    else if (act === 'inlineStart') { state.inlineId = v; render(); }
+    else if (act === 'openBulk') openBulkDrawer();
+    else if (act === 'openPaste') openPasteDrawer(v);
+    else if (act === 'openSchedule') openScheduleDrawer();
+    else if (act === 'previewStudent') openStudentPreviewDrawer();
+    else if (act === 'openSearch') openSearchDrawer();
+    else if (act === 'openLegacyCatalog') { close(); if (global.MasarCatalog && global.MasarCatalog.openModal) global.MasarCatalog.openModal('admin'); }
+    else if (act === 'openLegacyGrades') { close(); if (global.MasarPersonalGrades && global.MasarPersonalGrades.openAdminModal) global.MasarPersonalGrades.openAdminModal(); else if (global.MasarCatalog && global.MasarCatalog.openModal) global.MasarCatalog.openModal('admin'); }
+    else if (act === 'pubOne' || act === 'pubSelected' || act === 'pubAllDrafts') {
+      const ids = act === 'pubOne' ? [v] : act === 'pubSelected' ? Array.from(state.selected) : getItems('', false).filter((it) => it.status === 'draft').map((it) => it.id);
+      const r = await apiReq('POST', '/api/admin/studio/publish', { ids });
+      if (r.ok) { state.selected.clear(); showToast('تم نشر ' + (r.data.publishedIds ? r.data.publishedIds.length : 0) + ' عنصر بنجاح'); refreshState(); }
+      else showToast(r.data.error || 'تعذر النشر');
+    } else if (act === 'trashOne' || act === 'trashSelected') {
+      const ids = act === 'trashOne' ? [v] : Array.from(state.selected);
+      const r = await apiReq('POST', '/api/admin/studio/trash', { ids });
+      if (r.ok) { state.selected.clear(); showToast('تم النقل إلى سلة المحذوفات'); refreshState(); }
+      else showToast(r.data.error || 'تعذر الحذف');
+    } else if (act === 'restoreOne') {
+      const r = await apiReq('POST', '/api/admin/studio/restore', { ids: [v] });
+      if (r.ok) { showToast('تمت الاستعادة بنجاح'); refreshState(); }
+      else showToast(r.data.error || 'تعذرت الاستعادة');
+    } else if (act === 'rollback') {
+      const r = await apiReq('POST', '/api/admin/studio/rollback', { versionId: v });
+      if (r.ok) { showToast('تمت استعادة الإصدار بنجاح'); refreshState(); }
+      else showToast(r.data.error || 'تعذرت الاستعادة');
+    } else if (act === 'cancelSched') {
+      const r = await apiReq('DELETE', '/api/admin/studio/schedules/' + encodeURIComponent(v));
+      if (r.ok) { showToast('تم إلغاء الجدولة'); refreshState(); }
+      else showToast(r.data.error || 'تعذر الإلغاء');
+    }
+  }
+
+  async function onRootSubmit(e) {
+    const form = e.target.closest('[data-mas-form="auth"]');
+    if (!form) return;
+    e.preventDefault();
+    const mode = form.dataset.authMode || 'login';
+    const passcode = String(form.elements.passcode.value || '');
+    const res = await apiReq('POST', '/api/catalog/admin/' + (mode === 'setup' ? 'setup' : 'login'), { passcode });
+    if (res.ok && res.data && res.data.token) {
+      state.adminToken = String(res.data.token);
+      state.unlocked = true;
+      state.hasPasscode = true;
+      state.error = '';
+      await refreshState();
+    } else {
+      state.error = (res.data && res.data.error) || 'كلمة المرور غير صحيحة';
+      render();
+    }
+  }
+
+  function onRootInput(e) {
+    if (e.target.dataset.masFilter === 'search') {
+      state.search = e.target.value || '';
+      state.pageNo = 0;
+      const cur = e.target.selectionStart;
+      render();
+      const next = rootEl.querySelector('[data-mas-filter="search"]');
+      if (next) { next.focus(); try { next.setSelectionRange(cur, cur); } catch {} }
+    }
+  }
+
+  function onRootChange(e) {
+    if (e.target.dataset.masFilter === 'course') {
+      state.courseFilter = e.target.value || '';
+      state.pageNo = 0;
+      state.selected.clear();
+      render();
+    } else if (e.target.dataset.masCheck) {
+      const key = e.target.dataset.masCheck;
+      const checked = e.target.checked;
+      if (key === '__ALL__') {
+        const list = filteredRows(state.page === 'home' ? '' : state.page).slice(state.pageNo * 9, state.pageNo * 9 + 9);
+        list.forEach((r) => { if (checked) state.selected.add(r.id); else state.selected.delete(r.id); });
+      } else {
+        if (checked) state.selected.add(key); else state.selected.delete(key);
+      }
+      render();
+    }
+  }
+
+  async function commitInlineTitle(id, rawVal) {
+    if (!id || state.inlineId !== id) return;
+    const title = String(rawVal || '').trim();
+    const it = getItems('', false).find((x) => x.id === id);
+    state.inlineId = '';
+    if (!title || !it || title === it.title) { render(); return; }
+    const r = await apiReq('PUT', '/api/admin/studio/items/' + encodeURIComponent(id), { draft: { title }, expectedRevision: it.revision });
+    if (r.ok) { showToast('تم الحفظ كمسودة'); refreshState(); }
+    else { showToast(r.data.error || 'تعذر الحفظ'); render(); }
+  }
+
+  function onRootBlur(e) {
+    const id = e.target && e.target.dataset && e.target.dataset.masInline;
+    if (!id || state.inlineId !== id) return;
+    commitInlineTitle(id, e.target.value);
+  }
+
+  async function onRootKeydown(e) {
+    const id = e.target.dataset && e.target.dataset.masInline;
+    if (!id) return;
+    if (e.key === 'Escape') {
+      state.inlineId = '';
+      render();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      commitInlineTitle(id, e.target.value);
+    }
+  }
+
+  async function onDrawerClick(e) {
+    const b = e.target.closest('[data-mas-d]');
+    if (!b) return;
+    const act = b.dataset.masD;
+    if (act === 'close') closeDrawer();
+    else if (act === 'jumpEdit') { closeDrawer(); openEditDrawer(getItems('', false).find((x) => x.id === b.dataset.v) || null); }
+    else if (act === 'commitPaste' && state.pasteResult && state.pasteResult.validRows.length) {
+      if (state.drawer.entityKind === 'grades') {
+        showToast('للدرجات: افتح «مدير شيتات الدرجات» لتحديد المادة والتقييم والتحقق من التكرار.');
+        return;
+      }
+      let okCnt = 0;
+      let failCnt = 0;
+      for (const row of state.pasteResult.validRows) {
+        const res = await apiReq('POST', '/api/admin/studio/items', { kind: state.drawer.entityKind, courseId: state.courseFilter || '', draft: row });
+        if (res.ok) okCnt++;
+        else failCnt++;
+      }
+      closeDrawer();
+      showToast(failCnt ? ('تمت إضافة ' + okCnt + ' صف وفشل ' + failCnt + ' صف') : ('تمت إضافة ' + okCnt + ' صف كمسودات'));
+      refreshState();
+    }
+  }
+
+  function onDrawerInput(e) {
+    if (!state.drawer || state.drawer.kind !== 'edit') return;
+    const form = drawerBackdrop.querySelector('#masEditForm');
+    if (!form) return;
+    clearTimeout(autosaveTimer);
+    autosaveTimer = setTimeout(() => {
+      const fd = Object.fromEntries(new FormData(form).entries());
+      const scope = state.drawer.id || ('new:' + state.drawer.entityKind);
+      apiReq('PUT', '/api/admin/studio/autosave', { scope, data: fd }).catch(() => {});
+    }, 800);
+  }
+
+  async function onDrawerSubmit(e) {
+    const form = e.target.closest('[data-mas-dform]');
+    if (!form) return;
+    e.preventDefault();
+    const kind = form.dataset.masDform;
+    const fd = Object.fromEntries(new FormData(form).entries());
+    if (kind === 'edit') {
+      const isNew = !state.drawer.id;
+      const body = { kind: state.drawer.entityKind, courseId: fd.courseId || '', draft: fd };
+      if (!isNew) body.expectedRevision = state.drawer.rev;
+      const r = await apiReq(isNew ? 'POST' : 'PUT', isNew ? '/api/admin/studio/items' : ('/api/admin/studio/items/' + encodeURIComponent(state.drawer.id)), body);
+      if (r.ok) {
+        clearTimeout(autosaveTimer);
+        autosaveTimer = null;
+        const scope = state.drawer.id || ('new:' + state.drawer.entityKind);
+        apiReq('PUT', '/api/admin/studio/autosave', { scope, data: {} }).catch(() => {});
+        closeDrawer();
+        showToast('تم الحفظ كمسودة (لن يظهر للطلاب قبل النشر)');
+        refreshState();
+      } else {
+        showToast(r.data.error || 'تعذر الحفظ');
+      }
+    } else if (kind === 'bulk') {
+      const r = await apiReq('POST', '/api/admin/studio/bulk', { ids: state.drawer.ids, patch: fd });
+      if (r.ok) {
+        const fCnt = (r.data.failed || []).length;
+        closeDrawer();
+        state.selected.clear();
+        showToast('تم تعديل ' + (r.data.updatedIds || []).length + ' عنصر' + (fCnt ? (' · فشل ' + fCnt) : ''));
+        refreshState();
+      } else showToast(r.data.error || 'تعذر التعديل الجماعي');
+    } else if (kind === 'paste') {
+      const r = await apiReq('POST', '/api/admin/studio/paste', { kind: state.drawer.entityKind, text: fd.text || '' });
+      if (r.ok) {
+        state.pasteResult = r.data;
+        const rej = r.data.rejectedRows || [];
+        const pv = drawerBackdrop.querySelector('#masPastePreview');
+        if (pv) {
+          pv.innerHTML = '<small style="color:var(--good)">صالح: ' + (r.data.validRows || []).length + '</small> · <small style="color:var(--bad)">مرفوض: ' + rej.length + '</small>' +
+            (rej.length ? '<div style="margin-top:8px;max-height:130px;overflow:auto">' + rej.map((x) => '<div class="mas-diff-row"><small>سطر ' + x.line + ': ' + esc(x.reason) + '</small></div>').join('') + '</div>' : '');
+        }
+      } else showToast(r.data.error || 'تعذر الفحص');
+    } else if (kind === 'schedule') {
+      const iso = fd.when ? new Date(fd.when).toISOString() : '';
+      const r = await apiReq('POST', '/api/admin/studio/publish', { ids: state.drawer.ids, scheduledAt: iso });
+      if (r.ok) { closeDrawer(); showToast('تمت جدولة النشر بنجاح'); refreshState(); }
+      else showToast(r.data.error || 'تعذرت الجدولة');
+    }
+  }
+
+  function onGlobalKeydown(e) {
+    if (!state.open) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      openSearchDrawer();
+    } else if (e.key === 'Escape') {
+      if (state.drawer) closeDrawer();
+      else if (state.sidebarOpen) { state.sidebarOpen = false; render(); }
+    }
+  }
+
+  global.MasarAdminStudio = { open, close, refreshState, state };
+})(typeof window !== 'undefined' ? window : this);
