@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.33';
+const APP_BUILD = '2026.12.25.34';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -1848,10 +1848,18 @@ function topBanners(includeCountdown = true) {
 }
 
 function finalsCountdownHTML() {
+  const seenExamKeys = new Set();
   const finalsExams = semesterDeliverables()
     .filter((t) => !isDone(t) && t.type === 'exam' && taskLocalParts(t).hasDate && taskLocalParts(t).day >= today())
     .sort(byTime)
-    .slice(0, 5);
+    .filter((t) => {
+      const p = taskLocalParts(t);
+      const dk = String(t.catalogItemId || '').trim() || (String(t.courseId || '') + '|' + p.day + '|' + String(t.title || '').trim().toLowerCase());
+      if (seenExamKeys.has(dk)) return false;
+      seenExamKeys.add(dk);
+      return true;
+    })
+    .slice(0, 8);
   if (!finalsExams.length) return '';
   const todayMs = asDate(today()).getTime();
   return '<section class="panel finals-countdown" aria-label="العد التنازلي للفاينال">' +
@@ -1860,9 +1868,13 @@ function finalsCountdownHTML() {
       const p = taskLocalParts(t), ci = getCourseIdentity(courseById(t.courseId));
       const dLeft = Math.max(0, Math.round((asDate(p.day).getTime() - todayMs) / 86400000));
       const lbl = dLeft === 0 ? 'اليوم!' : dLeft === 1 ? 'غداً' : 'بعد ' + dLeft + ' ي';
-      return '<button type="button" class="finals-chip" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '" title="' + esc(ci.name) + '">' +
+      const titleMatch = String(t.title || '').match(/[—–-]\s*(.+)$/);
+      const chipLabel = (titleMatch && titleMatch[1] && titleMatch[1].trim())
+        ? getCourseIdentity({ name: titleMatch[1].trim(), code: '' }).shortName
+        : (ci.shortName || ci.name);
+      return '<button type="button" class="finals-chip" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '" title="' + esc(t.title || ci.name) + '">' +
         '<span class="finals-days">' + esc(lbl) + '</span>' +
-        '<span class="finals-title"><bdi>' + esc(ci.shortName || ci.name) + '</bdi></span>' +
+        '<span class="finals-title"><bdi>' + esc(chipLabel) + '</bdi></span>' +
         '<small class="finals-date">' + fullDate(p.day) + '</small></button>';
     }).join('') + '</div></section>';
 }
@@ -2730,7 +2742,7 @@ function taskHTML(t, highId) {
     '<span>' + typeLabel(t.type) + '</span>' +
     (locationPillHTML(t) ? '<i class="sep"></i>' + locationPillHTML(t) : '') +
     (attCount ? '<i class="sep"></i><span class="files">' + icon('clip') + attCount + '</span>' : '') + '</div>';
-  const pvAtt = (t.attachments || []).find((a) => buildMobilePreview(a));
+  const pvAtt = (t.attachments || []).find((a) => { const pv = buildMobilePreview(a); return pv && pv.mode !== 'external'; });
   const pvBtn = pvAtt ? btn('previewModal', 'معاينة', 'eye', 'preview-btn task-pv-btn', t.id + '|' + pvAtt.id) : '';
   const start = high ? btn('focus', 'ابدأ الآن', 'play', 'primary start', t.id) : '';
   const progBtn = !good ? '<button type="button" class="k-mini-btn" data-act="setStatus" data-v="' + esc(t.id + '|' + (isInProgress(t) ? 'todo' : 'in_progress')) + '" title="' + (isInProgress(t) ? 'إرجاع للانتظار' : 'نقل لقيد التنفيذ') + '">' + (isInProgress(t) ? 'إرجاع' : 'بدء') + '</button>' : '';
@@ -2752,14 +2764,15 @@ function materialCardHTML(t, badgeOverride = '') {
   const badge = badgeOverride || materialKindLabel(t), atts = t.attachments || [];
   const filePills = atts.length ? '<div class="mat-files">' + atts.map((a) => {
     const pv = buildMobilePreview(a);
-    const pvBtn = (isGrade(t) || pv) ? '<button type="button" class="preview-btn" data-act="previewModal" data-v="' + esc(t.id + '|' + a.id) + '">' + icon('eye') + 'معاينة</button>' : '';
+    const inAppPv = Boolean(pv && pv.mode !== 'external');
+    const pvBtn = (isGrade(t) || inAppPv) ? '<button type="button" class="preview-btn" data-act="previewModal" data-v="' + esc(t.id + '|' + a.id) + '">' + icon('eye') + 'معاينة</button>' : '';
     if (a.localFileId) {
       return pvBtn + '<button type="button" class="mat-file-pill" data-act="openCloudFile" data-v="' + esc(a.localFileId + '|' + a.name) + '">' + icon('download') + '<bdi>' + esc(a.name) + '</bdi></button>';
     }
-    const href = safeHttpUrl(a.originalUrl) || (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
-    const isDl = Boolean(a.originalUrl && /download\.aspx|sharepoint\.com/i.test(a.originalUrl));
+    const did = extractDriveFileId(a.originalUrl) || (/^[A-Za-z0-9_-]{10,}$/.test(String(a.driveFileId || '')) ? String(a.driveFileId) : '');
+    const href = did ? ('https://drive.google.com/uc?export=download&id=' + encodeURIComponent(did)) : (safeHttpUrl(a.originalUrl) || (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : ''));
     const linkPill = href
-      ? '<a class="mat-file-pill" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' + icon(isDl ? 'download' : 'clip') + '<bdi>' + esc(a.name) + '</bdi></a>'
+      ? '<a class="mat-file-pill" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">' + icon(did ? 'download' : 'external') + '<bdi>' + esc(a.name) + '</bdi></a>'
       : '<span class="mat-file-pill">' + icon('clip') + '<bdi>' + esc(a.name) + '</bdi></span>';
     return pvBtn + linkPill;
   }).join('') + '</div>' : '';
@@ -3142,14 +3155,20 @@ function showDetail(t) {
     '<form id="addReqForm" data-id="' + esc(t.id) + '" class="inline-add"><input name="reqText" dir="auto" placeholder="أضف نقطة مطلوبة..." maxlength="220"><button type="submit" class="control">' + icon('plus') + '</button></form></div>';
   const filesHTML = '<div class="secondary"><h3>المرفقات والملفات</h3>' +
     (atts.length ? atts.map((a) => {
-      const hasUrl = Boolean(a.originalUrl);
-      const isDl = hasUrl && /download\.aspx|sharepoint\.com/i.test(a.originalUrl);
+      const did = extractDriveFileId(a.originalUrl) || (/^[A-Za-z0-9_-]{10,}$/.test(String(a.driveFileId || '')) ? String(a.driveFileId) : '');
       const openHref = safeHttpUrl(a.originalUrl) || (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
-      const canPv = Boolean(buildMobilePreview(a));
-      return '<div class="file-row"><div class="file-row-left">' + icon(isDl ? 'download' : 'clip') + '<bdi>' + esc(a.name) + '</bdi></div><div class="file-row-acts">' +
+      const pv = buildMobilePreview(a);
+      const canPv = Boolean(pv && pv.mode !== 'external');
+      const driveDlUrl = did ? ('https://drive.google.com/uc?export=download&id=' + encodeURIComponent(did)) : '';
+      const actLink = did
+        ? '<a class="control" style="min-height:34px;padding:0 10px;font-size:.82rem;text-decoration:none;display:inline-flex;align-items:center;gap:5px" href="' + esc(driveDlUrl) + '" target="_blank" rel="noopener noreferrer">' + icon('download') + 'تحميل</a>'
+        : (!a.localFileId && openHref
+          ? '<a class="control" style="min-height:34px;padding:0 10px;font-size:.82rem;text-decoration:none;display:inline-flex;align-items:center;gap:5px" href="' + esc(openHref) + '" target="_blank" rel="noopener noreferrer">' + icon('external') + 'فتح في Teams</a>'
+          : '');
+      return '<div class="file-row"><div class="file-row-left">' + icon(did ? 'download' : 'clip') + '<bdi>' + esc(a.name) + '</bdi></div><div class="file-row-acts">' +
         (canPv ? btn('previewModal', 'معاينة', 'eye', 'control', t.id + '|' + a.id) : '') +
         (a.localFileId ? btn('openCloudFile', 'فتح', 'download', 'control', a.localFileId + '|' + a.name) : '') +
-        (openHref ? '<a class="control" style="min-height:34px;padding:0 10px;font-size:.82rem;text-decoration:none;display:inline-flex;align-items:center;gap:5px" href="' + esc(openHref) + '" target="_blank" rel="noopener noreferrer">' + icon(isDl ? 'download' : 'external') + (isDl ? 'تحميل' : 'فتح') + '</a>' : '') +
+        actLink +
         '</div></div>';
     }).join('') : '<p class="quiet">لا توجد ملفات مرفقة.</p>') + '</div>';
 

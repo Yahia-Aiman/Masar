@@ -2134,10 +2134,18 @@ function pdfLibraryBarHTML() {
 }
 
 function finalsCountdownHTML() {
+  const seenExamKeys = new Set();
   const exams = semesterDeliverables()
     .filter((t) => !isDone(t) && t.type === 'exam' && taskLocalParts(t).hasDate && taskLocalParts(t).day >= today())
     .sort(byTime)
-    .slice(0, 6);
+    .filter((t) => {
+      const p = taskLocalParts(t);
+      const dk = String(t.catalogItemId || '').trim() || (String(t.courseId || '') + '|' + p.day + '|' + String(t.title || '').trim().toLowerCase());
+      if (seenExamKeys.has(dk)) return false;
+      seenExamKeys.add(dk);
+      return true;
+    })
+    .slice(0, 8);
   if (!exams.length) return '';
   const todayMs = asDate(today()).getTime();
   return '<section class="panel finals-countdown" aria-label="العد التنازلي للامتحانات">' +
@@ -2147,9 +2155,13 @@ function finalsCountdownHTML() {
       const ci = getCourseIdentity(courseById(t.courseId));
       const daysLeft = Math.max(0, Math.round((asDate(p.day).getTime() - todayMs) / 86400000));
       const lbl = daysLeft === 0 ? 'اليوم!' : daysLeft === 1 ? 'غداً' : 'بعد ' + daysLeft + ' ي';
-      return '<button type="button" class="finals-chip" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '" title="' + esc(ci.name) + '">' +
+      const titleMatch = String(t.title || '').match(/[—–-]\s*(.+)$/);
+      const chipLabel = (titleMatch && titleMatch[1] && titleMatch[1].trim())
+        ? getCourseIdentity({ name: titleMatch[1].trim(), code: '' }).shortName
+        : (ci.shortName || ci.name);
+      return '<button type="button" class="finals-chip" style="--tint:' + ci.color + '" data-act="detail" data-v="' + esc(t.id) + '" title="' + esc(t.title || ci.name) + '">' +
         '<span class="finals-days">' + esc(lbl) + '</span>' +
-        '<bdi>' + esc(ci.shortName || ci.name) + '</bdi>' +
+        '<bdi>' + esc(chipLabel) + '</bdi>' +
         '<small>' + fullDate(p.day) + '</small>' +
         '</button>';
     }).join('') + '</div></section>';

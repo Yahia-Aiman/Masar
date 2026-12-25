@@ -903,6 +903,9 @@
           const ex = raw.tasks.find((t) => t.catalogItemId === item.id);
           if (ex) {
             if (ex.id) delete raw.deletedIds[ex.id];
+            ex.courseId = crs.id;
+            ex.catalogCourseId = cat.id;
+            if (item.type) ex.type = item.type;
             ex.title = item.title;
             if (item.dueAt) ex.dueAt = item.dueAt;
             if (item.location) ex.location = item.location;
@@ -947,6 +950,30 @@
             added += 1;
           }
         }
+      }
+      // Deduplicate tasks sharing the same catalogItemId (prefer non-tsk_cat_ canonical ID)
+      {
+        const byCatItem = new Map();
+        const dedupedTasks = [];
+        for (const t of raw.tasks) {
+          if (!t || typeof t !== 'object') continue;
+          const ciKey = String(t.catalogItemId || '').trim();
+          if (!ciKey) { dedupedTasks.push(t); continue; }
+          if (!byCatItem.has(ciKey)) {
+            byCatItem.set(ciKey, t);
+            dedupedTasks.push(t);
+          } else {
+            const ex = byCatItem.get(ciKey);
+            const exSyn = String(ex.id || '').startsWith('tsk_cat_');
+            const curSyn = String(t.id || '').startsWith('tsk_cat_');
+            if (exSyn && !curSyn) {
+              const idx = dedupedTasks.indexOf(ex);
+              if (idx >= 0) dedupedTasks[idx] = t;
+              byCatItem.set(ciKey, t);
+            }
+          }
+        }
+        raw.tasks = dedupedTasks;
       }
       raw.updatedAt = now;
       localStorage.setItem(LS_MOBILE_STATE, JSON.stringify(raw));

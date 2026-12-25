@@ -270,6 +270,173 @@ class TestUserPresenceTelemetry(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"{rel}: {proc.stderr or proc.stdout}")
             self.assertIn("ALIAS_OK", proc.stdout)
 
+    def test_cleanup_duplicate_teams_links_preserves_non_drive_files(self):
+        import catalog_engine
+
+        raw_cat = {
+            "version": 9,
+            "courses": [
+                {
+                    "id": "cat_ds",
+                    "name": "Intro to Data Science",
+                    "lectures": [
+                        {
+                            "id": "l_noise",
+                            "title": "The message has an attachment. DS-1.pdf",
+                            "files": [
+                                {"id": "f1", "name": "The message has an attachment. DS-1.pdf", "url": "https://teams.cloud.microsoft/l/message/abc"}
+                            ],
+                        },
+                        {
+                            "id": "l_noise2",
+                            "title": "The message has 2 attachments. Technical writing Lec 11.pdfTechnical writing Lec 12.pdf",
+                            "files": [
+                                {"id": "f2", "name": "The message has 2 attachments. Technical writing Lec 11.pdfTechnical writing Lec 12.pdf", "url": "https://teams.cloud.microsoft/l/message/def"}
+                            ],
+                        },
+                        {
+                            "id": "l_dup",
+                            "title": "DS-1.pdf",
+                            "files": [
+                                {"id": "f3", "name": "DS-1.pdf", "url": "https://teams.cloud.microsoft/l/message/dup"}
+                            ],
+                        },
+                        {
+                            "id": "l_drv",
+                            "title": "DS-1.pdf",
+                            "folder": "General / Class Materials",
+                            "files": [
+                                {"id": "f4", "name": "DS-1.pdf", "url": "https://drive.google.com/file/d/DrvId123456789/view", "driveFileId": "DrvId123456789"}
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "id": "cat_prog",
+                    "name": "Programming I fall 2026",
+                    "lectures": [
+                        {
+                            "id": "l_sp",
+                            "title": "Lecture_1.pdf",
+                            "files": [
+                                {"id": "f5", "name": "Lecture_1.pdf", "url": "https://alexnationaluniv.sharepoint.com/sites/prog/Lecture_1.pdf"}
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+        cleaned = catalog_engine.normalize_catalog(raw_cat)
+        ds_files = [f for lec in cleaned["courses"][0]["lectures"] for f in lec["files"]]
+        self.assertEqual(len(ds_files), 1)
+        self.assertEqual(ds_files[0]["driveFileId"], "DrvId123456789")
+        prog_files = [f for lec in cleaned["courses"][1]["lectures"] for f in lec["files"]]
+        self.assertEqual(len(prog_files), 1)
+        self.assertIn("sharepoint.com", prog_files[0]["url"])
+
+    def test_teams_explorer_prefers_drive_and_honest_external_buttons(self):
+        import subprocess
+
+        exp_txt = (ROOT / "mobile" / "masar-teams-explorer.js").read_text(encoding="utf-8")
+        self.assertEqual(
+            (ROOT / "app" / "ui" / "masar-teams-explorer.js").read_bytes(),
+            (ROOT / "mobile" / "masar-teams-explorer.js").read_bytes(),
+        )
+        self.assertIn("فتح في Teams", exp_txt)
+        self.assertIn("isInAppPreview", exp_txt)
+        self.assertIn("courseDriveKeys", exp_txt)
+
+        # Verify Google Drive copy wins over SharePoint/Teams copy AND ghost root link is hidden
+        node_code = (
+            "const fs = require('fs');\n"
+            "const vm = require('vm');\n"
+            "const src = fs.readFileSync('D:/gemini/Masar/mobile/masar-teams-explorer.js', 'utf8');\n"
+            "const sandbox = { window: {}, URL, console, Set, Map, Array, Object, String, Number, Boolean, RegExp, Math, JSON, decodeURIComponent, encodeURIComponent };\n"
+            "vm.runInNewContext(src, sandbox);\n"
+            "const E = sandbox.window.MasarTeamsExplorer;\n"
+            "const items = [\n"
+            "  { id: 't1', title: 'DS-1.pdf', source: 'teams', folderPath: ['General'], attachments: [{ id: 'a1', name: 'DS-1.pdf', originalUrl: 'https://teams.cloud.microsoft/l/msg/1' }] },\n"
+            "  { id: 't2', title: 'DS-1.pdf', source: 'teams', folderPath: ['General', 'Class Materials'], attachments: [{ id: 'a2', name: 'DS-1.pdf', originalUrl: 'https://drive.google.com/file/d/DrvDS11234567/view', driveFileId: 'DrvDS11234567' }] },\n"
+            "  { id: 't3', title: 'Lecture_1.pdf', source: 'teams', folderPath: ['General'], attachments: [{ id: 'a3', name: 'Lecture_1.pdf', originalUrl: 'https://alexnationaluniv.sharepoint.com/Lecture_1.pdf' }] },\n"
+            "];\n"
+            "const html = E.renderTeamsExplorer({\n"
+            "  courses: [{ id: 'c1', name: 'Test Course', color: '#7751ce' }],\n"
+            "  items,\n"
+            "  activeCourseId: 'c1',\n"
+            "  currentPath: ['General'],\n"
+            "  fileTypeFilter: 'all',\n"
+            "  searchQuery: '',\n"
+            "  isMobile: true,\n"
+            "  buildPreview: (a) => a.driveFileId ? { mode: 'drive', url: 'x' } : { mode: 'external', url: a.originalUrl },\n"
+            "});\n"
+            "if (html.includes('teams.cloud.microsoft')) throw new Error('Ghost Teams link should be hidden');\n"
+            "if (!html.includes('فتح في Teams')) throw new Error('Expected فتح في Teams for SharePoint-only file');\n"
+            "if (html.includes('title=\"معاينة PDF\"')) throw new Error('Root should not show in-app preview for SharePoint-only file');\n"
+            "const htmlSub = E.renderTeamsExplorer({\n"
+            "  courses: [{ id: 'c1', name: 'Test Course', color: '#7751ce' }],\n"
+            "  items,\n"
+            "  activeCourseId: 'c1',\n"
+            "  currentPath: ['General', 'Class Materials'],\n"
+            "  fileTypeFilter: 'all',\n"
+            "  searchQuery: '',\n"
+            "  isMobile: true,\n"
+            "  buildPreview: (a) => a.driveFileId ? { mode: 'drive', url: 'x' } : { mode: 'external', url: a.originalUrl },\n"
+            "});\n"
+            "if (!htmlSub.includes('uc?export=download&amp;id=DrvDS11234567') && !htmlSub.includes('uc?export=download&id=DrvDS11234567')) throw new Error('Expected Drive direct download link');\n"
+            "if (!htmlSub.includes('معاينة')) throw new Error('Expected preview button for Drive file');\n"
+            "console.log('EXPLORER_OK');\n"
+        )
+        proc = subprocess.run(["node", "-e", node_code], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("EXPLORER_OK", proc.stdout)
+
+    def test_mobile_catalog_auto_heals_moved_and_reclassified_schedule_items(self):
+        import subprocess
+
+        cat_txt = (ROOT / "mobile" / "masar-catalog.js").read_text(encoding="utf-8")
+        fn_start = cat_txt.index("function mergeCatalogIntoMobileLocalStorage(")
+        fn_end = cat_txt.index("async function refreshOfflineFiles()", fn_start)
+        fn_code = cat_txt[fn_start:fn_end]
+        node_script = (
+            "const initial = {\n"
+            "  settings: { activeSemesterId: 'sem_current' },\n"
+            "  semesters: [{ id: 'sem_current', name: 'Fall' }],\n"
+            "  courses: [\n"
+            "    { id: 'c_prog', catalogCourseId: 'cat_prog', name: 'Programming I' },\n"
+            "    { id: 'c_tw', catalogCourseId: 'cat_tw', name: 'Technical Writing' },\n"
+            "  ],\n"
+            "  tasks: [\n"
+            "    { id: 't_tw_final', courseId: 'c_prog', catalogCourseId: 'cat_prog', catalogItemId: 'sch_tw', type: 'exam', title: 'امتحان الفاينال — Technical Writing', dueAt: '2026-12-29T09:30:00Z' },\n"
+            "    { id: 't_noise', courseId: 'c_prog', catalogCourseId: 'cat_prog', catalogItemId: 'sch_noise', type: 'exam', title: 'امتحان الاسبوع القادم ان شاء الله', dueAt: '2026-12-31T07:00:00Z' },\n"
+            "    { id: 'tsk_cat_sch_tw', courseId: 'c_tw', catalogCourseId: 'cat_tw', catalogItemId: 'sch_tw', type: 'exam', title: 'Dup', dueAt: '2026-12-29T09:30:00Z' },\n"
+            "  ],\n"
+            "  deletedIds: {},\n"
+            "  enrolledCourseIds: ['cat_prog', 'cat_tw'],\n"
+            "};\n"
+            "const store = new Map([['masar.pwa.state.v3', JSON.stringify(initial)]]);\n"
+            "const localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) };\n"
+            "const LS_MOBILE_STATE = 'masar.pwa.state.v3';\n"
+            "const isMobileApp = () => true;\n"
+            "const state = { catalog: { version: 10, courses: [] } };\n"
+            + fn_code +
+            "\nconst catalogCourses = [\n"
+            "  { id: 'cat_prog', name: 'Programming I', version: 2, lectures: [], schedule: [{ id: 'sch_noise', title: 'امتحان الاسبوع القادم ان شاء الله', type: 'announcement', dueAt: '2026-12-31T07:00:00Z' }] },\n"
+            "  { id: 'cat_tw', name: 'Technical Writing', version: 2, lectures: [], schedule: [{ id: 'sch_tw', title: 'امتحان الفاينال — Technical Writing', type: 'exam', dueAt: '2026-12-29T09:30:00Z' }] },\n"
+            "];\n"
+            "mergeCatalogIntoMobileLocalStorage(catalogCourses, ['cat_prog', 'cat_tw'], { explicitEdit: false });\n"
+            "const out = JSON.parse(store.get(LS_MOBILE_STATE));\n"
+            "const twTasks = out.tasks.filter((t) => t.catalogItemId === 'sch_tw');\n"
+            "if (twTasks.length !== 1) throw new Error('Expected 1 deduplicated tw task, got ' + twTasks.length);\n"
+            "if (twTasks[0].id !== 't_tw_final') throw new Error('Expected canonical task ID kept');\n"
+            "if (twTasks[0].courseId !== 'c_tw' || twTasks[0].catalogCourseId !== 'cat_tw') throw new Error('Expected course moved to c_tw');\n"
+            "const noise = out.tasks.find((t) => t.catalogItemId === 'sch_noise');\n"
+            "if (!noise || noise.type !== 'announcement') throw new Error('Expected noise reclassified to announcement');\n"
+            "console.log('AUTO_HEAL_OK');\n"
+        )
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("AUTO_HEAL_OK", proc.stdout)
+
 
 class TestAdminStudioUsersEndpoint(_IsolatedServerMixin, unittest.TestCase):
     def setUp(self):

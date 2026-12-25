@@ -471,6 +471,102 @@ def _normalize_schedule_item(rs: dict, now_iso: str):
     return out
 
 
+_SCRAPER_NOISE_NAME_RE = re.compile(r"^the\s+message\s+has\s+(?:an|\d+)\s+attachments?\.", re.IGNORECASE)
+_EXT_TEAMS_HOSTS = ("teams.cloud.microsoft", "teams.microsoft.com", "sharepoint.com", "onedrive.live.com")
+
+
+def _norm_dedup_file_key(raw_name: str) -> str:
+    s = str(raw_name or "").strip()
+    s = _SCRAPER_NOISE_NAME_RE.sub("", s).strip()
+    parts = s.split()
+    if len(parts) >= 2 and len(parts) % 2 == 0:
+        half = len(parts) // 2
+        if " ".join(parts[:half]).lower() == " ".join(parts[half:]).lower():
+            s = " ".join(parts[:half])
+    return re.sub(r"[\s_\-]+", "", s.lower())
+
+
+def _is_drive_file_entry(f: dict) -> bool:
+    if not isinstance(f, dict):
+        return False
+    if str(f.get("driveFileId") or "").strip():
+        return True
+    u = str(f.get("url") or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    try:
+        h = (urlparse(u).hostname or "").lower()
+    except Exception:
+        return False
+    return h in ("drive.google.com", "docs.google.com") or h.endswith(".drive.google.com")
+
+
+def _is_teams_or_sp_only_entry(f: dict) -> bool:
+    if not isinstance(f, dict):
+        return False
+    if _is_drive_file_entry(f) or str(f.get("localFileId") or "").strip():
+        return False
+    u = str(f.get("url") or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return False
+    try:
+        h = (urlparse(u).hostname or "").lower()
+    except Exception:
+        return False
+    return any(h == dom or h.endswith("." + dom) for dom in _EXT_TEAMS_HOSTS)
+
+
+def cleanup_duplicate_teams_links(courses: list) -> list:
+    """
+    Removes scraper-noise Teams attachments (`The message has [N] attachment(s).`)
+    and ghost Teams/SharePoint-only duplicates whenever a verified Google Drive copy
+    for the same normalized filename exists inside the same course.
+    Files that do NOT yet have a Drive copy (e.g. pending SharePoint PDFs) are preserved.
+    """
+    cleaned_courses = []
+    for c in courses:
+        if not isinstance(c, dict):
+            continue
+        lecs = c.get("lectures") if isinstance(c.get("lectures"), list) else []
+        drive_keys = set()
+        for lec in lecs:
+            if not isinstance(lec, dict):
+                continue
+            for f in (lec.get("files") or []):
+                if _is_drive_file_entry(f):
+                    nk = _norm_dedup_file_key(str(f.get("name") or ""))
+                    if nk:
+                        drive_keys.add(nk)
+        new_lecs = []
+        for lec in lecs:
+            if not isinstance(lec, dict):
+                continue
+            orig_files = lec.get("files") if isinstance(lec.get("files"), list) else []
+            kept_files = []
+            removed_any = False
+            for f in orig_files:
+                fname = str((f or {}).get("name") or "").strip() if isinstance(f, dict) else ""
+                if _is_teams_or_sp_only_entry(f) and (
+                    _SCRAPER_NOISE_NAME_RE.match(fname)
+                    or (_norm_dedup_file_key(fname) in drive_keys)
+                ):
+                    removed_any = True
+                    continue
+                kept_files.append(f)
+            if orig_files and not kept_files:
+                if removed_any or _SCRAPER_NOISE_NAME_RE.match(str(lec.get("title") or "").strip()):
+                    continue
+            if len(kept_files) != len(orig_files):
+                lec = dict(lec)
+                lec["files"] = kept_files
+            new_lecs.append(lec)
+        if len(new_lecs) != len(lecs):
+            c = dict(c)
+            c["lectures"] = new_lecs
+        cleaned_courses.append(c)
+    return cleaned_courses
+
+
 def normalize_catalog(raw) -> dict:
     """Sanitizes a catalog dict while preserving empty courses list (zero sample data)."""
     now_iso = _iso_now()
@@ -519,6 +615,7 @@ def normalize_catalog(raw) -> dict:
             "schedule": schedule,
         })
 
+    courses = cleanup_duplicate_teams_links(courses)
     raw_cat_ver = raw.get("version")
     cat_ver = max(1, int(raw_cat_ver)) if _is_finite_num(raw_cat_ver) else 1
     return {
@@ -815,6 +912,12 @@ def _merge_schedule_item(
     existing = next((t for t in tasks if isinstance(t, dict) and item_id and t.get("catalogItemId") == item_id), None)
     if existing is not None:
         existing["title"] = item.get("title") or existing.get("title") or ""
+        if user_course.get("id"):
+            existing["courseId"] = user_course["id"]
+        if cat_course.get("id"):
+            existing["catalogCourseId"] = cat_course["id"]
+        if item.get("type"):
+            existing["type"] = item["type"]
         if item.get("location"):
             existing["location"] = item["location"]
         if item.get("notes") and not existing.get("notes"):

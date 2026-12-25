@@ -176,7 +176,7 @@
 
   function cleanAttachmentName(raw) {
     let s = String(raw == null ? '' : raw).replace(/[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim();
-    s = s.replace(/^the message has an attachment\.\s*/i, '').trim();
+    s = s.replace(/^the\s+message\s+has\s+(?:an|\d+)\s+attachments?\.\s*/i, '').trim();
     const parts = s.split(/\s+/);
     if (parts.length >= 2 && parts.length % 2 === 0) {
       const half = parts.length / 2;
@@ -219,6 +219,41 @@
     }
 
     const list = Array.isArray(items) ? items : [];
+    const NOISE_ATT_RE = /^the\s+message\s+has\s+(?:an|\d+)\s+attachments?\./i;
+    const isExtTeamsUrl = (u) => {
+      try {
+        const h = new URL(String(u || '')).hostname.toLowerCase();
+        return (
+          h === 'teams.cloud.microsoft' ||
+          h === 'teams.microsoft.com' ||
+          h.endsWith('.teams.microsoft.com') ||
+          h === 'sharepoint.com' ||
+          h.endsWith('.sharepoint.com') ||
+          h === 'onedrive.live.com' ||
+          h.endsWith('.onedrive.live.com')
+        );
+      } catch { return false; }
+    };
+    const attDriveId = (att, url) => {
+      const fromUrl = extractDriveId(url);
+      if (fromUrl) return fromUrl;
+      const rawDid = String((att && att.driveFileId) || '');
+      return /^[A-Za-z0-9_\-]{6,128}$/.test(rawDid) ? rawDid : '';
+    };
+    // Pre-scan course items so root ghost Teams links are hidden when a Google Drive copy exists anywhere in the course
+    const courseDriveKeys = new Set();
+    for (const task of list) {
+      if (!task || typeof task !== 'object') continue;
+      const atts = Array.isArray(task.attachments) ? task.attachments : [];
+      for (const att of atts) {
+        const u = safeHttpUrl((att && (att.originalUrl || att.previewUrl)) || '');
+        if (!attDriveId(att, u)) continue;
+        const fn = cleanAttachmentName((att && att.name) || task.title || '');
+        const nk = fn.toLowerCase().replace(/[\s_\-]+/g, '');
+        if (nk) courseDriveKeys.add(nk);
+      }
+    }
+
     for (const task of list) {
       if (!task || typeof task !== 'object') continue;
       const segs = normalizeFolderSegments(task);
@@ -232,9 +267,17 @@
 
       if (!node._fileIndex) node._fileIndex = new Map();
       for (const att of atts) {
-        const fname = cleanAttachmentName((att && att.name) || task.title || 'ملف') || 'ملف';
+        const rawName = String((att && att.name) || task.title || 'ملف').trim();
+        const fname = cleanAttachmentName(rawName) || 'ملف';
         const ftype = detectFileType(fname, task);
         const normKey = fname.toLowerCase().replace(/[\s_\-]+/g, '');
+        const origUrl = safeHttpUrl((att && (att.originalUrl || att.previewUrl)) || '');
+        const localFid = String((att && att.localFileId) || '');
+        const drvId = attDriveId(att, origUrl);
+        const isTeamsOnly = !drvId && !localFid && isExtTeamsUrl(origUrl);
+        if (isTeamsOnly && (NOISE_ATT_RE.test(rawName) || courseDriveKeys.has(normKey))) {
+          continue;
+        }
         const entry = {
           task,
           att: att || {},
@@ -242,23 +285,29 @@
           fileType: ftype,
           modifiedAt: modAt,
           modifiedBy: modBy,
-          localFileId: String((att && att.localFileId) || ''),
-          originalUrl: safeHttpUrl((att && (att.originalUrl || att.previewUrl)) || ''),
+          localFileId: localFid,
+          driveId: drvId,
+          originalUrl: origUrl,
           isReviewed: Boolean(task.reviewed),
           folderPath: segs.slice(),
         };
         const existingIdx = node._fileIndex.get(normKey);
         if (existingIdx !== undefined) {
           const prev = node.files[existingIdx];
-          const prevScore = (prev.localFileId ? 4 : 0) + (prev.originalUrl && prev.originalUrl.includes('sharepoint') ? 2 : (prev.originalUrl ? 1 : 0));
-          const curScore = (entry.localFileId ? 4 : 0) + (entry.originalUrl && entry.originalUrl.includes('sharepoint') ? 2 : (entry.originalUrl ? 1 : 0));
-          const best = curScore > prevScore ? entry : prev;
-          const other = curScore > prevScore ? prev : entry;
-          const bestUrl = (best.originalUrl && best.originalUrl.includes('sharepoint'))
-            ? best.originalUrl
-            : ((other.originalUrl && other.originalUrl.includes('sharepoint')) ? other.originalUrl : (best.originalUrl || other.originalUrl));
+          const urlScore = (e) => (e.driveId ? 8 : 0) + (e.localFileId ? 4 : 0) + (e.originalUrl && /sharepoint/i.test(e.originalUrl) ? 2 : (e.originalUrl ? 1 : 0));
+          const best = urlScore(entry) > urlScore(prev) ? entry : prev;
+          const other = urlScore(entry) > urlScore(prev) ? prev : entry;
+          const bestUrl = best.driveId
+            ? (extractDriveId(best.originalUrl) ? best.originalUrl : ('https://drive.google.com/file/d/' + encodeURIComponent(best.driveId) + '/view'))
+            : (other.driveId
+              ? (extractDriveId(other.originalUrl) ? other.originalUrl : ('https://drive.google.com/file/d/' + encodeURIComponent(other.driveId) + '/view'))
+              : ((best.originalUrl && /sharepoint/i.test(best.originalUrl))
+                ? best.originalUrl
+                : ((other.originalUrl && /sharepoint/i.test(other.originalUrl)) ? other.originalUrl : (best.originalUrl || other.originalUrl))));
           node.files[existingIdx] = {
             ...best,
+            att: best.driveId ? best.att : (other.driveId ? other.att : best.att),
+            driveId: best.driveId || other.driveId,
             localFileId: best.localFileId || other.localFileId,
             originalUrl: bestUrl,
             modifiedAt: best.modifiedAt || other.modifiedAt,
@@ -606,8 +655,8 @@
       const a = f.att;
       const attId = String(a.id || '');
       const pv = buildPreview(a);
-      const canPreview = Boolean(pv && t.id && attId);
-      const primaryAct = canPreview
+      const isInAppPreview = Boolean(pv && pv.mode !== 'external' && t.id && attId);
+      const primaryAct = isInAppPreview
         ? 'data-act="previewModal" data-v="' + esc(t.id + '|' + attId) + '"'
         : (f.localFileId
           ? (isMobile
@@ -615,7 +664,7 @@
             : 'data-act="openFile" data-v="' + esc(f.localFileId) + '"')
           : '');
       const rawDriveField = a && /^[A-Za-z0-9_\-]{6,128}$/.test(String(a.driveFileId || '')) ? String(a.driveFileId) : '';
-      const driveId = extractDriveId(f.originalUrl) || rawDriveField;
+      const driveId = f.driveId || extractDriveId(f.originalUrl) || rawDriveField;
       const isOnDrive = Boolean(driveId);
       const storageMap = opts.fileStorageMap || null;
       const smRec = (storageMap && f.localFileId) ? storageMap[f.localFileId] : null;
@@ -658,19 +707,22 @@
             '</span></a>'
           : '<span class="te-name-btn">' + svgFileBadge(f.fileType) + '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span>' + mobileMetaHtml + '</span></span>');
 
-      const previewBtn = canPreview
+      const previewBtn = isInAppPreview
         ? '<button type="button" class="te-act-btn te-act-pv" data-act="previewModal" data-v="' + esc(t.id + '|' + attId) + '" title="معاينة PDF">معاينة</button>'
         : '';
-      const dlHref = driveId
+      const driveDlUrl = isOnDrive
         ? ('https://drive.google.com/uc?export=download&id=' + encodeURIComponent(driveId))
-        : driveDownloadHref(f.originalUrl);
-      const dlBtn = f.localFileId && !isOnDrive
-        ? (isMobile
-          ? '<button type="button" class="te-act-btn" data-act="openCloudFile" data-v="' + esc(f.localFileId + '|' + f.name) + '" title="تحميل الملف">تحميل</button>'
-          : '<a class="te-act-btn" href="' + esc(directFileUrl(f.localFileId)) + '" download="' + esc(f.name) + '" title="تحميل الملف">تحميل</a>')
-        : (dlHref
-          ? '<a class="te-act-btn" href="' + esc(dlHref) + '" target="_blank" rel="noopener noreferrer" title="' + (isOnDrive ? 'تحميل مباشر من Google Drive' : 'فتح/تحميل من Teams') + '">تحميل</a>'
-          : '');
+        : '';
+      const safeExtUrl = safeHttpUrl(f.originalUrl);
+      const dlBtn = isOnDrive
+        ? '<a class="te-act-btn" href="' + esc(driveDlUrl) + '" target="_blank" rel="noopener noreferrer" title="تحميل مباشر من Google Drive">تحميل</a>'
+        : (f.localFileId
+          ? (isMobile
+            ? '<button type="button" class="te-act-btn" data-act="openCloudFile" data-v="' + esc(f.localFileId + '|' + f.name) + '" title="تحميل الملف">تحميل</button>'
+            : '<a class="te-act-btn" href="' + esc(directFileUrl(f.localFileId)) + '" download="' + esc(f.name) + '" title="تحميل الملف">تحميل</a>')
+          : (safeExtUrl
+            ? '<a class="te-act-btn" href="' + esc(safeExtUrl) + '" target="_blank" rel="noopener noreferrer" title="فتح الملف على Microsoft Teams">فتح في Teams</a>'
+            : ''));
       const studyBtn = !isMobile
         ? '<button type="button" class="te-act-btn" data-act="openStudy" data-v="' + esc(t.id) + '" title="فتح في وضع المذاكرة">مذاكرة</button>'
         : '';
