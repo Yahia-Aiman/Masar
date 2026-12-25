@@ -544,7 +544,7 @@ class TestExtensionV4AndReleaseBundle(unittest.TestCase):
     def test_extension_v4_manifest_and_modules(self):
         files = extension_builder.build_extension_files("http://127.0.0.1:47821", "msr_test", ["CS101"])
         manifest = json.loads(files["manifest.json"])
-        self.assertEqual(manifest["version"], "4.5.2")
+        self.assertEqual(manifest["version"], "4.5.3")
         self.assertIn("contextMenus", manifest["permissions"])
         self.assertIn("sidePanel", manifest["permissions"])
         self.assertIn("notifications", manifest["permissions"])

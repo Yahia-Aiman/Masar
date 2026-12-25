@@ -160,7 +160,6 @@ function detectActiveCourseAndPosts() {
   if (!isSp) {
     const mainPane = document.querySelector('[data-tid="message-pane-list-viewport"]') || document.querySelector('[data-tid="channel-pane-viewport"]') || document.querySelector('[role="main"]');
     const academicRe = /due|deadline|assign|hw|homework|project|report|lab|sheet|task|presentation|exam|quiz|midterm|final|submit|submission|upload|form|pdf|doc|ppt|xls|mp4|zip|points|grade|grades|marks|scores|results|turned in|handed in|lecture|\blec\b|slides|recording|video|section|\bsec\b|material|notes|summary|chapter|موعد|تسليم|واجب|تكليف|اسايمنت|أساينمنت|ريبورت|تقرير|بروجكت|مشروع|لاب|برزنتيشن|امتحان|كويز|ميدتيرم|فاينال|شيت|درجة|درجات|نتائج|نتيجة|تم التسليم|مطلوب|مرفق|لينك|رابط|محاضرة|محاضرات|سكشن|سلايدز|فيديو|ريكورد|تسجيل|ماتيريال|ملخص|ملف|شابتر/i;
-    const fileNameRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.(?:pdf|docx?|pptx?|xlsx?|csv|zip|rar|7z|mp4|mkv|mov|png|jpe?g|txt|java|py|cpp))/i;
     const fileCardSel = '[data-tid*="attachment"], [data-tid*="file-card"], [data-tid*="file-attachment"], [data-tid*="file-preview"], [aria-label*=".pdf" i], [aria-label*=".doc" i], [aria-label*=".ppt" i], [aria-label*=".mp4" i]';
     if (mainPane) {
       mainPane.querySelectorAll('[data-tid="channel-pane-message"], [data-tid="post-message-container"], [data-tid="chat-pane-message"], [data-tid*="assignment"], [data-test*="assignment"], article').forEach((node) => {
@@ -175,13 +174,19 @@ function detectActiveCourseAndPosts() {
         const seenCardNames = new Set(postLinkMeta.map((m) => m.name.toLowerCase()));
         node.querySelectorAll(fileCardSel).forEach((el) => {
           if (el.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) return;
-          const fm = [el.getAttribute('title'), el.getAttribute('aria-label'), el.textContent].filter(Boolean).join(' ').match(fileNameRe);
-          if (!fm) return;
-          const fname = clean(fm[1]);
-          if (!fname || seenCardNames.has(fname.toLowerCase())) return;
+          const fileNameReG = /([A-Za-z0-9\u0621-\u063A\u0641-\u064A\u0671-\u06D3 _().\-]{2,110}?\.(?:pdf|docx?|pptx?|xlsx?|csv|zip|rar|7z|mp4|mkv|mov|png|jpe?g|txt|java|py|cpp))(?![A-Za-z0-9])/gi;
           const linkEl = el.closest('a[href]') || el.querySelector('a[href]');
-          seenCardNames.add(fname.toLowerCase());
-          postLinkMeta.push({ url: (linkEl && linkEl.href && linkEl.href.startsWith('https://')) ? linkEl.href : location.href, name: fname.slice(0, 140) });
+          const href = (linkEl && linkEl.href && linkEl.href.startsWith('https://') && linkEl.href !== location.href) ? linkEl.href : '';
+          for (const rawSrc of [el.getAttribute('title'), el.getAttribute('aria-label'), el.textContent]) {
+            if (!rawSrc) continue;
+            const cand = String(rawSrc).replace(/The message has (?:an|\d+) attachments?\.?\s*/gi, ' ');
+            for (const fm of cand.matchAll(fileNameReG)) {
+              const fname = clean(fm[1]);
+              if (!fname || seenCardNames.has(fname.toLowerCase())) continue;
+              seenCardNames.add(fname.toLowerCase());
+              postLinkMeta.push({ url: href, name: fname.slice(0, 140) });
+            }
+          }
         });
         const postLinks = Array.from(new Set(postLinkMeta.map((m) => m.url).filter((u) => u && u !== location.href)));
         postLinks.forEach((l) => links.add(l));

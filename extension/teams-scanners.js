@@ -155,7 +155,6 @@ async function inlineFrameScanner(allowedGroups) {
   const postSelectors = ['[data-tid="channel-pane-message"]', '[data-tid="post-message-container"]', '[data-tid="chat-pane-message"]', '[data-tid*="channel-message"]', '[data-tid="message-body"]', '[role="listitem"][data-tid*="message"]', '[data-tid="control-message-renderer"]', '[data-tid*="assignment"]', '[data-test*="assignment"]', '[data-tid*="submission"]', '[class*="assignment-card"]', 'article'];
   const mainPane = document.querySelector('[data-tid="message-pane-list-viewport"]') || document.querySelector('[data-tid="channel-pane-viewport"]') || document.querySelector('[role="main"]') || document.body;
   const academicRe = /due|deadline|assign|hw|homework|project|report|lab|sheet|task|presentation|exam|quiz|midterm|final|submit|submission|upload|form|pdf|doc|ppt|xls|mp4|zip|points|grade|grades|marks|scores|results|turned in|handed in|lecture|\blec\b|slides|recording|video|section|\bsec\b|material|notes|summary|chapter|موعد|تسليم|واجب|تكليف|اسايمنت|أساينمنت|ريبورت|تقرير|بروجكت|مشروع|لاب|برزنتيشن|امتحان|كويز|ميدتيرم|فاينال|شيت|درجة|درجات|نتائج|نتيجة|تم التسليم|مطلوب|مرفق|لينك|رابط|نزل|محاضرة|محاضرات|سكشن|سلايدز|فيديو|ريكورد|تسجيل|ماتيريال|ملخص|ملف|شابتر/i;
-  const fileNameRe = /([A-Za-z0-9\u0600-\u06FF _().\-]{2,110}\.(?:pdf|docx?|pptx?|xlsx?|csv|zip|rar|7z|mp4|mkv|mov|png|jpe?g|txt|java|py|cpp))/i;
   const fileCardSel = '[data-tid*="attachment"], [data-tid*="file-card"], [data-tid*="file-attachment"], [data-tid*="file-preview"], [aria-label*=".pdf" i], [aria-label*=".doc" i], [aria-label*=".ppt" i], [aria-label*=".xls" i], [aria-label*=".mp4" i], [aria-label*=".zip" i], [title*=".pdf" i], [title*=".doc" i], [title*=".ppt" i], [title*=".mp4" i]';
 
   if (mainPane) {
@@ -187,15 +186,20 @@ async function inlineFrameScanner(allowedGroups) {
       const seenCardNames = new Set(postLinkMeta.map((m) => m.name.toLowerCase()));
       node.querySelectorAll(fileCardSel).forEach((el) => {
         if (el.closest('[data-tid*="reply-message"], [data-tid="reply-chain-item"]')) return;
-        const cand = [el.getAttribute('title'), el.getAttribute('aria-label'), el.textContent].filter(Boolean).join(' ');
-        const fm = cand.match(fileNameRe);
-        if (!fm) return;
-        const fname = cleanLabel(fm[1]);
-        if (!fname || seenCardNames.has(fname.toLowerCase())) return;
+        const fileNameReG = /([A-Za-z0-9\u0621-\u063A\u0641-\u064A\u0671-\u06D3 _().\-]{2,110}?\.(?:pdf|docx?|pptx?|xlsx?|csv|zip|rar|7z|mp4|mkv|mov|png|jpe?g|txt|java|py|cpp))(?![A-Za-z0-9])/gi;
         const linkEl = el.closest('a[href]') || el.querySelector('a[href]');
-        const href = (linkEl && linkEl.href && linkEl.href.startsWith('https://')) ? linkEl.href : location.href;
-        seenCardNames.add(fname.toLowerCase());
-        postLinkMeta.push({ url: href, name: fname.slice(0, 140) });
+        const href = (linkEl && linkEl.href && linkEl.href.startsWith('https://') && linkEl.href !== location.href) ? linkEl.href : '';
+        const sources = [el.getAttribute('title'), el.getAttribute('aria-label'), el.textContent];
+        for (const rawSrc of sources) {
+          if (!rawSrc) continue;
+          const cand = String(rawSrc).replace(/The message has (?:an|\d+) attachments?\.?\s*/gi, ' ');
+          for (const fm of cand.matchAll(fileNameReG)) {
+            const fname = cleanLabel(fm[1]);
+            if (!fname || seenCardNames.has(fname.toLowerCase())) continue;
+            seenCardNames.add(fname.toLowerCase());
+            postLinkMeta.push({ url: href, name: fname.slice(0, 140) });
+          }
+        }
       });
       const postLinks = Array.from(new Set(postLinkMeta.map((m) => m.url).filter((u) => u && u !== location.href)));
       postLinks.forEach((l) => links.add(l));
@@ -596,7 +600,6 @@ function isSharedTabSelectedOnly() {
   };
   const tabs = document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]');
   for (const el of tabs) {
-    if (el.getAttribute('aria-haspopup') === 'menu') continue;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0 || rect.top >= 260) continue;
     if (!isSharedTabText(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '')) continue;
@@ -659,9 +662,9 @@ function ensureSharedTabOpen(forceClick = false) {
   let fromOverflowMenu = false;
 
   // Pass 1: Channel [role="tab"] elements near top of viewport, preferring tablist that contains Posts
+  // Note: Teams v2 sets aria-haspopup="menu" on the Shared v [role="tab"] itself, so do NOT reject it here.
   const pass1 = Array.from(document.querySelectorAll('[role="tablist"] [role="tab"], [data-tid*="channel-header"] [role="tab"], [data-tid*="channel-tab"], [role="tab"]'));
   const pass1Matches = pass1.filter((el) => {
-    if (el.getAttribute('aria-haspopup') === 'menu') return false;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0 || rect.top >= 260) return false;
     return isSharedTabText(el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '');
@@ -713,7 +716,8 @@ function ensureSharedTabOpen(forceClick = false) {
     if (!fromOverflowMenu) {
       const innerCandidates = Array.from(foundTab.querySelectorAll('span, button')).filter((c) => {
         if (c.getAttribute && c.getAttribute('aria-haspopup') === 'menu') return false;
-        if (c.closest && c.closest('[aria-haspopup="menu"]')) return false;
+        const h = c.closest && c.closest('[aria-haspopup="menu"]');
+        if (h && h !== foundTab) return false;
         if (c.querySelector && c.querySelector('svg')) return false;
         return isSharedTabText(c.textContent || '');
       });
@@ -763,7 +767,65 @@ function ensureSharedTabOpen(forceClick = false) {
   return { switched: false, alreadyOpen: false, foundTab: false };
 }
 
-async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFallback = false, otherCourseNames = [], restOnly = false) {
+async function discoverTenantSpSitesAsync() {
+  const host = String(location.hostname || '').toLowerCase();
+  const isSp = /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(host);
+  if (!isSp) return { isSp: false, origin: '', mainTenantOrigin: '', sites: [] };
+  const mainTenantOrigin = location.origin.replace(/-my(\.sharepoint(?:-df)?\.com)$/i, '$1');
+  const isMyHost = /-my\.sharepoint(?:-df)?\.com$/i.test(host);
+  if (isMyHost) {
+    return { isSp: true, isMyHost: true, origin: location.origin, mainTenantOrigin, sites: [] };
+  }
+  const isSpAuthRedirect = (resp) => {
+    if (!resp || !resp.redirected) return false;
+    try {
+      const u = new URL(String(resp.url || ''));
+      return u.protocol === 'https:' && /^(?:login\.microsoftonline\.(?:com|us|de)|login\.windows\.net|login\.microsoft\.com|login\.live\.com|sts\.windows\.net|login\.chinacloudapi\.cn)$/i.test(u.hostname);
+    } catch {
+      return false;
+    }
+  };
+  try {
+    const qUrl = location.origin + "/_api/search/query?querytext=" + encodeURIComponent("'contentclass:STS_Site'") + "&selectproperties=" + encodeURIComponent("'Title,Path'") + "&rowlimit=100";
+    const resp = await fetch(qUrl, { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' });
+    if (resp.status === 401 || resp.status === 429 || isSpAuthRedirect(resp)) {
+      return { isSp: true, isMyHost: false, circuitBroken: true, status: (resp.status === 401 || resp.status === 429) ? resp.status : 401, origin: location.origin, mainTenantOrigin, sites: [] };
+    }
+    if (!resp.ok) return { isSp: true, isMyHost: false, origin: location.origin, mainTenantOrigin, sites: [] };
+    const data = await resp.json();
+    const rows = (data && data.d && data.d.query && data.d.query.PrimaryQueryResult && data.d.query.PrimaryQueryResult.RelevantResults && data.d.query.PrimaryQueryResult.RelevantResults.Table && (data.d.query.PrimaryQueryResult.RelevantResults.Table.Rows.results || data.d.query.PrimaryQueryResult.RelevantResults.Table.Rows)) || [];
+    const seen = new Set();
+    const sites = [];
+    for (const row of rows) {
+      const cells = (row && row.Cells && (row.Cells.results || row.Cells)) || [];
+      let title = '', path = '';
+      for (const c of cells) {
+        if (!c || !c.Key) continue;
+        if (c.Key === 'Title') title = String(c.Value || '').trim();
+        else if (c.Key === 'Path') path = String(c.Value || '').trim();
+      }
+      if (!path) continue;
+      try {
+        const u = new URL(path);
+        if (u.protocol !== 'https:' || u.origin !== location.origin) continue;
+        const decPath = decodeURIComponent(u.pathname).replace(/\/+$/, '');
+        const m = decPath.match(/^(\/(?:sites|teams)\/[^/?#]+)/i);
+        if (!m) continue;
+        const sitePath = m[1];
+        const siteUrl = u.origin + sitePath;
+        const key = siteUrl.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        sites.push({ title, siteUrl, sitePath });
+      } catch {}
+    }
+    return { isSp: true, isMyHost: false, origin: location.origin, mainTenantOrigin, sites };
+  } catch {
+    return { isSp: true, isMyHost: false, origin: location.origin, mainTenantOrigin, sites: [] };
+  }
+}
+
+async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFallback = false, otherCourseNames = [], restOnly = false, explicitSiteUrl = '') {
   const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const safeDecode = (s) => { try { return decodeURIComponent(String(s || '')); } catch { return String(s || ''); } };
   const isSpHost = (h) => /^(?:[a-z0-9-]+\.)*sharepoint(?:-df)?\.com$/i.test(String(h || ''));
@@ -978,10 +1040,13 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
   const spInfo = resolveSpSiteInfo();
   if (spInfo.siteUrl) results.siteUrl = spInfo.siteUrl;
 
-  if (isSp && spInfo.siteUrl && isSpUrl(spInfo.siteUrl)) {
+  if (isSp && ((spInfo.siteUrl && isSpUrl(spInfo.siteUrl)) || (explicitSiteUrl && isSpUrl(explicitSiteUrl)))) {
     try {
-      const sitePath = spInfo.sitePath;
-      const siteUrl = spInfo.siteUrl;
+      let sitePath = spInfo.sitePath;
+      let siteUrl = spInfo.siteUrl;
+      let webTitle = spInfo.webTitle;
+      let rootFolder = spInfo.rootFolder || '';
+      let usedExplicitSite = false;
       const skipList = Array.isArray(skipSiteUrls) ? skipSiteUrls.map((s) => String(s || '').toLowerCase()) : [];
 
       const isSpAuthRedirect = (resp) => {
@@ -995,7 +1060,24 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
       };
       const spFailStatus = (resp) => ((resp && (resp.status === 401 || resp.status === 429)) ? resp.status : 401);
 
-      let webTitle = spInfo.webTitle;
+      // Validate optional explicitSiteUrl (same-origin only)
+      if (explicitSiteUrl) {
+        try {
+          const eu = new URL(String(explicitSiteUrl).trim());
+          const ePathM = safeDecode(eu.pathname).match(/^(\/(?:sites|teams)\/[^/?#]+)/i);
+          const ePathClean = ePathM ? ePathM[1].replace(/\/+$/, '') : '';
+          const eBadSeg = !ePathClean || ePathClean.includes('\\') || /[\x00-\x1f\x7f]/.test(ePathClean) || ePathClean.split('/').some((s) => s === '..' || s === '.');
+          if (eu.protocol === 'https:' && eu.port === '' && isSpHost(eu.hostname) && eu.origin === location.origin && !eBadSeg) {
+            sitePath = ePathClean;
+            siteUrl = eu.origin + sitePath;
+            results.siteUrl = siteUrl;
+            rootFolder = sitePath + '/Shared Documents/General';
+            webTitle = '';
+            usedExplicitSite = true;
+          }
+        } catch {}
+      }
+
       if (!webTitle && siteUrl) {
         try {
           const wResp = await fetch(siteUrl + '/_api/web?$select=Title', { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' });
@@ -1010,32 +1092,109 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
         } catch {}
       }
 
-      const isAlreadySeen = Boolean(siteUrl && skipList.includes(siteUrl.toLowerCase()));
-      if (isAlreadySeen) {
-        return { skippedStale: true, siteUrl, activeCourse: webTitle, usedRest: false, files: [], folders: [] };
-      }
-      const matchesTargetStrict = courseFallback ? courseMatchesStrict(courseFallback, webTitle, sitePath, !isAlreadySeen) : true;
-      const matchedOtherCourse = (courseFallback && !matchesTargetStrict && Array.isArray(otherCourseNames))
+      const isAlreadySeen = !usedExplicitSite && Boolean(siteUrl && skipList.includes(siteUrl.toLowerCase()));
+      const matchesTargetStrict = usedExplicitSite || (courseFallback ? courseMatchesStrict(courseFallback, webTitle, sitePath, !isAlreadySeen) : true);
+      const matchedOtherCourse = (!usedExplicitSite && courseFallback && !matchesTargetStrict && Array.isArray(otherCourseNames))
         ? (otherCourseNames.find((oc) => oc && oc.toLowerCase() !== courseFallback.toLowerCase() && courseMatchesStrict(oc, webTitle, sitePath, true)) || '')
         : '';
-      if (matchedOtherCourse) {
-        return {
-          skippedStale: true,
-          staleOtherCourse: matchedOtherCourse,
-          mismatchInfo: { siteUrl, webTitle, sitePath, staleOtherCourse: matchedOtherCourse },
-          siteUrl,
-          activeCourse: webTitle,
-          usedRest: false,
-          files: [],
-          folders: [],
+      const isMismatch = !usedExplicitSite && Boolean(courseFallback && (webTitle || sitePath) && !courseMatchesSp(courseFallback, webTitle, sitePath, !isAlreadySeen, Boolean(allowUnseenFallback)));
+
+      // Inline same-origin stale-iframe rescue via SharePoint Search API
+      if (!usedExplicitSite && courseFallback && !/-my\.sharepoint(?:-df)?\.com$/i.test(location.hostname) && (isAlreadySeen || matchedOtherCourse || isMismatch)) {
+        const parseSearchRows = (data) => {
+          const rows = (data && data.d && data.d.query && data.d.query.PrimaryQueryResult && data.d.query.PrimaryQueryResult.RelevantResults && data.d.query.PrimaryQueryResult.RelevantResults.Table && (data.d.query.PrimaryQueryResult.RelevantResults.Table.Rows.results || data.d.query.PrimaryQueryResult.RelevantResults.Table.Rows)) || [];
+          const out = [], seenU = new Set();
+          for (const row of rows) {
+            const cells = (row && row.Cells && (row.Cells.results || row.Cells)) || [];
+            let title = '', path = '';
+            for (const c of cells) {
+              if (!c || !c.Key) continue;
+              if (c.Key === 'Title') title = String(c.Value || '').trim();
+              else if (c.Key === 'Path') path = String(c.Value || '').trim();
+            }
+            if (!path) continue;
+            try {
+              const u = new URL(path);
+              if (u.protocol !== 'https:' || u.origin !== location.origin) continue;
+              const dec = safeDecode(u.pathname).replace(/\/+$/, '');
+              const pm = dec.match(/^(\/(?:sites|teams)\/[^/?#]+)/i);
+              if (!pm) continue;
+              const sPath = pm[1];
+              const sUrl = u.origin + sPath;
+              if (seenU.has(sUrl.toLowerCase())) continue;
+              seenU.add(sUrl.toLowerCase());
+              out.push({ title, siteUrl: sUrl, sitePath: sPath });
+            } catch {}
+          }
+          return out;
         };
+        const pickSafeCandidate = (cands) => cands.find((cand) => {
+          if (skipList.includes(cand.siteUrl.toLowerCase())) return false;
+          if (!courseMatchesStrict(courseFallback, cand.title, cand.sitePath, false)) return false;
+          const conflicts = Array.isArray(otherCourseNames) && otherCourseNames.some((oc) => oc && oc.toLowerCase() !== courseFallback.toLowerCase() && courseMatchesStrict(oc, cand.title, cand.sitePath, false));
+          return !conflicts;
+        }) || null;
+
+        const isUnexpectedRedirect = (resp) => {
+          if (!resp || !resp.redirected) return false;
+          try { return new URL(String(resp.url || '')).origin !== location.origin; } catch { return true; }
+        };
+        let rescueSite = null;
+        try {
+          const q1 = location.origin + "/_api/search/query?querytext=" + encodeURIComponent("'contentclass:STS_Site'") + "&selectproperties=" + encodeURIComponent("'Title,Path'") + "&rowlimit=100";
+          const r1 = await fetch(q1, { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' });
+          if (r1.status === 401 || r1.status === 429 || isSpAuthRedirect(r1)) {
+            return { circuitBroken: true, status: spFailStatus(r1), siteUrl, activeCourse: results.activeCourse, usedRest: false, files: [], folders: [] };
+          }
+          if (r1.ok && !isUnexpectedRedirect(r1)) rescueSite = pickSafeCandidate(parseSearchRows(await r1.json()));
+          if (!rescueSite) {
+            const kqlOps = /^(?:and|or|not|near|onear|words|xrank)$/i;
+            const safeTokens = String(courseFallback || '').replace(/[^A-Za-z0-9\u0621-\u063A\u0641-\u064A\u0671-\u06D3 ]+/g, ' ').split(/\s+/).filter((t) => t.length >= 3 && !stopWords.has(t.toLowerCase()) && !kqlOps.test(t)).slice(0, 4);
+            if (safeTokens.length > 0) {
+              const quoted = safeTokens.map((t) => '"' + t + '"').join(' ');
+              const q2 = location.origin + "/_api/search/query?querytext=" + encodeURIComponent("'(contentclass:STS_Site OR contentclass:STS_Web) " + quoted + "'") + "&selectproperties=" + encodeURIComponent("'Title,Path'") + "&rowlimit=30";
+              const r2 = await fetch(q2, { headers: { Accept: 'application/json;odata=verbose' }, credentials: 'include' });
+              if (r2.status === 401 || r2.status === 429 || isSpAuthRedirect(r2)) {
+                return { circuitBroken: true, status: spFailStatus(r2), siteUrl, activeCourse: results.activeCourse, usedRest: false, files: [], folders: [] };
+              }
+              if (r2.ok && !isUnexpectedRedirect(r2)) rescueSite = pickSafeCandidate(parseSearchRows(await r2.json()));
+            }
+          }
+        } catch {}
+
+        if (rescueSite) {
+          siteUrl = rescueSite.siteUrl;
+          sitePath = rescueSite.sitePath;
+          webTitle = rescueSite.title || courseFallback;
+          rootFolder = sitePath + '/Shared Documents/General';
+          results.siteUrl = siteUrl;
+          results.resolvedViaTenantSearch = true;
+          usedExplicitSite = true;
+        }
       }
-      if (courseFallback && (webTitle || sitePath) && !courseMatchesSp(courseFallback, webTitle, sitePath, !isAlreadySeen, Boolean(allowUnseenFallback))) {
-        return { skippedMismatch: true, mismatchInfo: { siteUrl, webTitle, sitePath }, siteUrl, activeCourse: webTitle, usedRest: false, files: [], folders: [] };
+
+      if (!usedExplicitSite) {
+        if (isAlreadySeen) {
+          return { skippedStale: true, siteUrl, activeCourse: webTitle, usedRest: false, files: [], folders: [] };
+        }
+        if (matchedOtherCourse) {
+          return {
+            skippedStale: true,
+            staleOtherCourse: matchedOtherCourse,
+            mismatchInfo: { siteUrl, webTitle, sitePath, staleOtherCourse: matchedOtherCourse },
+            siteUrl,
+            activeCourse: webTitle,
+            usedRest: false,
+            files: [],
+            folders: [],
+          };
+        }
+        if (isMismatch) {
+          return { skippedMismatch: true, mismatchInfo: { siteUrl, webTitle, sitePath }, siteUrl, activeCourse: webTitle, usedRest: false, files: [], folders: [] };
+        }
       }
       if (!results.activeCourse && webTitle) results.activeCourse = webTitle;
 
-      let rootFolder = spInfo.rootFolder || '';
       if (!rootFolder && sitePath) rootFolder = sitePath + '/Shared Documents/General';
 
       let libRoot = '';
@@ -1137,6 +1296,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
           const fname = cleanBidi(rawFname) || rawFname;
           if (junkFileRe.test(fname) || skipExtRe.test(fname)) continue;
           const rel = f.ServerRelativeUrl || '';
+          if (rel && !isSafeSpRelPath(rel, effConfine)) continue;
           const relKey = rel.toLowerCase() || (normLabel + '|' + fname).toLowerCase();
           if (seenPaths.has(relKey)) continue;
           seenPaths.add(relKey);
@@ -1218,7 +1378,7 @@ async function scanSharedFrameAsync(courseFallback, skipSiteUrls, allowUnseenFal
                 || /\/(shared documents|siteassets|style library|formservertemplates|sitepages|preservationholdlibrary)$/i.test(lRoot);
               if (isSystemLib) continue;
               const isClassMaterials = /^(class materials|مواد الفئة)$/i.test(lTitle) || /\/class materials$/i.test(lRoot);
-              if (!sitePath || !isSafeSpRelPath(lRoot, sitePath)) continue;
+              if (!sitePath || !isSafeSpRelPath(lRoot, sitePath) || !lRoot.toLowerCase().startsWith(sitePath.toLowerCase() + '/')) continue;
               if (visitedFolders.has(lRoot.toLowerCase())) continue;
               await new Promise((r) => setTimeout(r, 600 + Math.floor(Math.random() * 400)));
               const targetLabel = isClassMaterials ? 'General / Class Materials' : ('General / ' + (lTitle || lRoot.split('/').pop()));

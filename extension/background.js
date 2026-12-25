@@ -231,6 +231,414 @@ function isAllowedTeamsOrSpSenderUrl(u) {
   }
 }
 
+const SP_HOST_RE = /^[a-z0-9-]+\.sharepoint(?:-df)?\.com$/i;
+const SP_STOP_WORDS = new Set(['fall', 'spring', 'summer', 'winter', '2024', '2025', '2026', '2027', '24', '25', '26', '27', 'anu', 'fcds', 'intro', 'introduction', 'to', 'and', 'of', 'the', 'in', 'for', 'level', 'course', 'shared', 'documents']);
+const SP_WEAK_TOKENS = new Set(['data', 'computer', 'science', 'sciences', 'programming', 'lab', 'labs', 'systems', 'system', 'general', 'project']);
+const SP_KQL_OPS_RE = /^(?:and|or|not|near|onear|words|xrank)$/i;
+
+function normalizeSpTenantOrigin(rawUrlOrHost) {
+  const s = String(rawUrlOrHost || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(/^https?:\/\//i.test(s) ? s : ('https://' + s));
+    if (u.protocol !== 'https:' || u.port !== '' || !SP_HOST_RE.test(u.hostname)) return '';
+    return u.origin.replace(/-my(\.sharepoint(?:-df)?\.com)$/i, '$1').replace(/-admin(\.sharepoint(?:-df)?\.com)$/i, '$1');
+  } catch {
+    return '';
+  }
+}
+
+async function spWorkerFetchJson(url, { tripOn401 = false, expectedOrigin = '' } = {}) {
+  let reqOrigin = '';
+  try {
+    const u = new URL(String(url || '').trim());
+    if (u.protocol !== 'https:' || u.port !== '' || !SP_HOST_RE.test(u.hostname)) return { ok: false, invalidUrl: true };
+    if (expectedOrigin && u.origin !== expectedOrigin) return { ok: false, invalidUrl: true };
+    reqOrigin = u.origin;
+  } catch {
+    return { ok: false, invalidUrl: true };
+  }
+  await TeamsSafetyBreaker.hydrate();
+  if (TeamsSafetyBreaker.isTripped()) {
+    return { ok: false, circuitBroken: true, status: TeamsSafetyBreaker.status };
+  }
+  try {
+    const resp = await fetch(url, {
+      headers: { Accept: 'application/json;odata=verbose' },
+      credentials: 'include',
+    });
+    if (resp.status === 429) {
+      TeamsSafetyBreaker.trip(429, 'HTTP 429 (معدل طلبات مرتفع)');
+      return { ok: false, circuitBroken: true, status: 429 };
+    }
+    if (resp.status === 401 || (resp.redirected && isAuthRedirectUrl(resp.url))) {
+      if (tripOn401) {
+        TeamsSafetyBreaker.trip(401, 'HTTP 401 (انتهاء/رفض الجلسة)');
+        return { ok: false, circuitBroken: true, status: 401 };
+      }
+      return { ok: false, authNeeded: true, status: 401 };
+    }
+    if (resp.redirected) {
+      try {
+        if (new URL(String(resp.url || '')).origin !== reqOrigin) {
+          return { ok: false, authNeeded: false, crossOriginRedirect: true };
+        }
+      } catch {
+        return { ok: false, crossOriginRedirect: true };
+      }
+    }
+    if (!resp.ok) return { ok: false, status: resp.status };
+    const data = await resp.json();
+    return { ok: true, data };
+  } catch {
+    return { ok: false, networkError: true };
+  }
+}
+
+function parseSpSearchSiteRows(data, expectedOrigin) {
+  const table = data && data.d && data.d.query && data.d.query.PrimaryQueryResult
+    && data.d.query.PrimaryQueryResult.RelevantResults
+    && data.d.query.PrimaryQueryResult.RelevantResults.Table;
+  const rows = (table && table.Rows && (table.Rows.results || table.Rows)) || [];
+  const seen = new Set();
+  const out = [];
+  for (const row of rows) {
+    const cells = (row && row.Cells && (row.Cells.results || row.Cells)) || [];
+    let title = '', path = '';
+    for (const c of cells) {
+      if (!c || !c.Key) continue;
+      if (c.Key === 'Title') title = String(c.Value || '').trim();
+      else if (c.Key === 'Path') path = String(c.Value || '').trim();
+    }
+    if (!path) continue;
+    try {
+      const u = new URL(path);
+      if (u.protocol !== 'https:' || !SP_HOST_RE.test(u.hostname)) continue;
+      if (expectedOrigin && u.origin !== expectedOrigin) continue;
+      let decPath = u.pathname;
+      try { decPath = decodeURIComponent(decPath); } catch {}
+      decPath = decPath.replace(/\/+$/, '');
+      const m = decPath.match(/^(\/(?:sites|teams)\/[^/?#]+)/i);
+      if (!m) continue;
+      const sitePath = m[1];
+      const siteUrl = u.origin + sitePath;
+      const key = siteUrl.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ title, siteUrl, sitePath });
+    } catch {}
+  }
+  return out;
+}
+
+function spSigTokens(raw) {
+  const spaced = String(raw || '').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, ' ');
+  return new Set(spaced.split(/\s+/).filter((t) => t.length >= 3 && !SP_STOP_WORDS.has(t)));
+}
+
+function spSiteMatchesCourseStrict(targetName, spTitle, spPath) {
+  if (!targetName) return false;
+  const cleanPath = String(spPath || '').replace(/^\/(?:sites|teams)\//i, '');
+  const tSlug = String(targetName).toLowerCase().replace(/[^a-z0-9\u0621-\u063A\u0641-\u064A\u0671-\u06D3]+/g, '');
+  const pSlug = cleanPath.toLowerCase().replace(/[^a-z0-9\u0621-\u063A\u0641-\u064A\u0671-\u06D3]+/g, '');
+  const wSlug = String(spTitle || '').toLowerCase().replace(/[^a-z0-9\u0621-\u063A\u0641-\u064A\u0671-\u06D3]+/g, '');
+  if (tSlug.length >= 3 && ((pSlug.length >= 3 && (tSlug.includes(pSlug) || pSlug.includes(tSlug))) || (wSlug.length >= 3 && (tSlug.includes(wSlug) || wSlug.includes(tSlug))))) return true;
+  const tToks = spSigTokens(targetName);
+  const sToks = new Set([...spSigTokens(spTitle), ...spSigTokens(cleanPath)]);
+  if (!tToks.size || !sToks.size) return false;
+  let strongHits = 0, weakHits = 0;
+  for (const tk of tToks) {
+    const matched = sToks.has(tk) || (tk.length >= 4 && ((pSlug && pSlug.includes(tk)) || (wSlug && wSlug.includes(tk))));
+    if (!matched) continue;
+    if (SP_WEAK_TOKENS.has(tk)) weakHits++;
+    else strongHits++;
+  }
+  return strongHits >= 1 || weakHits >= 2;
+}
+
+function spSiteExactScore(targetName, spTitle, spPath) {
+  const cleanPath = String(spPath || '').replace(/^\/(?:sites|teams)\//i, '');
+  const tSlug = String(targetName || '').toLowerCase().replace(/[^a-z0-9\u0621-\u063A\u0641-\u064A\u0671-\u06D3]+/g, '');
+  const pSlug = cleanPath.toLowerCase().replace(/[^a-z0-9\u0621-\u063A\u0641-\u064A\u0671-\u06D3]+/g, '');
+  const wSlug = String(spTitle || '').toLowerCase().replace(/[^a-z0-9\u0621-\u063A\u0641-\u064A\u0671-\u06D3]+/g, '');
+  if (!tSlug) return 0;
+  if (wSlug === tSlug || pSlug === tSlug) return 100;
+  const tToks = spSigTokens(targetName);
+  const sToks = new Set([...spSigTokens(spTitle), ...spSigTokens(cleanPath)]);
+  let hits = 0;
+  for (const tk of tToks) {
+    const bonus = SP_WEAK_TOKENS.has(tk) ? 1 : 2;
+    if (sToks.has(tk)) hits += bonus;
+    else if (tk.length >= 4 && ((pSlug && pSlug.includes(tk)) || (wSlug && wSlug.includes(tk)))) hits += 1;
+  }
+  return hits;
+}
+
+function matchCourseToTenantSite(courseName, sites, otherCourseNames = []) {
+  if (!courseName || !Array.isArray(sites) || !sites.length) return null;
+  const cLow = String(courseName).trim().toLowerCase();
+  const others = (Array.isArray(otherCourseNames) ? otherCourseNames : []).filter((o) => o && String(o).trim().toLowerCase() !== cLow);
+  let best = null;
+  let bestScore = 0;
+  for (const s of sites) {
+    if (!s || !s.siteUrl) continue;
+    if (!spSiteMatchesCourseStrict(courseName, s.title, s.sitePath)) continue;
+    const myScore = spSiteExactScore(courseName, s.title, s.sitePath);
+    const conflictBetter = others.some((oc) => spSiteMatchesCourseStrict(oc, s.title, s.sitePath) && spSiteExactScore(oc, s.title, s.sitePath) >= myScore);
+    if (conflictBetter) continue;
+    if (myScore > bestScore) {
+      bestScore = myScore;
+      best = s;
+    }
+  }
+  return best;
+}
+
+async function discoverTenantSpSitesInWorker(tenantOrigin, targetKeywords = '') {
+  const origin = normalizeSpTenantOrigin(tenantOrigin);
+  if (!origin) return { ok: false, sites: [] };
+  const q1 = origin + "/_api/search/query?querytext=" + encodeURIComponent("'contentclass:STS_Site'") + "&selectproperties=" + encodeURIComponent("'Title,Path'") + "&rowlimit=100";
+  const r1 = await spWorkerFetchJson(q1, { tripOn401: false, expectedOrigin: origin });
+  if (r1.circuitBroken) return { ok: false, circuitBroken: true, circuitStatus: r1.status, sites: [] };
+  if (r1.authNeeded) return { ok: false, authNeeded: true, sites: [] };
+  const sites = r1.ok ? parseSpSearchSiteRows(r1.data, origin) : [];
+  let q2Ok = false;
+  if (targetKeywords) {
+    const safeTokens = String(targetKeywords).replace(/[^A-Za-z0-9\u0621-\u063A\u0641-\u064A\u0671-\u06D3 ]+/g, ' ').split(/\s+/).filter((t) => t.length >= 3 && !SP_STOP_WORDS.has(t.toLowerCase()) && !SP_KQL_OPS_RE.test(t)).slice(0, 4);
+    if (safeTokens.length > 0) {
+      const quoted = safeTokens.map((t) => '"' + t + '"').join(' ');
+      const q2 = origin + "/_api/search/query?querytext=" + encodeURIComponent("'(contentclass:STS_Site OR contentclass:STS_Web) " + quoted + "'") + "&selectproperties=" + encodeURIComponent("'Title,Path'") + "&rowlimit=30";
+      const r2 = await spWorkerFetchJson(q2, { tripOn401: false, expectedOrigin: origin });
+      if (r2.circuitBroken) return { ok: false, circuitBroken: true, circuitStatus: r2.status, sites };
+      if (r2.authNeeded) return { ok: false, authNeeded: true, sites };
+      if (r2.ok) {
+        q2Ok = true;
+        const seen = new Set(sites.map((x) => x.siteUrl.toLowerCase()));
+        for (const extra of parseSpSearchSiteRows(r2.data, origin)) {
+          if (!seen.has(extra.siteUrl.toLowerCase())) {
+            seen.add(extra.siteUrl.toLowerCase());
+            sites.push(extra);
+          }
+        }
+      }
+    }
+  }
+  return { ok: Boolean(r1.ok || q2Ok), sites };
+}
+
+function spOdataEncode(p) {
+  return encodeURIComponent(String(p || '').replace(/'/g, "''"));
+}
+
+async function crawlSpSiteViaRestInWorker(rawSiteUrl, courseName, siteTitle = '', expectedTenantOrigin = '') {
+  let siteUrl = '', sitePath = '', origin = '';
+  try {
+    const u = new URL(String(rawSiteUrl || '').trim());
+    if (u.protocol !== 'https:' || u.port !== '' || !SP_HOST_RE.test(u.hostname)) return null;
+    if (/-(?:my|admin)\.sharepoint(?:-df)?\.com$/i.test(u.hostname)) return null;
+    if (expectedTenantOrigin && u.origin !== expectedTenantOrigin) return null;
+    let decPath = u.pathname;
+    try { decPath = decodeURIComponent(decPath); } catch { return null; }
+    const m = decPath.replace(/\/+$/, '').match(/^(\/(?:sites|teams)\/[^/?#]+)/i);
+    if (!m) return null;
+    const spath = m[1];
+    if (spath.includes('\\') || /[\x00-\x1f\x7f]/.test(spath) || spath.split('/').some((seg) => seg === '..' || seg === '.')) return null;
+    origin = u.origin;
+    sitePath = spath;
+    siteUrl = origin + sitePath;
+  } catch {
+    return null;
+  }
+
+  const cleanBidi = (s) => String(s || '').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim();
+  const junkFileRe = /^(~\$|\.|desktop\.ini$|thumbs\.db$)/i;
+  const skipExtRe = /\.(tmp|url|lnk)$/i;
+  const detectFileType = (fname) => {
+    const ext = (String(fname || '').split('?')[0].split('.').pop() || '').toLowerCase();
+    if (ext === 'pdf') return 'pdf';
+    if (['ppt', 'pptx', 'ppsx'].includes(ext)) return 'ppt';
+    if (['doc', 'docx', 'rtf', 'odt'].includes(ext)) return 'word';
+    if (['xls', 'xlsx', 'csv', 'ods'].includes(ext)) return 'excel';
+    if (['mp4', 'mkv', 'mov', 'avi', 'webm'].includes(ext)) return 'video';
+    if (['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) return 'image';
+    if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext)) return 'archive';
+    return 'other';
+  };
+  const isSafeRelPath = (rawP, confineBase) => {
+    const p = String(rawP || '').replace(/\/+$/, '');
+    let dec = p;
+    try { dec = decodeURIComponent(p); } catch { return false; }
+    if (!p || /[\x00-\x1f\x7f\\]/.test(dec) || dec.split('/').some((seg) => seg === '..' || seg === '.')) return false;
+    const base = String(confineBase || '').toLowerCase().replace(/\/+$/, '');
+    if (!base) return false;
+    const pLow = p.toLowerCase();
+    return pLow === base || pLow.startsWith(base + '/');
+  };
+  const asArray = (node) => {
+    if (!node) return [];
+    if (Array.isArray(node.results)) return node.results;
+    return Array.isArray(node) ? node : [];
+  };
+
+  let webSucceeded = false;
+  let circuitBroken = false;
+  let circuitStatus = 0;
+  let authNeeded = false;
+  const visitedFolders = new Set();
+  const seenFilePaths = new Set();
+  const seenDiscFolders = new Set();
+  const files = [];
+  const foldersSet = new Set();
+  const discoveredFolders = [];
+
+  const recordDiscFolder = (segs, modAt = '', modBy = '') => {
+    const cleanSegs = (segs || []).map((s) => cleanBidi(String(s || '').trim())).filter(Boolean);
+    if (!cleanSegs.length) return;
+    const fk = cleanSegs.join('/').toLowerCase();
+    if (seenDiscFolders.has(fk)) return;
+    seenDiscFolders.add(fk);
+    discoveredFolders.push({
+      folder: cleanSegs.join(' / '),
+      path: cleanSegs,
+      modifiedAt: String(modAt || ''),
+      modifiedBy: String(modBy || ''),
+    });
+  };
+
+  const fetchSpFolder = async (folderPath, labelPrefix, depth, confineRoot) => {
+    if (circuitBroken || authNeeded || visitedFolders.size >= MAX_FOLDERS_PER_COURSE) return false;
+    const effConfine = confineRoot || sitePath;
+    if (!isSafeRelPath(folderPath, effConfine)) return false;
+    const fpKey = String(folderPath || '').toLowerCase().replace(/\/+$/, '');
+    if (!fpKey || visitedFolders.has(fpKey)) return false;
+    visitedFolders.add(fpKey);
+    if (visitedFolders.size > 1) await humanDelay(600, 1000);
+    if (depth > 0 && labelPrefix) recordDiscFolder(labelPrefix.split('/'));
+
+    const apiPath = siteUrl + "/_api/web/GetFolderByServerRelativePath(decodedurl='" + spOdataEncode(folderPath) + "')?$expand=Folders,Files,Files/ModifiedBy";
+    let resp = await spWorkerFetchJson(apiPath, { tripOn401: webSucceeded, expectedOrigin: origin });
+    if (!resp.ok && !resp.circuitBroken && !resp.authNeeded && (resp.status === 400 || resp.status === 404 || resp.status === 501)) {
+      const apiLegacy = siteUrl + "/_api/web/GetFolderByServerRelativeUrl('" + spOdataEncode(folderPath) + "')?$expand=Folders,Files,Files/ModifiedBy";
+      resp = await spWorkerFetchJson(apiLegacy, { tripOn401: webSucceeded, expectedOrigin: origin });
+    }
+    if (resp.circuitBroken) { circuitBroken = true; circuitStatus = resp.status || 401; return false; }
+    if (resp.authNeeded) { authNeeded = true; return false; }
+    if (!resp.ok || !resp.data || !resp.data.d) return false;
+    webSucceeded = true;
+
+    const d = resp.data.d;
+    const spFiles = asArray(d.Files);
+    for (const f of spFiles) {
+      if (!f || !f.Name || !f.ServerRelativeUrl) continue;
+      const fname = cleanBidi(String(f.Name));
+      if (!fname || junkFileRe.test(fname) || skipExtRe.test(fname)) continue;
+      const srvUrl = String(f.ServerRelativeUrl);
+      if (!isSafeRelPath(srvUrl, effConfine)) continue;
+      if (seenFilePaths.has(srvUrl.toLowerCase())) continue;
+      seenFilePaths.add(srvUrl.toLowerCase());
+      const fSegs = (labelPrefix || 'General').split('/').map((s) => cleanBidi(s.trim())).filter(Boolean);
+      const restValueUrl = siteUrl + "/_api/web/GetFileByServerRelativePath(decodedurl='" + spOdataEncode(srvUrl) + "')/$value";
+      const dlUrl = siteUrl + '/_layouts/15/download.aspx?SourceUrl=' + encodeURIComponent(srvUrl);
+      const viewUrl = origin + srvUrl.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+      files.push({
+        name: fname.slice(0, 160),
+        folder: fSegs.join(' / ') || 'General',
+        folderPath: fSegs.length ? fSegs : ['General'],
+        fileType: detectFileType(fname),
+        courseGuess: courseName || siteTitle || '',
+        restValueUrl,
+        downloadUrl: dlUrl,
+        viewUrl,
+        sizeBytes: Number(f.Length || 0),
+        modifiedBy: (f.ModifiedBy && f.ModifiedBy.Title) ? String(f.ModifiedBy.Title) : '',
+        modifiedAt: f.TimeLastModified ? String(f.TimeLastModified).slice(0, 10) : '',
+        previewBase64: '',
+        previewMime: '',
+      });
+    }
+
+    const spFolders = asArray(d.Folders);
+    for (const sub of spFolders) {
+      if (circuitBroken || authNeeded || visitedFolders.size >= MAX_FOLDERS_PER_COURSE) break;
+      if (!sub || !sub.Name) continue;
+      const sname = cleanBidi(String(sub.Name));
+      if (!sname || sname === 'Forms' || sname.startsWith('_') || sname.startsWith('.')) continue;
+      if (depth === 0 || (depth === 1 && /^general$/i.test(labelPrefix))) foldersSet.add(sname);
+      const basePrefix = labelPrefix ? labelPrefix : (/^(class materials|مواد الفئة)$/i.test(sname) ? 'General' : '');
+      const nextLabel = basePrefix ? (basePrefix + ' / ' + sname) : sname;
+      recordDiscFolder(nextLabel.split('/'), sub.TimeLastModified ? String(sub.TimeLastModified).slice(0, 10) : '', '');
+      if (depth < MAX_CRAWL_DEPTH && sub.ServerRelativeUrl) {
+        const confinePrefix = String(effConfine).toLowerCase().replace(/\/+$/, '');
+        if (!String(sub.ServerRelativeUrl).toLowerCase().startsWith(confinePrefix + '/')) continue;
+        await fetchSpFolder(sub.ServerRelativeUrl, nextLabel, depth + 1, effConfine);
+      }
+    }
+    return true;
+  };
+
+  try {
+    const libRoot = sitePath + '/Shared Documents';
+    await fetchSpFolder(libRoot, '', 0, libRoot);
+    if (!circuitBroken && !authNeeded && files.length === 0) {
+      await fetchSpFolder(libRoot + '/General', 'General', 1, libRoot);
+    }
+
+    let cmLibCrawled = false;
+    if (!circuitBroken && !authNeeded) {
+      const listsApi = siteUrl + "/_api/web/lists?$filter=" + encodeURIComponent("BaseTemplate eq 101 and Hidden eq false") + "&$select=Title,RootFolder/ServerRelativeUrl&$expand=RootFolder";
+      const lResp = await spWorkerFetchJson(listsApi, { tripOn401: webSucceeded, expectedOrigin: origin });
+      if (lResp.circuitBroken) { circuitBroken = true; circuitStatus = lResp.status || 401; }
+      else if (lResp.authNeeded && !webSucceeded) { authNeeded = true; }
+      else if (lResp.ok && lResp.data && lResp.data.d) {
+        webSucceeded = true;
+        const lArr = asArray(lResp.data.d);
+        for (const lst of lArr) {
+          if (circuitBroken || visitedFolders.size >= MAX_FOLDERS_PER_COURSE) break;
+          const lTitle = cleanBidi(String((lst && lst.Title) || ''));
+          const lRoot = (lst && lst.RootFolder && lst.RootFolder.ServerRelativeUrl) ? String(lst.RootFolder.ServerRelativeUrl).replace(/\/+$/, '') : '';
+          if (!lRoot) continue;
+          const isSystemLib = /^(documents|shared documents|المستندات|site assets|style library|form templates|site pages|preservation hold library|drop off library|microfeed|content and structure reports)$/i.test(lTitle)
+            || /\/(shared documents|siteassets|style library|formservertemplates|sitepages|preservationholdlibrary)$/i.test(lRoot);
+          if (isSystemLib || !isSafeRelPath(lRoot, sitePath) || !lRoot.toLowerCase().startsWith(sitePath.toLowerCase() + '/')) continue;
+          if (visitedFolders.has(lRoot.toLowerCase())) continue;
+          const isClassMaterials = /^(class materials|مواد الفئة)$/i.test(lTitle) || /\/class materials$/i.test(lRoot);
+          await humanDelay(600, 1000);
+          const targetLabel = isClassMaterials ? 'General / Class Materials' : ('General / ' + (lTitle || lRoot.split('/').pop()));
+          const okCm = await fetchSpFolder(lRoot, targetLabel, 1, lRoot);
+          if (okCm && isClassMaterials) cmLibCrawled = true;
+        }
+      }
+    }
+    if (!circuitBroken && !authNeeded && !cmLibCrawled) {
+      for (const cand of [
+        { path: sitePath + '/Class Materials', confine: sitePath + '/Class Materials' },
+        { path: libRoot + '/General/Class Materials', confine: libRoot },
+        { path: libRoot + '/Class Materials', confine: libRoot },
+      ]) {
+        if (circuitBroken || visitedFolders.size >= MAX_FOLDERS_PER_COURSE) break;
+        if (visitedFolders.has(cand.path.toLowerCase())) continue;
+        const okCm = await fetchSpFolder(cand.path, 'General / Class Materials', 1, cand.confine);
+        if (okCm) break;
+      }
+    }
+  } catch {}
+
+  return {
+    usedRest: webSucceeded,
+    circuitBroken,
+    circuitStatus,
+    authNeeded,
+    siteUrl,
+    sharePointFrameId: null,
+    activeCourse: courseName || siteTitle || '',
+    channelUrl: siteUrl,
+    files,
+    folders: Array.from(foldersSet),
+    folderEntries: discoveredFolders,
+    discoveredFolders,
+  };
+}
+
 const autoDeepSharedCooldown = new Map();
 let autoDeepSharedBusy = false;
 
@@ -1231,8 +1639,9 @@ const SweepRunner = {
     }
   },
 
-  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = [], allowUnseenFallback = false, otherCourseNames = [], restOnly = false) {
-    const frameResults = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || [], Boolean(allowUnseenFallback), Array.isArray(otherCourseNames) ? otherCourseNames : [], Boolean(restOnly)] });
+  async scanSharedAcrossFrames(tabId, courseFallback, skipSiteUrls = [], allowUnseenFallback = false, otherCourseNames = [], restOnly = false, explicitSiteUrl = '', targetFrameId = null) {
+    const execTarget = (typeof targetFrameId === 'number') ? { tabId, frameIds: [targetFrameId] } : { tabId, allFrames: true };
+    const frameResults = await chrome.scripting.executeScript({ target: execTarget, func: scanSharedFrameAsync, args: [courseFallback || '', skipSiteUrls || [], Boolean(allowUnseenFallback), Array.isArray(otherCourseNames) ? otherCourseNames : [], Boolean(restOnly), String(explicitSiteUrl || '')] });
     const files = [], folders = new Set(), folderItemsMap = new Map(), discoveredFoldersMap = new Map();
     const debugFrames = [];
     const seenFileKeys = new Set();
@@ -1386,6 +1795,128 @@ const SweepRunner = {
     return { opened: false };
   },
 
+  async resolveTenantSpContext(tabId) {
+    let tenantOrigin = '';
+    let mainSpFrameId = null;
+    const sitesMap = new Map();
+    let circuitBroken = false;
+    let circuitStatus = 0;
+
+    try {
+      const res = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: discoverTenantSpSitesAsync });
+      for (const fr of res || []) {
+        const r = fr && fr.result;
+        if (!r || !r.isSp) continue;
+        if (r.circuitBroken) {
+          circuitBroken = true;
+          circuitStatus = r.status || 401;
+          TeamsSafetyBreaker.trip(circuitStatus, circuitStatus === 429 ? 'HTTP 429 (معدل طلبات مرتفع)' : 'HTTP 401 (انتهاء/رفض الجلسة)');
+        }
+        const normMain = normalizeSpTenantOrigin(r.mainTenantOrigin || r.origin);
+        if (normMain && (!tenantOrigin || !r.isMyHost)) tenantOrigin = normMain;
+        if (!r.isMyHost && typeof fr.frameId === 'number' && mainSpFrameId == null) {
+          mainSpFrameId = fr.frameId;
+        }
+        for (const s of (r.sites || [])) {
+          if (s && s.siteUrl && !sitesMap.has(s.siteUrl.toLowerCase())) {
+            sitesMap.set(s.siteUrl.toLowerCase(), s);
+          }
+        }
+      }
+    } catch {}
+
+    let workerAuthNeeded = false;
+    if (tenantOrigin) {
+      try {
+        const prev = await chrome.storage.local.get('lastSpTenantOrigin');
+        if (!prev || !prev.lastSpTenantOrigin || mainSpFrameId != null) {
+          await chrome.storage.local.set({ lastSpTenantOrigin: tenantOrigin });
+        }
+      } catch {}
+    } else {
+      try {
+        const st = await chrome.storage.local.get('lastSpTenantOrigin');
+        tenantOrigin = normalizeSpTenantOrigin(st && st.lastSpTenantOrigin);
+      } catch {}
+    }
+
+    if (tenantOrigin && !circuitBroken && !TeamsSafetyBreaker.isTripped()) {
+      const wr = await discoverTenantSpSitesInWorker(tenantOrigin);
+      if (wr.circuitBroken) {
+        circuitBroken = true;
+        circuitStatus = wr.circuitStatus || 401;
+      } else if (wr.authNeeded) {
+        workerAuthNeeded = true;
+      } else if (wr.ok) {
+        for (const s of (wr.sites || [])) {
+          if (s && s.siteUrl && !sitesMap.has(s.siteUrl.toLowerCase())) {
+            sitesMap.set(s.siteUrl.toLowerCase(), s);
+          }
+        }
+      }
+    }
+
+    return {
+      tenantOrigin,
+      mainSpFrameId,
+      workerAuthNeeded,
+      sites: Array.from(sitesMap.values()),
+      circuitBroken,
+      circuitStatus,
+    };
+  },
+
+  async tryDirectTenantCrawlForCourse(tabId, courseName, otherCourseNames = [], tenantCtx = null) {
+    if (!courseName || TeamsSafetyBreaker.isTripped()) return null;
+    const ctx = tenantCtx || await this.resolveTenantSpContext(tabId);
+    if (ctx.circuitBroken || TeamsSafetyBreaker.isTripped()) {
+      return { circuitBroken: true, circuitStatus: ctx.circuitStatus || TeamsSafetyBreaker.status || 401, activeCourse: courseName, files: [], folders: [], folderEntries: [] };
+    }
+    if (!ctx.tenantOrigin) return null;
+
+    let matched = matchCourseToTenantSite(courseName, ctx.sites, otherCourseNames);
+    if (!matched && !ctx.workerAuthNeeded) {
+      const extra = await discoverTenantSpSitesInWorker(ctx.tenantOrigin, courseName);
+      if (extra.circuitBroken) {
+        return { circuitBroken: true, circuitStatus: extra.circuitStatus || 401, activeCourse: courseName, files: [], folders: [], folderEntries: [] };
+      }
+      if (extra.authNeeded) ctx.workerAuthNeeded = true;
+      if (extra.ok && extra.sites.length) {
+        const seen = new Set(ctx.sites.map((s) => s.siteUrl.toLowerCase()));
+        for (const s of extra.sites) {
+          if (!seen.has(s.siteUrl.toLowerCase())) {
+            seen.add(s.siteUrl.toLowerCase());
+            ctx.sites.push(s);
+          }
+        }
+        matched = matchCourseToTenantSite(courseName, ctx.sites, otherCourseNames);
+      }
+    }
+    if (!matched || !matched.siteUrl) return null;
+
+    let wCrawl = null;
+    if (!ctx.workerAuthNeeded) {
+      wCrawl = await crawlSpSiteViaRestInWorker(matched.siteUrl, courseName, matched.title, ctx.tenantOrigin);
+      if (wCrawl && wCrawl.circuitBroken) return wCrawl;
+      if (wCrawl && wCrawl.authNeeded) ctx.workerAuthNeeded = true;
+      if (wCrawl && wCrawl.usedRest && (wCrawl.files.length > 0 || (wCrawl.folderEntries && wCrawl.folderEntries.length > 0))) {
+        return wCrawl;
+      }
+    }
+
+    // Fallback: if worker cookies were unavailable and a main SharePoint frame is mounted, crawl ONLY that frame
+    if ((!wCrawl || wCrawl.authNeeded) && ctx.mainSpFrameId != null) {
+      const fScan = await this.scanSharedAcrossFrames(tabId, courseName, [], false, otherCourseNames, true, matched.siteUrl, ctx.mainSpFrameId);
+      if (fScan && (fScan.circuitBroken || (fScan.usedRest && (fScan.files.length > 0 || (fScan.discoveredFolders && fScan.discoveredFolders.length > 0))))) {
+        return {
+          ...fScan,
+          folderEntries: fScan.discoveredFolders || [],
+        };
+      }
+    }
+    return wCrawl && wCrawl.usedRest ? wCrawl : null;
+  },
+
   async crawlSharedFolderTree(tabId, resolvedCourse, pathStack, currentFolders, progressLabel, basePct, skipSiteUrls, state) {
     if (this.stopRequested || TeamsSafetyBreaker.isTripped()) return;
     if (pathStack.length >= MAX_CRAWL_DEPTH) return;
@@ -1516,7 +2047,7 @@ const SweepRunner = {
     }
   },
 
-  async collectSharedForCourse(tabId, courseName, progressLabel, basePct, skipSiteUrls = []) {
+  async collectSharedForCourse(tabId, courseName, progressLabel, basePct, skipSiteUrls = [], tenantCtx = null, skipDirectFastPath = false) {
     const knownAll = await this.getKnownCourseNames();
     const otherCourseNames = knownAll.filter((c) => !courseName || c.toLowerCase() !== courseName.toLowerCase());
     const openState = await this.openSharedTabReliably(tabId);
@@ -1536,6 +2067,12 @@ const SweepRunner = {
       if (base.circuitBroken) break;
       if (base.usedRest && (base.files.length > 0 || attempt >= 2)) break;
       if (!base.usedRest && (base.files.length > 0 || base.folders.length > 0) && attempt >= 2) break;
+      if (!skipDirectFastPath && attempt === 1 && courseName && !base.usedRest && base.files.length === 0 && base.folders.length === 0) {
+        const direct = await this.tryDirectTenantCrawlForCourse(tabId, courseName, otherCourseNames, tenantCtx);
+        if (direct && (direct.circuitBroken || direct.files.length > 0 || (direct.folderEntries && direct.folderEntries.length > 0))) {
+          return direct;
+        }
+      }
     }
 
     const resolvedCourse = courseName || base.activeCourse;
@@ -1734,17 +2271,39 @@ const SweepRunner = {
       return { ok: true, addedCount: cAdd, updatedCount: cUpd, duplicateCount: cDup };
     };
 
+    const knownAll = await this.getKnownCourseNames();
+    let tenantCtx = await this.resolveTenantSpContext(tabId);
+    if (!tenantCtx.tenantOrigin && !this.stopRequested && !TeamsSafetyBreaker.isTripped()) {
+      await this.openSharedTabReliably(tabId);
+      await sleep(2000);
+      tenantCtx = await this.resolveTenantSpContext(tabId);
+    }
+
     for (let i = 0; i < confirmed.length; i++) {
       if (this.stopRequested) break;
       const cname = confirmed[i];
+      const otherCourseNames = knownAll.filter((c) => !cname || c.toLowerCase() !== cname.toLowerCase());
       const pct = Math.round(((i + 0.2) / confirmed.length) * (collectOnly ? 78 : 100));
       await this.updateState({ pct, label: (collectOnly ? 'مسح للكتالوج' : 'ملفات Shared') + ' (' + (i + 1) + '/' + confirmed.length + '): ' + cname });
-      const okNav = await this.navigateToCourse(tabId, cname);
-      if (!okNav) {
-        perCourseLog.push('⚠️ ' + cname + ': لم يُعثر على المادة في القائمة');
-        continue;
+
+      let shared = null;
+      if (tenantCtx && tenantCtx.tenantOrigin) {
+        const direct = await this.tryDirectTenantCrawlForCourse(tabId, cname, otherCourseNames, tenantCtx);
+        if (direct && (direct.circuitBroken || direct.files.length > 0 || (direct.folderEntries && direct.folderEntries.length > 0))) {
+          shared = direct;
+          if (!direct.circuitBroken && i < confirmed.length - 1) {
+            await humanDelay(2000, 3500);
+          }
+        }
       }
-      const shared = await this.collectSharedForCourse(tabId, cname, '(' + (i + 1) + '/' + confirmed.length + ') ' + cname, Math.min(95, pct + 8), seenSiteUrls);
+      if (!shared) {
+        const okNav = await this.navigateToCourse(tabId, cname);
+        if (!okNav) {
+          perCourseLog.push('⚠️ ' + cname + ': لم يُعثر على المادة في القائمة');
+          continue;
+        }
+        shared = await this.collectSharedForCourse(tabId, cname, '(' + (i + 1) + '/' + confirmed.length + ') ' + cname, Math.min(95, pct + 8), seenSiteUrls, tenantCtx, true);
+      }
       if (shared.circuitBroken || TeamsSafetyBreaker.isTripped()) {
         errs.push('تم إيقاف السحب مؤقتاً لحماية حساب Teams (HTTP ' + (shared.circuitStatus || TeamsSafetyBreaker.status || 401) + ')');
         perCourseLog.push('⚠️ ' + cname + ': إيقاف وقائي لحماية الجلسة');
@@ -2426,8 +2985,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         ].map((x) => String(x || '').trim()).filter((x) => x.length >= 3)));
         const otherCourseNames = knownAll.filter((c) => normCourse(c) !== cdKey);
         // Passive auto-crawl MUST be REST-only (never scrape DOM or hijack scroll position!)
-        const scan = await SweepRunner.scanSharedAcrossFrames(tabId, matchedCourse, [], false, otherCourseNames, true);
+        let scan = await SweepRunner.scanSharedAcrossFrames(tabId, matchedCourse, [], false, otherCourseNames, true);
         if (scan.circuitBroken || TeamsSafetyBreaker.isTripped()) return;
+        if (!scan.usedRest || (!scan.files.length && !scan.discoveredFolders.length)) {
+          const direct = await SweepRunner.tryDirectTenantCrawlForCourse(tabId, matchedCourse, otherCourseNames);
+          if (direct && direct.circuitBroken) return;
+          if (direct && direct.usedRest && (direct.files.length || (direct.folderEntries && direct.folderEntries.length))) {
+            scan = { ...direct, discoveredFolders: direct.folderEntries || direct.discoveredFolders || [] };
+          }
+        }
         if (!scan.usedRest || (!scan.files.length && !scan.discoveredFolders.length)) {
           // Record a 60s backoff so empty/DOM-only/stale tabs don't re-scan every pathname tweak
           await setCooldown(Date.now() - 4 * 60 * 1000);
