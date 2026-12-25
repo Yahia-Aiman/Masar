@@ -32,6 +32,7 @@
     adminToken: '',
     adminStatus: { checked: false, hasPasscode: false, envManaged: false, unlocked: false },
     adminError: '',
+    oneDrive: { enabled: false, folderPath: '', watching: false, lastScanAt: '', lastError: '', lastStats: null },
     deferredInstallPrompt: null,
   };
 
@@ -1244,9 +1245,97 @@
           envManaged: Boolean(data.envManaged),
           unlocked: Boolean(data.unlocked),
         };
+        if (state.adminStatus.unlocked) {
+          await fetchOneDriveStatus();
+        }
       }
     } catch {
       state.adminStatus.checked = true;
+    }
+  }
+
+  async function fetchOneDriveStatus() {
+    if (!state.adminToken || isMobileApp()) return;
+    try {
+      const resp = await fetch('/api/catalog/onedrive/status', {
+        cache: 'no-cache',
+        headers: apiHeaders(),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data.status) {
+          state.oneDrive = {
+            ...data.status,
+            folderPath: data.status.folderPath || data.savedPath || '',
+          };
+        }
+      } else if (resp.status === 401 || resp.status === 403) {
+        state.adminToken = '';
+        state.adminStatus.unlocked = false;
+      }
+    } catch {}
+  }
+
+  async function handleOneDriveConfigSubmit(form) {
+    const folderPath = String(form.querySelector('[name="folderPath"]')?.value || '').trim();
+    const enabled = Boolean(form.querySelector('[name="enabled"]')?.checked);
+    state.busyAction = true;
+    renderDialog();
+    try {
+      const resp = await fetch('/api/catalog/onedrive/config', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({ folderPath, enabled }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          state.adminToken = '';
+          state.adminStatus.unlocked = false;
+        }
+        if (data.status) state.oneDrive = data.status;
+        showToast(data.error || 'تعذر حفظ إعدادات OneDrive');
+        return;
+      }
+      if (data.status) state.oneDrive = data.status;
+      await loadCatalog(true);
+      showToast(enabled ? 'تم تفعيل المراقبة التلقائية لمجلد OneDrive ✓' : 'تم إيقاف مراقبة OneDrive');
+    } catch {
+      showToast('تعذر الاتصال بالخادم');
+    } finally {
+      state.busyAction = false;
+      renderDialog();
+    }
+  }
+
+  async function handleOneDriveScanNow() {
+    state.busyAction = true;
+    renderDialog();
+    try {
+      const resp = await fetch('/api/catalog/onedrive/scan-now', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({}),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          state.adminToken = '';
+          state.adminStatus.unlocked = false;
+        }
+        if (data.status) state.oneDrive = data.status;
+        showToast(data.error || 'تعذر فحص مجلد OneDrive');
+        return;
+      }
+      if (data.status) state.oneDrive = data.status;
+      await loadCatalog(true);
+      const st = data.status?.lastStats || {};
+      showToast(`تم فحص ${st.filesScanned || 0} ملف (${st.coursesScanned || 0} مادة) · أضيف ${st.lecturesAdded || 0} محاضرة ✓`);
+    } catch {
+      showToast('تعذر الاتصال بالخادم');
+    } finally {
+      state.busyAction = false;
+      renderDialog();
     }
   }
 
@@ -1283,8 +1372,7 @@
         unlocked: true,
       };
       showToast(mode === 'setup' ? 'تم تعيين كلمة مرور الأدمن وتفعيل لوحة الإدارة ✓' : 'تم تسجيل دخول الأدمن بنجاح ✓');
-      await loadCatalog(true);
-      await fetchLocalSources();
+      await Promise.all([loadCatalog(true), fetchLocalSources(), fetchOneDriveStatus()]);
     } catch {
       state.adminError = 'تعذر الاتصال بالخادم';
     } finally {
@@ -1801,6 +1889,37 @@
           .join('')
       : '<div class="mc-meta">لا توجد مواد في هذا القسم حالياً.</div>';
 
+    const od = state.oneDrive || {};
+    const odStats = od.lastStats || {};
+    const odBadge = od.watching
+      ? `مراقبة تلقائية نشطة ✓ (${Number(odStats.coursesScanned) || 0} مادة · ${Number(odStats.filesScanned) || 0} ملف)`
+      : 'غير مفعّلة حالياً';
+    const oneDriveHtml = !isMobileApp()
+      ? `
+      <form class="mc-section" id="mcAdminOneDriveForm">
+        <h4>مزامنة مجلد OneDrive التلقائية (أمان 100% — بدون أخطاء CORS)</h4>
+        <p class="mc-meta" style="margin-bottom:10px">اضغط <strong>Add shortcut to OneDrive</strong> مرة واحدة داخل Teams، ثم ضع مسار المجلد المحلي هنا — أي محاضرة أو PDF ينزل على جهازك يُرفع للكتالوج تلقائياً.</p>
+        <div class="mc-form-grid">
+          <div class="mc-field" style="grid-column:1 / -1">
+            <label>مسار مجلد المواد المتزامن على جهازك (OneDrive Local Folder)</label>
+            <input class="mc-input" name="folderPath" dir="ltr" value="${esc(od.folderPath || '')}" placeholder="C:\\Users\\Student\\OneDrive\\Teams">
+          </div>
+        </div>
+        <div class="mc-toolbar" style="margin-top:8px;flex-wrap:wrap;gap:8px">
+          <label class="mc-check-lbl">
+            <input type="checkbox" name="enabled" ${od.enabled ? 'checked' : ''}>
+            <span>تفعيل المراقبة التلقائية في الخلفية (${esc(odBadge)})</span>
+          </label>
+          <div class="mc-row-actions">
+            <button type="button" class="mc-btn" data-action="onedrive-scan" ${state.busyAction || !od.folderPath ? 'disabled' : ''}>فحص فوري الآن</button>
+            <button type="submit" class="mc-btn success" ${state.busyAction ? 'disabled' : ''}>حفظ إعدادات المراقبة</button>
+          </div>
+        </div>
+        ${od.lastError ? `<div class="mc-err-msg" style="margin-top:8px">${esc(od.lastError)}</div>` : ''}
+      </form>
+      `
+      : '';
+
     return `
       <div class="mc-status-bar">
         <span>وضع الأدمن مفعّل (v${state.catalog.version || 1}) — تحكّم كامل فيما يظهر «عندي» وما يظهر «لأصحابي».</span>
@@ -1808,6 +1927,8 @@
       </div>
 
       ${localSourcesHtml}
+
+      ${oneDriveHtml}
 
       <div class="mc-section">
         <div class="mc-toolbar">
@@ -1961,7 +2082,7 @@
         if (state.tab === 'admin') {
           await fetchAdminStatus();
           if (state.adminStatus.unlocked) {
-            await Promise.all([loadCatalog(true), fetchLocalSources()]);
+            await Promise.all([loadCatalog(true), fetchLocalSources(), fetchOneDriveStatus()]);
           }
         }
         renderDialog();
@@ -2049,6 +2170,13 @@
         }
       })
     );
+    dlg.querySelector('#mcAdminOneDriveForm')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      handleOneDriveConfigSubmit(e.currentTarget);
+    });
+    dlg.querySelector('[data-action="onedrive-scan"]')?.addEventListener('click', () => {
+      handleOneDriveScanNow();
+    });
     dlg.querySelector('#mcAdminCourseForm')?.addEventListener('submit', (e) => {
       e.preventDefault();
       handleAdminAddCourse(e.currentTarget);
@@ -2113,7 +2241,7 @@
     if (!dlg.open) dlg.showModal();
     await loadCatalog(false);
     if (state.adminStatus.unlocked) {
-      await fetchLocalSources();
+      await Promise.all([fetchLocalSources(), fetchOneDriveStatus()]);
     }
     renderDialog();
   }

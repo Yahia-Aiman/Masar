@@ -245,6 +245,13 @@
     return String(t?.whatsappGroup || (t?.sourceType === 'whatsapp' ? t?.sourceName : '') || 'واتساب عام').trim();
   }
 
+  function sanitizeCssColor(val) {
+    const s = String(val || '').trim();
+    if (/^#[0-9a-fA-F]{3,8}$/.test(s)) return s;
+    if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/.test(s)) return s;
+    return '';
+  }
+
   function normalizeRawMessage(raw, fallbackGroup) {
     const dir = raw?.direction === 'out' ? 'out' : 'in';
     const rawStatus = String(raw?.status || '').toLowerCase();
@@ -256,10 +263,12 @@
       externalMessageId: String(raw?.externalMessageId || '').trim(),
       groupName: String(raw?.groupName || fallbackGroup || '').trim(),
       sender: String(raw?.sender || (dir === 'out' ? 'أنت' : 'عضو في الجروب')).trim(),
+      senderColor: sanitizeCssColor(raw?.senderColor),
       direction: dir,
       status,
       text,
       timestamp: ts,
+      dateDivider: String(raw?.dateDivider || '').trim().slice(0, 48),
       quotedSender: String(raw?.quotedSender || '').trim(),
       quotedText: String(raw?.quotedText || '').trim(),
       attachments: Array.isArray(raw?.attachments) ? raw.attachments.map((a) => ({ ...a })) : [],
@@ -289,10 +298,29 @@
       if (existIdx >= 0) {
         const prev = out[existIdx];
         const mergedAtts = [...prev.attachments];
-        const seenAtt = new Set(mergedAtts.map((a) => String(a.id || a.name || '').toLowerCase()));
+        const attDedupKey = (a) => {
+          const nm = String(a?.name || '').trim().toLowerCase();
+          const loc = String(a?.localFileId || a?.originalUrl || '').trim().toLowerCase();
+          return nm || loc || String(a?.id || '').trim().toLowerCase();
+        };
+        const seenAttIdx = new Map();
+        mergedAtts.forEach((a, i) => {
+          const k = attDedupKey(a);
+          if (k) seenAttIdx.set(k, i);
+        });
         for (const a of msg.attachments) {
-          const ak = String(a.id || a.name || '').toLowerCase();
-          if (ak && !seenAtt.has(ak)) { mergedAtts.push(a); seenAtt.add(ak); }
+          const ak = attDedupKey(a);
+          if (!ak) continue;
+          if (seenAttIdx.has(ak)) {
+            const idxExist = seenAttIdx.get(ak);
+            const cur = mergedAtts[idxExist];
+            if ((!cur.localFileId && a.localFileId) || (!cur.originalUrl && a.originalUrl)) {
+              mergedAtts[idxExist] = { ...cur, ...a };
+            }
+          } else {
+            seenAttIdx.set(ak, mergedAtts.length);
+            mergedAtts.push(a);
+          }
         }
         const bestStatus = prev.direction === 'out'
           ? ((STATUS_RANK[msg.status] || 0) > (STATUS_RANK[prev.status] || 0) ? msg.status : prev.status)
@@ -303,6 +331,8 @@
           dueAt: prev.dueAt || msg.dueAt,
           attachments: mergedAtts,
           status: bestStatus,
+          senderColor: prev.senderColor || msg.senderColor,
+          dateDivider: prev.dateDivider || msg.dateDivider,
           quotedSender: prev.quotedSender || msg.quotedSender,
           quotedText: prev.quotedText || msg.quotedText,
         };
@@ -498,8 +528,9 @@
       (isFirstInBurst ? ' wa-burst-start wa-has-tail' : '');
 
     const tail = isFirstInBurst ? renderTailSvg(msg.direction) : '';
+    const resolvedSenderColor = sanitizeCssColor(msg.senderColor) || senderColor(msg.sender, isLight);
     const senderHtml = (msg.direction === 'in' && isFirstInBurst)
-      ? '<div class="wa-sender" dir="auto" style="color:' + senderColor(msg.sender, isLight) + '"><bdi>' + esc(msg.sender) + '</bdi></div>'
+      ? '<div class="wa-sender" dir="auto" style="color:' + esc(resolvedSenderColor) + '"><bdi>' + esc(msg.sender) + '</bdi></div>'
       : '';
 
     const quoteHtml = msg.quotedText
@@ -553,9 +584,11 @@
     const nowRef = opts.nowDate instanceof Date ? opts.nowDate : new Date();
     for (const msg of filtered) {
       const divInfo = formatChatDateDivider(msg.timestamp, nowRef);
-      if (divInfo.dayKey !== lastDayKey) {
-        parts.push('<div class="wa-date-divider" role="separator"><bdi>' + esc(divInfo.label) + '</bdi></div>');
-        lastDayKey = divInfo.dayKey;
+      const effectiveDayKey = divInfo.dayKey !== 'unknown' ? divInfo.dayKey : (msg.dateDivider || 'unknown');
+      const effectiveLabel = divInfo.dayKey !== 'unknown' ? divInfo.label : (msg.dateDivider || divInfo.label);
+      if (effectiveDayKey !== lastDayKey) {
+        parts.push('<div class="wa-date-divider" role="separator"><bdi>' + esc(effectiveLabel) + '</bdi></div>');
+        lastDayKey = effectiveDayKey;
         prevMsg = null;
       }
       parts.push(renderMessageBubble(msg, prevMsg, opts));

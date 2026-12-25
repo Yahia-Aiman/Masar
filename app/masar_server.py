@@ -43,6 +43,7 @@ import pdf_library  # noqa: E402
 import pdf_schedule_parser  # noqa: E402
 import release_builder  # noqa: E402
 import grades_engine  # noqa: E402
+import onedrive_watcher  # noqa: E402
 import sync_engine  # noqa: E402
 
 PORT = int(os.environ.get("MASAR_PORT", "47821"))
@@ -624,6 +625,8 @@ def default_db() -> dict:
             "dailyDigestHour": 8,
             "lastDailyDigestDate": "",
             "pdfLibraryDir": "",
+            "oneDriveWatchPath": "",
+            "oneDriveAutoSync": False,
             "autoDownloadPdfs": True,
             "maxAutoPdfMb": 25,
             "reviewInboxThreshold": "medium",
@@ -675,6 +678,16 @@ def _safe_wa_members_count(val) -> int:
     return max(0, min(100000, n))
 
 
+_WA_CSS_COLOR_RE = re.compile(
+    r"^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))\Z"
+)
+
+
+def _sanitize_wa_css_color(val) -> str:
+    s = str(val or "").strip()
+    return s if _WA_CSS_COLOR_RE.match(s) else ""
+
+
 def normalize_whatsapp_chats(raw_chats) -> dict:
     """Normalizes the DB['whatsappChats'] map cleanly (newest 25 groups, 150 msgs/group)."""
     if not isinstance(raw_chats, dict):
@@ -692,7 +705,7 @@ def normalize_whatsapp_chats(raw_chats) -> dict:
         if not clean_g or clean_g.lower() in _WA_FORBIDDEN_KEYS or not isinstance(entry, dict):
             continue
         msgs = []
-        for m in (entry.get("messages") or [])[-150:]:
+        for m in (entry.get("messages") or [])[-200:]:
             if not isinstance(m, dict):
                 continue
             direction = "out" if m.get("direction") == "out" else "in"
@@ -717,10 +730,12 @@ def normalize_whatsapp_chats(raw_chats) -> dict:
                 "externalMessageId": str(m.get("externalMessageId") or "").strip()[:240],
                 "groupName": clean_g,
                 "sender": str(m.get("sender") or ("أنت" if direction == "out" else "عضو في الجروب")).strip()[:100],
+                "senderColor": _sanitize_wa_css_color(m.get("senderColor")),
                 "direction": direction,
                 "status": status,
                 "text": text,
                 "timestamp": str(m.get("timestamp") or "").strip()[:60],
+                "dateDivider": str(m.get("dateDivider") or "").strip()[:48],
                 "quotedSender": str(m.get("quotedSender") or "").strip()[:100],
                 "quotedText": str(m.get("quotedText") or "").strip()[:300],
                 "attachments": clean_atts,
@@ -2206,6 +2221,7 @@ def upsert_whatsapp_chat_messages(
     members_count: int = 0,
     now_iso: str = "",
     skip_sig_dedup: bool = False,
+    stats_out: dict = None,
 ) -> tuple:
     """Upserts WhatsApp chat messages into db['whatsappChats'][group_name] with deduplication.
     Returns (changes_count, chat_entry, last_message_or_none).
@@ -2264,8 +2280,10 @@ def upsert_whatsapp_chat_messages(
 
     status_rank = {"sent": 1, "delivered": 2, "read": 3}
     last_msg = None
+    added_msgs = 0
+    dup_msgs = 0
 
-    for raw in (raw_messages or [])[:100]:
+    for raw in (raw_messages or [])[:200]:
         if not isinstance(raw, dict):
             continue
         direction = "out" if raw.get("direction") == "out" else "in"
@@ -2310,6 +2328,8 @@ def upsert_whatsapp_chat_messages(
             ts_iso = now_s
 
         ext_id = str(raw.get("externalMessageId") or "").strip()[:240]
+        sender_color = _sanitize_wa_css_color(raw.get("senderColor"))
+        date_divider = str(raw.get("dateDivider") or "").strip()[:48]
         q_sender = str(raw.get("quotedSender") or "").strip()[:100]
         q_text = str(raw.get("quotedText") or "").strip()[:300]
         linked_tid = str(raw.get("linkedTaskId") or "").strip()[:80]
@@ -2326,6 +2346,12 @@ def upsert_whatsapp_chat_messages(
             if direction == "out" and status_rank.get(status, 0) > status_rank.get(str(ex.get("status") or ""), 0):
                 ex["status"] = status
                 updated = True
+            if sender_color and not ex.get("senderColor"):
+                ex["senderColor"] = sender_color
+                updated = True
+            if date_divider and not ex.get("dateDivider"):
+                ex["dateDivider"] = date_divider
+                updated = True
             if linked_tid and not ex.get("linkedTaskId"):
                 ex["linkedTaskId"] = linked_tid
                 updated = True
@@ -2334,6 +2360,7 @@ def upsert_whatsapp_chat_messages(
                 updated = True
             if updated:
                 changes += 1
+            dup_msgs += 1
             last_msg = ex
             continue
 
@@ -2342,10 +2369,12 @@ def upsert_whatsapp_chat_messages(
             "externalMessageId": ext_id,
             "groupName": actual_key,
             "sender": sender,
+            "senderColor": sender_color,
             "direction": direction,
             "status": status,
             "text": text,
             "timestamp": ts_iso,
+            "dateDivider": date_divider,
             "quotedSender": q_sender,
             "quotedText": q_text,
             "attachments": clean_atts,
@@ -2357,13 +2386,17 @@ def upsert_whatsapp_chat_messages(
             ext_idx[ext_id] = new_idx
         sig_idx[sig] = new_idx
         changes += 1
+        added_msgs += 1
         last_msg = new_msg
 
-    # Keep chronologically sorted and capped at 150 latest messages per group
+    # Keep chronologically sorted and capped at 200 latest messages per group
     msgs.sort(key=lambda x: str(x.get("timestamp") or ""))
-    entry["messages"] = msgs[-150:]
+    entry["messages"] = msgs[-200:]
     if changes > 0:
         entry["lastSyncedAt"] = now_s
+    if isinstance(stats_out, dict):
+        stats_out["added"] = added_msgs
+        stats_out["duplicates"] = dup_msgs
 
     # Enforce max 25 groups
     if len(chats) > 25:
@@ -3026,9 +3059,11 @@ def ingest_synced_payload(payload: dict) -> dict:
                     duplicate_titles.append(fname)
 
         wa_chat_changes = 0
+        wa_chat_added = 0
+        wa_chat_dups = 0
         if source_type == "whatsapp":
             wa_grp_name = active_course or source_name
-            raw_chat_msgs = list(payload.get("chatMessages") or [])[:100]
+            raw_chat_msgs = list(payload.get("chatMessages") or [])[:200]
             if not raw_chat_msgs and raw_items:
                 for ri in raw_items:
                     if not isinstance(ri, dict):
@@ -3038,11 +3073,14 @@ def ingest_synced_payload(payload: dict) -> dict:
                         "direction": "out" if ri.get("direction") == "out" else "in",
                         "status": ri.get("status") or "",
                         "sender": ri.get("sender") or ri.get("author") or "",
+                        "senderColor": ri.get("senderColor") or "",
+                        "dateDivider": ri.get("dateDivider") or "",
                         "preMeta": ri.get("preMeta") or "",
                         "rawText": ri.get("rawText") or "",
                         "timestamp": ri.get("timestamp") or "",
                     })
             if wa_grp_name and (raw_chat_msgs or payload.get("groupSubtitle") or payload.get("membersCount")):
+                chat_stats = {}
                 wa_chat_changes, _entry, _last = upsert_whatsapp_chat_messages(
                     DB,
                     wa_grp_name,
@@ -3050,7 +3088,10 @@ def ingest_synced_payload(payload: dict) -> dict:
                     subtitle=str(payload.get("groupSubtitle") or ""),
                     members_count=payload.get("membersCount") or 0,
                     now_iso=now,
+                    stats_out=chat_stats,
                 )
+                wa_chat_added = int(chat_stats.get("added") or 0)
+                wa_chat_dups = int(chat_stats.get("duplicates") or 0)
 
         if courses_added > 0 or added_count > 0 or updated_count > 0 or review_queued_count > 0 or wa_chat_changes > 0:
             DB["settings"]["lastSyncAt"] = now
@@ -3125,6 +3166,8 @@ def ingest_synced_payload(payload: dict) -> dict:
         "addedCount": added_count,
         "updatedCount": updated_count,
         "duplicateCount": duplicate_count,
+        "chatAddedCount": wa_chat_added,
+        "chatDuplicateCount": wa_chat_dups,
         "reviewQueuedCount": review_queued_count,
         "duplicateTitles": duplicate_titles,
         "coursesAccepted": courses_added,
@@ -4098,6 +4141,25 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 })
             return
 
+        if p == "/api/catalog/onedrive/status":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            with DB_LOCK:
+                saved_path = str(DB["settings"].get("oneDriveWatchPath") or "")
+                saved_enabled = bool(DB["settings"].get("oneDriveAutoSync"))
+            self._send_json({
+                "ok": True,
+                "status": ONEDRIVE_WATCHER.get_status(),
+                "savedPath": saved_path,
+                "savedEnabled": saved_enabled,
+            })
+            return
+
         if p == "/api/system/diagnostics":
             with DB_LOCK:
                 db_size = DB_PATH.stat().st_size if DB_PATH.exists() else 0
@@ -4856,6 +4918,46 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "rejectedUploads": rejected_uploads,
                     "catalogVersion": int(cat.get("version") or 1),
                 })
+            return
+
+        if p == "/api/catalog/onedrive/config":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            folder_path = str(body.get("folderPath") or "").strip()[:500]
+            enabled = bool(body.get("enabled"))
+            res = ONEDRIVE_WATCHER.configure(folder_path, enabled)
+            if not res["ok"]:
+                self._send_json({"ok": False, "error": res["error"] or "تعذر تفعيل مراقبة المجلد", "status": res["status"]}, 400)
+                return
+            with DB_LOCK:
+                DB["settings"]["oneDriveWatchPath"] = folder_path
+                DB["settings"]["oneDriveAutoSync"] = enabled
+                DB["settings"]["updatedAt"] = iso_now()
+                cat_ver = int((DB.get("catalog") or {}).get("version") or 1)
+                save_db(DB)
+            self._send_json({"ok": True, "status": res["status"], "catalogVersion": cat_ver})
+            return
+
+        if p == "/api/catalog/onedrive/scan-now":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            res = ONEDRIVE_WATCHER.scan_now()
+            if not res["ok"]:
+                self._send_json({"ok": False, "error": res["error"] or "تعذر فحص مجلد OneDrive", "status": res["status"]}, 400)
+                return
+            with DB_LOCK:
+                cat_ver = int((DB.get("catalog") or {}).get("version") or 1)
+            self._send_json({"ok": True, "status": res["status"], "catalogVersion": cat_ver})
             return
 
         if p == "/api/catalog/publish-from-local":
@@ -6093,9 +6195,104 @@ if (!cfg.apiKey || !cfg.projectId) {{
         self._send_json({"error": "Not found"}, 404)
 
 
+MAX_ONEDRIVE_FILE_BYTES = 25 * 1024 * 1024
+MAX_ONEDRIVE_SCAN_BYTES = 150 * 1024 * 1024
+
+
+def _import_onedrive_courses_into_catalog(mapped_courses: list, seen_fingerprints: dict, real_root: str = "") -> dict:
+    """Imports discovered OneDrive local files into DB['catalog'] with SHA-256 deduplication and strict bounds."""
+    global SYNC_VERSION
+    to_import = []
+    pdfs_added = 0
+    total_ingested_bytes = 0
+    for c in (mapped_courses or []):
+        lectures = []
+        for f in (c.get("files") or []):
+            if total_ingested_bytes >= MAX_ONEDRIVE_SCAN_BYTES:
+                break
+            rel_key = str(f.get("relativePath") or "").lower()
+            fp = f"{f.get('sizeBytes', 0)}:{f.get('mtimeMs', 0)}"
+            if rel_key and seen_fingerprints.get(rel_key) == fp:
+                continue
+            abs_p = str(f.get("absolutePath") or "")
+            saved_url = ""
+            saved_name = str(f.get("fileName") or "file.pdf")[:160]
+            saved_size = int(f.get("sizeBytes") or 0)
+            saved_mime = str(f.get("mimeType") or "application/octet-stream")
+            if not abs_p:
+                continue
+            try:
+                real_p = onedrive_watcher._strip_win_extended_prefix(os.path.realpath(abs_p))
+                if real_root and not onedrive_watcher._is_within_root(real_p, real_root):
+                    continue
+                if not os.path.isfile(real_p):
+                    continue
+                with open(real_p, "rb") as fh:
+                    raw = fh.read(MAX_ONEDRIVE_FILE_BYTES + 1)
+                if not raw or len(raw) > MAX_ONEDRIVE_FILE_BYTES:
+                    continue
+                if total_ingested_bytes + len(raw) > MAX_ONEDRIVE_SCAN_BYTES:
+                    continue
+                b64 = base64.b64encode(raw).decode("ascii")
+                ok_f, info_f = _save_uploaded_base64_file(saved_name, b64, save_now=False)
+                if ok_f and isinstance(info_f, dict):
+                    saved_url = f"/api/files/{info_f['id']}"
+                    saved_size = int(info_f.get("sizeBytes") or len(raw))
+                    saved_mime = str(info_f.get("mimeType") or saved_mime)
+                    total_ingested_bytes += len(raw)
+                    if saved_mime == "application/pdf":
+                        pdfs_added += 1
+            except OSError as exc:
+                LOGGER.warning("OneDrive watcher failed to read %s: %s", saved_name, exc)
+                continue
+            if not saved_url:
+                continue
+            if rel_key:
+                seen_fingerprints[rel_key] = fp
+            lectures.append({
+                "title": str(f.get("lectureTitle") or saved_name)[:200],
+                "folder": str(f.get("folder") or "General")[:120],
+                "notes": f"مزامنة تلقائية من OneDrive ({f.get('folder') or 'General'})",
+                "files": [{"name": saved_name, "url": saved_url, "sizeBytes": saved_size, "mimeType": saved_mime}],
+            })
+        if lectures:
+            to_import.append({
+                "name": str(c.get("name") or "OneDrive Materials")[:120],
+                "teamsChannel": str(c.get("teamsChannel") or c.get("name") or "")[:120],
+                "lectures": lectures,
+            })
+
+    with DB_LOCK:
+        cat = DB.setdefault("catalog", catalog_engine.default_catalog())
+        if not to_import:
+            return {"lecturesAdded": 0, "pdfsAdded": 0, "catalogVersion": int(cat.get("version") or 1)}
+        stats = catalog_engine.import_extension_courses_to_catalog(cat, to_import, default_published=True)
+        SYNC_VERSION += 1
+        save_db(DB)
+        return {
+            "lecturesAdded": int(stats.get("lecturesAdded") or 0),
+            "pdfsAdded": pdfs_added,
+            "catalogVersion": int(cat.get("version") or 1),
+        }
+
+
+ONEDRIVE_WATCHER = onedrive_watcher.OneDriveAutoWatcher(
+    _import_onedrive_courses_into_catalog,
+    forbidden_roots=[str(ROOT_DIR), str(DATA_DIR), str(FILES_DIR), str(PDFS_DIR), str(APP_DIR)],
+)
+
+
 def main():
     global SERVER_INSTANCE
     ensure_sync_token_and_extension()
+    with DB_LOCK:
+        od_auto = bool(DB["settings"].get("oneDriveAutoSync"))
+        od_path = str(DB["settings"].get("oneDriveWatchPath") or "").strip()
+    if od_path:
+        try:
+            ONEDRIVE_WATCHER.configure(od_path, od_auto)
+        except Exception:
+            pass
     t = threading.Thread(target=reminder_worker_loop, daemon=True)
     t.start()
     tg_t = threading.Thread(target=telegram_polling_loop, daemon=True)

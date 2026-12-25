@@ -540,7 +540,8 @@ async function executePushSync(msg, sender) {
     const localWa = String(cfg.waGroups || '').split('\n').map((s) => s.trim()).filter(Boolean);
     const allowedWa = Array.from(new Set([...localWa, ...(cfg.remoteWaGroups || [])])).map((g) => String(g).toLowerCase()).filter(Boolean);
     const grpName = String(msg.activeCourse || msg.sourceName || '').trim().toLowerCase();
-    if (!fromInternal && (!grpName || allowedWa.length === 0 || !allowedWa.some((g) => grpName.includes(g)))) {
+    const isManualGroupSync = Boolean(msg.manualGroupSync && grpName && senderUrl.startsWith('https://web.whatsapp.com/'));
+    if (!fromInternal && !isManualGroupSync && (!grpName || allowedWa.length === 0 || !allowedWa.some((g) => grpName.includes(g)))) {
       return { ok: true, accepted: 0, skipped: true };
     }
   }
@@ -605,18 +606,28 @@ async function executePushSync(msg, sender) {
   const pageHash = pageText ? 'pg:' + simpleHash(activeCourse + '|' + pageText.slice(0, 4000)) : '';
   const shouldSendPageText = Boolean(pageText.length >= 20 && (msg.force || !sentSet.has(pageHash)));
 
-  const rawChatMsgs = Array.isArray(msg.chatMessages) ? msg.chatMessages.slice(-80) : [];
+  const rawChatMsgs = Array.isArray(msg.chatMessages) ? msg.chatMessages.slice(-200) : [];
   const sanitizedChatMsgs = (incomingSourceType === 'whatsapp' ? rawChatMsgs : [])
-    .filter((cm) => cm && typeof cm === 'object' && (cm.text || cm.externalMessageId))
+    .filter((cm) => cm && typeof cm === 'object' && (cm.text || cm.externalMessageId || (Array.isArray(cm.attachments) && cm.attachments.length)))
     .map((cm) => ({
       externalMessageId: String(cm.externalMessageId || '').slice(0, 160),
       direction: cm.direction === 'out' ? 'out' : 'in',
       status: cm.direction === 'out' && ['sent', 'delivered', 'read'].includes(String(cm.status || '')) ? String(cm.status) : (cm.direction === 'out' ? 'delivered' : ''),
       sender: String(cm.sender || '').slice(0, 80),
+      senderColor: String(cm.senderColor || '').slice(0, 40),
       preMeta: String(cm.preMeta || '').slice(0, 160),
-      text: String(cm.text || '').slice(0, 2000),
+      timestamp: String(cm.timestamp || '').slice(0, 60),
+      dateDivider: String(cm.dateDivider || '').slice(0, 48),
+      text: String(cm.text || '').slice(0, 2500),
       quotedSender: String(cm.quotedSender || '').slice(0, 80),
-      quotedText: String(cm.quotedText || '').slice(0, 240),
+      quotedText: String(cm.quotedText || '').slice(0, 300),
+      attachments: Array.isArray(cm.attachments)
+        ? cm.attachments.slice(0, 8).filter((a) => a && typeof a === 'object').map((a) => ({
+            name: String(a.name || 'مرفق').slice(0, 140),
+            originalUrl: String(a.originalUrl || a.url || '').startsWith('https://') ? String(a.originalUrl || a.url).slice(0, 600) : '',
+            kind: String(a.kind || '').slice(0, 24),
+          }))
+        : [],
     }));
 
   if (newCourses.length === 0 && filteredItems.length === 0 && filteredStructured.length === 0 && filteredSharedFiles.length === 0 && sanitizedChatMsgs.length === 0 && !shouldSendPageText) {
@@ -749,6 +760,8 @@ async function executePushSync(msg, sender) {
       addedCount: data.addedCount || 0,
       updatedCount: data.updatedCount || 0,
       duplicateCount: data.duplicateCount || 0,
+      chatAddedCount: data.chatAddedCount || 0,
+      chatDuplicateCount: data.chatDuplicateCount || 0,
       reviewQueuedCount: data.reviewQueuedCount || 0,
       duplicateTitles: Array.isArray(data.duplicateTitles) ? data.duplicateTitles : [],
       coursesAccepted: data.coursesAccepted || 0,

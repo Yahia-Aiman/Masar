@@ -12,6 +12,7 @@ Zero-dependency Python 3 stdlib implementation:
 import base64
 import datetime
 import json
+import re
 import threading
 import time
 import urllib.error
@@ -318,6 +319,16 @@ def _sanitize_cloud_url(u: str) -> str:
     return ""
 
 
+_WA_CLOUD_COLOR_RE = re.compile(
+    r"^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))\Z"
+)
+
+
+def _sanitize_wa_cloud_color(val) -> str:
+    s = str(val or "").strip()
+    return s if _WA_CLOUD_COLOR_RE.match(s) else ""
+
+
 def _compact_wa_msg(m: dict, group_name: str, text_cap: int = 800) -> dict | None:
     if not isinstance(m, dict):
         return None
@@ -342,10 +353,12 @@ def _compact_wa_msg(m: dict, group_name: str, text_cap: int = 800) -> dict | Non
         "externalMessageId": str(m.get("externalMessageId") or "").strip()[:160],
         "groupName": group_name[:120],
         "sender": str(m.get("sender") or ("أنت" if direction == "out" else "عضو في الجروب")).strip()[:80],
+        "senderColor": _sanitize_wa_cloud_color(m.get("senderColor")),
         "direction": direction,
         "status": status,
         "text": text,
         "timestamp": str(m.get("timestamp") or "").strip()[:60],
+        "dateDivider": str(m.get("dateDivider") or "").strip()[:48],
         "quotedSender": str(m.get("quotedSender") or "").strip()[:60],
         "quotedText": str(m.get("quotedText") or "").strip()[:160],
         "attachments": atts,
@@ -470,6 +483,12 @@ def _merge_whatsapp_chats(local_chats: dict, cloud_chats: dict) -> tuple:
                     if src_label == "cloud":
                         if status_rank.get(str(m.get("status") or ""), 0) > status_rank.get(str(ex.get("status") or ""), 0):
                             ex["status"] = m["status"]
+                            pulled += 1
+                        if m.get("senderColor") and not ex.get("senderColor"):
+                            ex["senderColor"] = m["senderColor"]
+                            pulled += 1
+                        if m.get("dateDivider") and not ex.get("dateDivider"):
+                            ex["dateDivider"] = m["dateDivider"]
                             pulled += 1
         c_keys = {str(m.get("externalMessageId") or m.get("id") or "") for m in c_msgs}
         if any(str(m.get("externalMessageId") or m.get("id") or "") not in c_keys for m in l_msgs):

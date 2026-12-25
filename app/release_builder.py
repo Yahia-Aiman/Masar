@@ -36,6 +36,7 @@ ALLOWED_APP_PY_FILES = (
     "masar_server.py",
     "catalog_engine.py",
     "grades_engine.py",
+    "onedrive_watcher.py",
     "extension_builder.py",
     "firebase_sync.py",
     "firebase_hosting_deploy.py",

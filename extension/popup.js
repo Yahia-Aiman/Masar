@@ -17,6 +17,9 @@ const manualCourseInput = $('manualCourseInput');
 const addCourseBtn = $('addCourseBtn');
 const saveCoursesBtn = $('saveCoursesBtn');
 const smartAllBtn = $('smartAllBtn');
+const syncWaGroupBtn = $('syncWaGroupBtn');
+const waScrollUpToggle = $('waScrollUpToggle');
+const waSyncStatus = $('waSyncStatus');
 const pdfBadge = $('pdfBadge');
 const pdfQueueText = $('pdfQueueText');
 const retryFailedPdfsBtn = $('retryFailedPdfsBtn');
@@ -69,7 +72,7 @@ function setProgress(show, pct = 0, label = '') {
 
 function setBusy(busy) {
   [
-    smartAllBtn, manageCoursesBtn, scanCoursesBtn, addCourseBtn, saveCoursesBtn,
+    smartAllBtn, syncWaGroupBtn, manageCoursesBtn, scanCoursesBtn, addCourseBtn, saveCoursesBtn,
     sweepPostsBtn, scanOpenPostsBtn, sweepSharedBtn, scanOpenSharedBtn,
     previewDiffCatalogBtn, publishAllCatalogBtn, publishOpenCatalogBtn, confirmDiffPublishBtn,
   ].forEach((b) => {
@@ -719,6 +722,61 @@ scanOpenPostsBtn.addEventListener('click', async () => {
 });
 
 scanOpenSharedBtn.addEventListener('click', () => { void startBackgroundJob('scan_shared_open', false); });
+
+// =========================================================
+// WHATSAPP WEB ONE-CLICK GROUP MIRROR SYNC
+// =========================================================
+if (syncWaGroupBtn) {
+  syncWaGroupBtn.addEventListener('click', async () => {
+    setBusy(true);
+    if (waSyncStatus) {
+      waSyncStatus.style.display = 'block';
+      waSyncStatus.style.color = 'var(--accent)';
+      waSyncStatus.textContent = 'جاري فحص رسائل الجروب المفتوح على WhatsApp Web...';
+    }
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const isWaTab = Boolean(tab && tab.id && tab.url && tab.url.startsWith('https://web.whatsapp.com/'));
+      if (!isWaTab) {
+        const msg = 'افتح جروب واتساب على https://web.whatsapp.com/ أولاً.';
+        if (waSyncStatus) { waSyncStatus.style.color = 'var(--bad)'; waSyncStatus.textContent = msg; }
+        setStatus(msg, 'err');
+        return;
+      }
+      const scrollUp = Boolean(waScrollUpToggle && waScrollUpToggle.checked);
+      setProgress(true, 45, scrollUp ? 'سحب الرسائل الأقدم ومزامنة الجروب...' : 'مراجعة رسائل الجروب الحالي...');
+      const res = await new Promise((resolve) => {
+        chrome.tabs.sendMessage(tab.id, { type: 'MASAR_WA_SYNC_CURRENT_GROUP', scrollUp }, (r) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: 'أعد تحميل تبويب WhatsApp Web (F5) ثم أعد المحاولة.' });
+          } else {
+            resolve(r || { ok: false, error: 'لم يرد سكربت واتساب.' });
+          }
+        });
+      });
+      if (!res.ok) {
+        if (waSyncStatus) { waSyncStatus.style.color = 'var(--bad)'; waSyncStatus.textContent = res.error || 'تعذر المزامنة'; }
+        setStatus('تعذر مزامنة جروب واتساب:\n' + (res.error || 'خطأ غير معروف'), 'err');
+        return;
+      }
+      const summaryLine =
+        'تمت مزامنة ' + (res.chatAddedCount || 0) + ' رسالة جديدة · تخطي ' + (res.chatDuplicateCount || 0) + ' مكررة' +
+        (res.addedCount ? (' · +' + res.addedCount + ' موعد/مهمة') : '');
+      if (waSyncStatus) {
+        waSyncStatus.style.color = 'var(--good)';
+        waSyncStatus.textContent = '✓ ' + (res.groupName || 'WhatsApp') + ': ' + summaryLine;
+      }
+      setStatus('تمت مزامنة جروب «' + (res.groupName || 'WhatsApp') + '» إلى مسار ✓\n• ' + summaryLine, 'ok');
+    } catch (e) {
+      const errTxt = 'خطأ: ' + (e && e.message ? e.message : String(e));
+      if (waSyncStatus) { waSyncStatus.style.color = 'var(--bad)'; waSyncStatus.textContent = errTxt; }
+      setStatus(errTxt, 'err');
+    } finally {
+      setProgress(false);
+      setBusy(false);
+    }
+  });
+}
 
 // =========================================================
 // RESILIENT BACKGROUND MULTI-COURSE & CATALOG JOBS
