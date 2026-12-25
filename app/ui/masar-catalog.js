@@ -2168,6 +2168,11 @@
       renderDialog();
     });
     dlg.querySelector('[data-action="check-delta"]')?.addEventListener('click', async () => {
+      if (!isMobileApp()) {
+        try {
+          await fetch('/api/catalog/sync-public', { method: 'POST', headers: apiHeaders(), body: '{}' });
+        } catch {}
+      }
       await runAutoDeltaSync(false);
       await loadCatalog(true);
       renderDialog();

@@ -319,6 +319,90 @@ class TestAdminStudioEngine(unittest.TestCase):
         tp_js = (ROOT / "app" / "ui" / "masar-timeline-planner.js").read_text(encoding="utf-8")
         self.assertIn("/^#[0-9a-fA-F]{6}$/", tp_js)
 
+    def test_shared_public_catalog_strips_private_and_syncs_to_second_account(self):
+        import json
+        import tempfile
+        from unittest import mock
+        import firebase_sync  # noqa: E402
+
+        admin_db = _make_db()
+        admin_db["gradeSheets"] = [{"id": "gs1", "records": {"2501001": {"score": 9}}}]
+        admin_db["catalog"]["courses"].append({
+            "id": "c_draft",
+            "name": "Hidden Draft Course",
+            "published": False,
+            "lectures": [],
+            "schedule": [],
+        })
+        admin_db["catalog"]["courses"][0]["lectures"] = [
+            {
+                "id": "lec_pub",
+                "title": "Public Lec 1",
+                "published": True,
+                "files": [
+                    {"id": "f_pub", "name": "pub.pdf", "url": "https://example.com/p.pdf", "published": True},
+                    {"id": "f_hid", "name": "hid.pdf", "url": "https://example.com/h.pdf", "published": False},
+                ],
+            },
+            {"id": "lec_hid", "title": "Hidden Lec", "published": False, "files": []},
+        ]
+        admin_db["catalog"]["courses"][0]["schedule"].append({
+            "id": "ex_hid", "title": "Hidden Exam", "type": "exam", "published": False
+        })
+
+        pub_snap = firebase_sync.build_public_catalog_snapshot(admin_db)
+        self.assertEqual(len(pub_snap["courses"]), 1)
+        self.assertEqual(pub_snap["courses"][0]["id"], "c1")
+        self.assertEqual(len(pub_snap["courses"][0]["lectures"]), 1)
+        self.assertEqual(len(pub_snap["courses"][0]["lectures"][0]["files"]), 1)
+        self.assertEqual(len(pub_snap["courses"][0]["schedule"]), 1)
+        self.assertNotIn("gradeSheets", pub_snap)
+        self.assertNotIn("Hidden Draft Course", json.dumps(pub_snap))
+
+        # Second student Google account starts with an empty catalog and pulls public/catalog
+        student_db = {
+            "settings": {
+                "firebaseConfig": {"apiKey": "k", "projectId": "p"},
+                "firebaseUid": "student_uid_2",
+                "firebaseRefreshToken": "rt_student",
+                "activeSemesterId": "sem_1",
+            },
+            "semesters": [{"id": "sem_1", "name": "Fall"}],
+            "courses": [],
+            "tasks": [],
+            "catalog": {"version": 1, "updatedAt": "", "courses": []},
+            "deletedIds": {},
+            "filesMeta": {},
+        }
+        pub_doc = {
+            "fields": {
+                "ownerUid": {"stringValue": "admin_uid_1"},
+                "payloadJson": {"stringValue": json.dumps(pub_snap, ensure_ascii=False)},
+            }
+        }
+
+        def fake_get(pid, path, tok):
+            if path == firebase_sync.PUBLIC_CATALOG_DOC_PATH:
+                return pub_doc
+            return None
+
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(firebase_sync, "exchange_refresh_token", return_value="tok_s"), \
+             mock.patch.object(firebase_sync, "firestore_get_doc", side_effect=fake_get), \
+             mock.patch.object(firebase_sync, "firestore_patch_doc", return_value={}):
+            res = firebase_sync.perform_bidirectional_sync(student_db, Path(td))
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["mergedDb"]["catalog"]["courses"]), 1)
+            self.assertEqual(res["mergedDb"]["catalog"]["courses"][0]["id"], "c1")
+
+        # Verify Firestore rules and copyFirestoreRules include exact-path public/catalog
+        rules_txt = (ROOT / "mobile" / "firestore.rules").read_text(encoding="utf-8")
+        app_js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
+        for txt in (rules_txt, app_js):
+            self.assertIn("match /public/catalog", txt)
+            self.assertIn("ownerUid == request.auth.uid", txt)
+            self.assertNotIn("{document=**}", txt)
+
     def test_paired_assets_csp_and_registration(self):
         paired = (
             "masar-timeline-planner.js",

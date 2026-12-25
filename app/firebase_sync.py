@@ -26,6 +26,8 @@ import sync_engine
 
 SECURE_TOKEN_URL = "https://securetoken.googleapis.com/v1/token"
 FIRESTORE_BASE = "https://firestore.googleapis.com/v1"
+PUBLIC_CATALOG_DOC_PATH = "public/catalog"
+MAX_PUBLIC_CATALOG_BYTES = 900_000
 
 SYNC_STATE_LOCK = threading.Lock()
 _CACHED_ID_TOKEN = {"token": "", "expiresAt": 0.0, "refreshToken": "", "rotatedRefreshToken": ""}
@@ -818,6 +820,119 @@ def sync_small_local_files(project_id: str, uid: str, id_token: str, db: dict, f
     return uploaded
 
 
+def build_public_catalog_snapshot(db: dict) -> dict:
+    """Builds a student-safe, published-only snapshot of the catalog (zero drafts/grades/studio)."""
+    cat = catalog_engine.normalize_catalog((db or {}).get("catalog"))
+    pub_courses = []
+    for c in (cat.get("courses") or []):
+        if not isinstance(c, dict) or not c.get("published", True):
+            continue
+        clean_c = dict(c)
+        clean_lecs = []
+        for lec in (c.get("lectures") or []):
+            if not isinstance(lec, dict) or lec.get("published") is False:
+                continue
+            cl = dict(lec)
+            cl["files"] = [
+                f for f in (lec.get("files") or [])
+                if isinstance(f, dict) and f.get("published") is not False
+            ]
+            clean_lecs.append(cl)
+        clean_c["lectures"] = clean_lecs
+        clean_c["schedule"] = [
+            s for s in (c.get("schedule") or [])
+            if isinstance(s, dict) and s.get("published") is not False
+        ]
+        pub_courses.append(clean_c)
+    return {
+        "version": int(cat.get("version") or 1),
+        "updatedAt": str(cat.get("updatedAt") or utc_now_iso()),
+        "courses": pub_courses,
+    }
+
+
+def merge_public_catalog_into_local(local_cat, public_cat) -> tuple:
+    """
+    Merges published courses from public/catalog into local catalog, preserving
+    local-only unpublished admin drafts. Returns (merged_catalog, pulled_bool).
+    """
+    loc = catalog_engine.normalize_catalog(local_cat)
+    pub = catalog_engine.normalize_catalog(public_cat) if isinstance(public_cat, dict) else None
+    if not pub or not pub.get("courses"):
+        return loc, False
+
+    loc_pub_courses = [c for c in loc["courses"] if c.get("published", True)]
+    loc_ver = int(loc.get("version") or 1)
+    pub_ver = int(pub.get("version") or 1)
+    loc_ts = parse_iso_ts(loc.get("updatedAt") or "")
+    pub_ts = parse_iso_ts(pub.get("updatedAt") or "")
+
+    should_pull = (not loc_pub_courses) or (pub_ver > loc_ver) or (pub_ver == loc_ver and pub_ts > loc_ts + 0.5)
+    if not should_pull:
+        return loc, False
+
+    pub_by_id = {c["id"]: c for c in pub["courses"] if c.get("published", True)}
+    drafts_only = [c for c in loc["courses"] if not c.get("published", True) and c["id"] not in pub_by_id]
+    merged_courses = list(pub_by_id.values()) + drafts_only
+    merged = {
+        "version": max(loc_ver, pub_ver),
+        "updatedAt": str(pub.get("updatedAt") or loc.get("updatedAt") or utc_now_iso()),
+        "courses": merged_courses,
+    }
+    return merged, True
+
+
+def pull_public_catalog(project_id: str, id_token: str) -> tuple:
+    """Reads public/catalog safely. Returns (catalog_dict_or_None, owner_uid)."""
+    if not (project_id and id_token):
+        return None, ""
+    try:
+        doc = firestore_get_doc(project_id, PUBLIC_CATALOG_DOC_PATH, id_token)
+        if not doc or not isinstance(doc.get("fields"), dict):
+            return None, ""
+        fields = doc["fields"]
+        owner_uid = str((fields.get("ownerUid") or {}).get("stringValue") or "").strip()
+        pj = str((fields.get("payloadJson") or {}).get("stringValue") or "")
+        if not pj:
+            return None, owner_uid
+        parsed = json.loads(pj)
+        if not isinstance(parsed, dict):
+            return None, owner_uid
+        return catalog_engine.normalize_catalog(parsed), owner_uid
+    except Exception:
+        return None, ""
+
+
+def push_public_catalog(db: dict) -> dict:
+    """Publishes the student-safe catalog snapshot to public/catalog (owner-locked)."""
+    settings = (db or {}).get("settings") or {}
+    cfg = settings.get("firebaseConfig") or {}
+    api_key = str(cfg.get("apiKey") or "").strip()
+    project_id = str(cfg.get("projectId") or "").strip()
+    uid = str(settings.get("firebaseUid") or "").strip()
+    refresh_token = str(settings.get("firebaseRefreshToken") or "").strip()
+    if not (api_key and project_id and uid and refresh_token):
+        return {"ok": False, "skipped": True, "error": "Cloud sync not signed in"}
+
+    pub_snap = build_public_catalog_snapshot(db)
+    payload_str = json.dumps(pub_snap, ensure_ascii=False)
+    if len(payload_str.encode("utf-8")) > MAX_PUBLIC_CATALOG_BYTES:
+        return {"ok": False, "error": "Public catalog exceeds Firestore 900KB limit"}
+
+    try:
+        id_token = exchange_refresh_token(api_key, refresh_token)
+        fields = {
+            "payloadJson": {"stringValue": payload_str},
+            "version": {"integerValue": str(int(pub_snap.get("version") or 1))},
+            "updatedAt": {"stringValue": str(pub_snap.get("updatedAt") or utc_now_iso())[:40]},
+            "ownerUid": {"stringValue": uid},
+        }
+        firestore_patch_doc(project_id, PUBLIC_CATALOG_DOC_PATH, id_token, fields)
+        return {"ok": True, "version": int(pub_snap.get("version") or 1), "courseCount": len(pub_snap["courses"])}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+
+
 def perform_bidirectional_sync(db: dict, files_dir: Path) -> dict:
     """
     Runs a full pull -> merge -> push cycle against Firebase Firestore.
@@ -903,7 +1018,34 @@ def perform_bidirectional_sync(db: dict, files_dir: Path) -> dict:
                 raise
         pushed = True
 
-    # 4. Mirror small PC-uploaded attachments to Firestore subcollection for Mobile access
+    # 4. Sync Shared Public Catalog (read for all signed-in students; write only if owner)
+    try:
+        pub_cat, pub_owner = pull_public_catalog(project_id, id_token)
+        if pub_cat and pub_cat.get("courses"):
+            merged_cat, cat_pulled = merge_public_catalog_into_local(merged_db.get("catalog"), pub_cat)
+            if cat_pulled:
+                merged_db["catalog"] = merged_cat
+                pulled += 1
+        local_pub = build_public_catalog_snapshot(merged_db)
+        if local_pub.get("courses") and (not pub_owner or pub_owner == uid):
+            pub_ver = int((pub_cat or {}).get("version") or 0)
+            pub_ts = parse_iso_ts((pub_cat or {}).get("updatedAt") or "")
+            loc_ver = int(local_pub.get("version") or 1)
+            loc_ts = parse_iso_ts(local_pub.get("updatedAt") or "")
+            if (pub_cat is None) or (loc_ver > pub_ver) or (loc_ver == pub_ver and loc_ts > pub_ts + 0.5):
+                p_str = json.dumps(local_pub, ensure_ascii=False)
+                if len(p_str.encode("utf-8")) <= MAX_PUBLIC_CATALOG_BYTES:
+                    pub_fields = {
+                        "payloadJson": {"stringValue": p_str},
+                        "version": {"integerValue": str(loc_ver)},
+                        "updatedAt": {"stringValue": str(local_pub.get("updatedAt") or now_iso)[:40]},
+                        "ownerUid": {"stringValue": uid},
+                    }
+                    firestore_patch_doc(project_id, PUBLIC_CATALOG_DOC_PATH, id_token, pub_fields)
+    except Exception:
+        pass
+
+    # 5. Mirror small PC-uploaded attachments to Firestore subcollection for Mobile access
     files_uploaded = sync_small_local_files(project_id, uid, id_token, merged_db, files_dir)
 
     with SYNC_STATE_LOCK:

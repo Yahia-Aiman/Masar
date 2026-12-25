@@ -783,6 +783,36 @@ async function pullStateFromCloudServer({ forceServer = true, skipRender = false
           if (merged.newlyArrived && merged.newlyArrived.length > 0) notifyNewSyncedItems(merged.newlyArrived);
         }
       }
+      // Pull Shared Public Catalog (published by Admin, readable by all signed-in Google accounts)
+      try {
+        const pubRef = fbModules.doc(fbDb, 'public', 'catalog');
+        const pubSnap = (forceServer && typeof fbModules.getDocFromServer === 'function')
+          ? await fbModules.getDocFromServer(pubRef)
+          : await fbModules.getDoc(pubRef);
+        if (pubSnap && pubSnap.exists && pubSnap.exists()) {
+          const pubPj = pubSnap.data()?.payloadJson;
+          if (pubPj) {
+            const pubCat = JSON.parse(pubPj);
+            if (pubCat && Array.isArray(pubCat.courses) && pubCat.courses.length) {
+              const locCat = (dbState.catalog && Array.isArray(dbState.catalog.courses))
+                ? dbState.catalog
+                : { version: 0, updatedAt: '', courses: [] };
+              const pubVer = Number(pubCat.version || 1);
+              const locVer = Number(locCat.version || 0);
+              const pubTs = parseTs(pubCat.updatedAt || '');
+              const locTs = parseTs(locCat.updatedAt || '');
+              if (locCat.courses.length === 0 || pubVer > locVer || (pubVer === locVer && pubTs > locTs)) {
+                dbState.catalog = {
+                  version: Math.max(locVer, pubVer),
+                  updatedAt: pubCat.updatedAt || isoNow(),
+                  courses: pubCat.courses.filter((c) => c && c.published !== false)
+                };
+                saveLocalState();
+              }
+            }
+          }
+        }
+      } catch {}
       if (window.MasarCatalog?.runAutoDeltaSync) {
         void window.MasarCatalog.runAutoDeltaSync(false).catch(() => {});
       }

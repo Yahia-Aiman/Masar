@@ -4836,6 +4836,37 @@ if (!cfg.apiKey || !cfg.projectId) {{
             return
 
         # --- Admin-Curated Course Catalog & Offline Delta Sync ---
+        if p == "/api/catalog/sync-public":
+            with DB_LOCK:
+                s = DB.get("settings") or {}
+                cfg = dict(s.get("firebaseConfig") or {})
+                api_key = str(cfg.get("apiKey") or "").strip()
+                project_id = str(cfg.get("projectId") or "").strip()
+                uid = str(s.get("firebaseUid") or "").strip()
+                refresh_token = str(s.get("firebaseRefreshToken") or "").strip()
+            if not (api_key and project_id and uid and refresh_token):
+                self._send_json({"ok": False, "skipped": True, "error": "سجّل الدخول بحساب Google أولاً لمزامنة الكتالوج المشترك."}, 200)
+                return
+            try:
+                id_token = firebase_sync.exchange_refresh_token(api_key, refresh_token)
+                pub_cat, _owner = firebase_sync.pull_public_catalog(project_id, id_token)
+            except Exception:
+                self._send_json({"ok": False, "error": "تعذر الاتصال بكتالوج السحابة الآن."}, 502)
+                return
+            with DB_LOCK:
+                pulled = False
+                if pub_cat and pub_cat.get("courses"):
+                    merged_cat, pulled = firebase_sync.merge_public_catalog_into_local(DB.get("catalog"), pub_cat)
+                    if pulled:
+                        DB["catalog"] = merged_cat
+                        SYNC_VERSION += 1
+                        save_db(DB)
+                cat_now = DB.get("catalog") or catalog_engine.default_catalog()
+                ver = int(cat_now.get("version") or 1)
+                cnt = len([c for c in (cat_now.get("courses") or []) if isinstance(c, dict) and c.get("published", True)])
+            self._send_json({"ok": True, "pulled": pulled, "version": ver, "courseCount": cnt})
+            return
+
         if p == "/api/catalog/delta":
             loc_vers = body.get("courseVersions") if isinstance(body.get("courseVersions"), dict) else {}
             with DB_LOCK:
@@ -5208,6 +5239,13 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 if res.get("ok") and p not in ("/api/admin/studio/paste", "/api/admin/studio/preview-student"):
                     SYNC_VERSION += 1
                     save_db(DB)
+            if res.get("ok") and p in (
+                "/api/admin/studio/publish",
+                "/api/admin/studio/rollback",
+                "/api/admin/studio/trash",
+                "/api/admin/studio/restore",
+            ):
+                _trigger_public_catalog_push_async()
             self._send_json(res, int(res.get("status", 200 if res.get("ok") else 400)))
             return
 
@@ -5333,12 +5371,14 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     cat, normalized_courses, default_published=default_pub
                 )
                 save_db(DB)
-                self._send_json({
-                    "ok": True,
-                    "stats": stats,
-                    "rejectedUploads": rejected_uploads,
-                    "catalogVersion": int(cat.get("version") or 1),
-                })
+                cat_ver = int(cat.get("version") or 1)
+            _trigger_public_catalog_push_async()
+            self._send_json({
+                "ok": True,
+                "stats": stats,
+                "rejectedUploads": rejected_uploads,
+                "catalogVersion": cat_ver,
+            })
             return
 
         if p == "/api/catalog/onedrive/config":
@@ -5408,7 +5448,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     task_ids=task_ids,
                 )
                 save_db(DB)
-                self._send_json({"ok": True, "stats": stats, "catalogVersion": stats["catalogVersion"]})
+                cat_ver = stats["catalogVersion"]
+            _trigger_public_catalog_push_async()
+            self._send_json({"ok": True, "stats": stats, "catalogVersion": cat_ver})
             return
 
         if p.startswith("/api/catalog/courses/") and p.endswith("/visibility"):
@@ -5434,7 +5476,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 cat["version"] = int(cat.get("version") or 1) + 1
                 cat["updatedAt"] = now
                 save_db(DB)
-                self._send_json({"ok": True, "course": course, "catalogVersion": cat["version"]})
+                cat_ver = cat["version"]
+            _trigger_public_catalog_push_async()
+            self._send_json({"ok": True, "course": course, "catalogVersion": cat_ver})
             return
 
         if p == "/api/catalog/courses":
@@ -5478,34 +5522,38 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     cat["version"] = int(cat.get("version") or 1) + 1
                     cat["updatedAt"] = now
                     save_db(DB)
-                    self._send_json({"ok": True, "course": existing, "catalogVersion": cat["version"]})
-                    return
-                code = str(body.get("code") or "").strip().upper()[:24]
-                clean_slug = re.sub(r"[^a-z0-9]+", "", code.lower())
-                cid = f"cat_{clean_slug}_{secrets.token_hex(2)}" if clean_slug else safe_id("cat")
-                idx = len(courses)
-                course = {
-                    "id": cid,
-                    "code": code or f"CRS{100 + idx}",
-                    "name": name,
-                    "instructor": str(body.get("instructor") or "").strip()[:120],
-                    "department": str(body.get("department") or "الكتالوج المركزي").strip()[:120],
-                    "color": sanitize_hex_color(body.get("color"), catalog_engine.COURSE_COLORS[idx % len(catalog_engine.COURSE_COLORS)]),
-                    "icon": str(body.get("icon") or catalog_engine.COURSE_ICONS[idx % len(catalog_engine.COURSE_ICONS)]).strip()[:40],
-                    "teamsChannel": str(body.get("teamsChannel") or "").strip()[:120],
-                    "whatsappGroup": str(body.get("whatsappGroup") or "").strip()[:120],
-                    "scheduleSummary": str(body.get("scheduleSummary") or "").strip()[:240],
-                    "published": bool(body.get("published", True)),
-                    "version": 1,
-                    "updatedAt": now,
-                    "lectures": [],
-                    "schedule": [],
-                }
-                courses.append(course)
-                cat["version"] = int(cat.get("version") or 1) + 1
-                cat["updatedAt"] = now
-                save_db(DB)
-                self._send_json({"ok": True, "course": course, "catalogVersion": cat["version"]})
+                    course_out = existing
+                    cat_ver = cat["version"]
+                else:
+                    code = str(body.get("code") or "").strip().upper()[:24]
+                    clean_slug = re.sub(r"[^a-z0-9]+", "", code.lower())
+                    cid = f"cat_{clean_slug}_{secrets.token_hex(2)}" if clean_slug else safe_id("cat")
+                    idx = len(courses)
+                    course = {
+                        "id": cid,
+                        "code": code or f"CRS{100 + idx}",
+                        "name": name,
+                        "instructor": str(body.get("instructor") or "").strip()[:120],
+                        "department": str(body.get("department") or "الكتالوج المركزي").strip()[:120],
+                        "color": sanitize_hex_color(body.get("color"), catalog_engine.COURSE_COLORS[idx % len(catalog_engine.COURSE_COLORS)]),
+                        "icon": str(body.get("icon") or catalog_engine.COURSE_ICONS[idx % len(catalog_engine.COURSE_ICONS)]).strip()[:40],
+                        "teamsChannel": str(body.get("teamsChannel") or "").strip()[:120],
+                        "whatsappGroup": str(body.get("whatsappGroup") or "").strip()[:120],
+                        "scheduleSummary": str(body.get("scheduleSummary") or "").strip()[:240],
+                        "published": bool(body.get("published", True)),
+                        "version": 1,
+                        "updatedAt": now,
+                        "lectures": [],
+                        "schedule": [],
+                    }
+                    courses.append(course)
+                    cat["version"] = int(cat.get("version") or 1) + 1
+                    cat["updatedAt"] = now
+                    save_db(DB)
+                    course_out = course
+                    cat_ver = cat["version"]
+            _trigger_public_catalog_push_async()
+            self._send_json({"ok": True, "course": course_out, "catalogVersion": cat_ver})
             return
 
         if p.startswith("/api/catalog/courses/") and p.endswith("/delete"):
@@ -5528,7 +5576,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 cat["version"] = int(cat.get("version") or 1) + 1
                 cat["updatedAt"] = iso_now()
                 save_db(DB)
-                self._send_json({"ok": True, "catalogVersion": cat["version"]})
+                cat_ver = cat["version"]
+            _trigger_public_catalog_push_async()
+            self._send_json({"ok": True, "catalogVersion": cat_ver})
             return
 
         if p.startswith("/api/catalog/courses/") and p.endswith("/materials"):
@@ -6709,11 +6759,40 @@ ONEDRIVE_WATCHER = onedrive_watcher.OneDriveAutoWatcher(
 )
 
 
+def _trigger_public_catalog_push_async() -> None:
+    """Best-effort background push of published-only catalog to Firestore public/catalog."""
+    if is_friend_distribution():
+        return
+    with DB_LOCK:
+        s = DB.get("settings") or {}
+        if not (s.get("firebaseUid") and s.get("firebaseRefreshToken") and (s.get("firebaseConfig") or {}).get("projectId")):
+            return
+        snap = {
+            "settings": {
+                "firebaseConfig": dict(s.get("firebaseConfig") or {}),
+                "firebaseUid": str(s.get("firebaseUid") or ""),
+                "firebaseRefreshToken": str(s.get("firebaseRefreshToken") or ""),
+            },
+            "catalog": dict(DB.get("catalog") or {}),
+        }
+
+    def _run():
+        try:
+            res = firebase_sync.push_public_catalog(snap)
+            if not res.get("ok") and not res.get("skipped"):
+                LOGGER.warning("public/catalog push skipped/failed: %s", res.get("error"))
+        except Exception:
+            LOGGER.exception("public/catalog background push error")
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def studio_scheduler_loop():
     """Executes due persistent Admin Studio scheduled publications every 30s."""
     while True:
         time.sleep(30)
         try:
+            fired = 0
             with DB_LOCK:
                 if isinstance(DB.get("studio"), dict) and any(
                     isinstance(s, dict) and s.get("status") == "pending"
@@ -6724,6 +6803,8 @@ def studio_scheduler_loop():
                         global SYNC_VERSION
                         SYNC_VERSION += 1
                         save_db(DB)
+            if fired > 0:
+                _trigger_public_catalog_push_async()
         except Exception:
             LOGGER.exception("studio_scheduler_loop error")
 
