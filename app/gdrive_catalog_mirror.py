@@ -15,6 +15,7 @@ Security guarantees:
 """
 
 import datetime
+import hashlib
 import json
 import mimetypes
 import re
@@ -24,14 +25,32 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+import error_engine
+
 DRIVE_FILES_API = "https://www.googleapis.com/drive/v3/files"
-DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,mimeType"
+DRIVE_ABOUT_API = "https://www.googleapis.com/drive/v3/about"
+DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,mimeType,appProperties"
+DRIVE_RESUMABLE_API = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size,mimeType,appProperties"
+RESUMABLE_THRESHOLD_BYTES = 2 * 1024 * 1024
+RESUMABLE_CHUNK_BYTES = 2 * 1024 * 1024
 MAX_DRIVE_UPLOAD_BYTES = 50 * 1024 * 1024
 LOCAL_FILE_URL_RE = re.compile(r"^/api/files/(f_[a-f0-9]{12,24})$")
 LOCAL_FILE_ID_RE = re.compile(r"^f_[a-f0-9]{12,24}$")
 DRIVE_URL_RE = re.compile(r"^https://drive\.google\.com/(?:file/d/[A-Za-z0-9_\-]+/|uc\?|open\?)")
 FOLDER_NAME = "Masar Catalog PDFs"
 FOLDER_MIME = "application/vnd.google-apps.folder"
+
+
+def compute_file_sha256(file_path: Path) -> str:
+    """Computes SHA-256 hex digest using bounded 64 KB reads."""
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def extract_drive_file_id(raw_url: str) -> str:
@@ -56,10 +75,50 @@ def extract_drive_file_id(raw_url: str) -> str:
     return ""
 
 
-def compute_catalog_drive_status(db: dict) -> dict:
-    """Computes live Google Drive vs local-pending vs external-only breakdown for Admin Studio."""
+def _extract_local_file_id(fobj: dict) -> str:
+    if not isinstance(fobj, dict):
+        return ""
+    url = str(fobj.get("url") or "").strip()
+    m = LOCAL_FILE_URL_RE.match(url)
+    if m:
+        return m.group(1)
+    lfid = str(fobj.get("localFileId") or "").strip()
+    return lfid if LOCAL_FILE_ID_RE.match(lfid) else ""
+
+
+def sanitize_drive_hash_map(raw) -> dict:
+    """Keeps only valid `{courseId}:{sha256}` -> Google Drive URL pairs."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in list(raw.items())[:2500]:
+        ks = str(k or "").strip()
+        vs = str(v or "").strip()
+        if re.fullmatch(r"[A-Za-z0-9_\-]{1,80}:[a-f0-9]{64}", ks) and DRIVE_URL_RE.match(vs):
+            out[ks] = vs[:300]
+    return out
+
+
+def compute_catalog_drive_status(db: dict, files_dir: Path = None, queue_state: dict = None) -> dict:
+    """
+    Computes live 7-state Google Drive vs local-pending vs failed vs Teams-link breakdown
+    for Admin Studio and System Health. Never treats Teams links or missing local files
+    as uploadable pending files.
+    """
     cat = (db or {}).get("catalog") or {}
     raw_courses = cat.get("courses") if isinstance(cat.get("courses"), list) else []
+    latest_status_by_lfid = {}
+    if isinstance(queue_state, dict):
+        for job in (queue_state.get("jobs") or []):
+            if not isinstance(job, dict):
+                continue
+            for it in (job.get("items") or []):
+                if not isinstance(it, dict) or not it.get("localFileId"):
+                    continue
+                lf = str(it["localFileId"])
+                if lf not in latest_status_by_lfid:
+                    latest_status_by_lfid[lf] = str(it.get("status") or "")
+    failed_local_ids = {lf for lf, st in latest_status_by_lfid.items() if st == "failed"}
     totals = {
         "totalCourses": 0,
         "publishedCourses": 0,
@@ -67,7 +126,11 @@ def compute_catalog_drive_status(db: dict) -> dict:
         "totalFiles": 0,
         "driveReadyCount": 0,
         "localPendingCount": 0,
+        "failedUploadCount": 0,
         "externalOnlyCount": 0,
+        "missingLocalCount": 0,
+        "unverifiedRemoteCount": 0,
+        "localOnlyCount": 0,
         "missingFileCount": 0,
         "courses": [],
     }
@@ -81,11 +144,18 @@ def compute_catalog_drive_status(db: dict) -> dict:
         lecs = c.get("lectures") if isinstance(c.get("lectures"), list) else []
         c_drive = 0
         c_local = 0
+        c_failed = 0
         c_ext = 0
+        c_miss_local = 0
         c_miss = 0
         c_files = 0
         for lec in lecs:
-            if not isinstance(lec, dict) or lec.get("published") is False:
+            if not isinstance(lec, dict):
+                continue
+            if lec.get("published") is False:
+                for fobj in (lec.get("files") or []):
+                    if isinstance(fobj, dict) and _extract_local_file_id(fobj):
+                        totals["localOnlyCount"] += 1
                 continue
             totals["totalLectures"] += 1
             f_list = [f for f in (lec.get("files") or []) if isinstance(f, dict) and f.get("published") is not False]
@@ -98,14 +168,25 @@ def compute_catalog_drive_status(db: dict) -> dict:
                 totals["totalFiles"] += 1
                 url = str(fobj.get("url") or "").strip()
                 did = str(fobj.get("driveFileId") or extract_drive_file_id(url)).strip()
-                lfid = str(fobj.get("localFileId") or "").strip()
-                m_loc = LOCAL_FILE_URL_RE.match(url)
+                lfid = _extract_local_file_id(fobj)
                 if did:
                     c_drive += 1
                     totals["driveReadyCount"] += 1
-                elif m_loc or LOCAL_FILE_ID_RE.match(lfid):
-                    c_local += 1
-                    totals["localPendingCount"] += 1
+                    if not fobj.get("driveVerifiedAt"):
+                        totals["unverifiedRemoteCount"] += 1
+                elif lfid:
+                    exists_locally = True
+                    if files_dir is not None:
+                        exists_locally = resolve_local_file_path(lfid, db, files_dir) is not None
+                    if not exists_locally:
+                        c_miss_local += 1
+                        totals["missingLocalCount"] += 1
+                    elif lfid in failed_local_ids:
+                        c_failed += 1
+                        totals["failedUploadCount"] += 1
+                    else:
+                        c_local += 1
+                        totals["localPendingCount"] += 1
                 elif url.startswith(("https://", "http://")):
                     c_ext += 1
                     totals["externalOnlyCount"] += 1
@@ -122,10 +203,80 @@ def compute_catalog_drive_status(db: dict) -> dict:
             "totalFiles": c_files,
             "driveReadyCount": c_drive,
             "localPendingCount": c_local,
+            "failedUploadCount": c_failed,
             "externalOnlyCount": c_ext,
+            "missingLocalCount": c_miss_local,
             "missingFileCount": c_miss,
         })
     return totals
+
+
+def get_uploadable_pending_files(db: dict, files_dir: Path, course_id: str = "") -> dict:
+    """
+    Returns strictly uploadable pending published catalog files (locally available, not yet on Drive)
+    separately from missing-local files. Teams link-only entries are NEVER included.
+    """
+    cat = (db or {}).get("catalog") or {}
+    uploadable = []
+    missing_local = []
+    seen = set()
+    target_cid = str(course_id or "").strip()
+
+    for c in (cat.get("courses") or []):
+        if not isinstance(c, dict) or not c.get("published", True):
+            continue
+        cid = str(c.get("id") or "").strip()
+        if target_cid and cid != target_cid:
+            continue
+        cname = str(c.get("name") or cid or "Course").strip()[:100]
+        for lec in (c.get("lectures") or []):
+            if not isinstance(lec, dict) or lec.get("published") is False:
+                continue
+            for fobj in (lec.get("files") or []):
+                if not isinstance(fobj, dict) or fobj.get("published") is False:
+                    continue
+                raw_url = str(fobj.get("url") or "").strip()
+                if str(fobj.get("driveFileId") or extract_drive_file_id(raw_url)).strip():
+                    continue
+                lfid = _extract_local_file_id(fobj)
+                if not lfid:
+                    continue
+                key = f"{cid}:{lfid}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                fpath = resolve_local_file_path(lfid, db, files_dir)
+                fname = str(fobj.get("name") or lfid).strip()[:180]
+                mime = str(fobj.get("mimeType") or mimetypes.guess_type(fname)[0] or "application/pdf").strip()
+                if fpath is None:
+                    missing_local.append({
+                        "courseId": cid,
+                        "courseName": cname,
+                        "localFileId": lfid,
+                        "fileName": fname,
+                        "mimeType": mime,
+                    })
+                    continue
+                try:
+                    size_bytes = fpath.stat().st_size
+                except Exception:
+                    missing_local.append({
+                        "courseId": cid,
+                        "courseName": cname,
+                        "localFileId": lfid,
+                        "fileName": fname,
+                        "mimeType": mime,
+                    })
+                    continue
+                uploadable.append({
+                    "courseId": cid,
+                    "courseName": cname,
+                    "localFileId": lfid,
+                    "fileName": fname,
+                    "mimeType": mime,
+                    "sizeBytes": size_bytes,
+                })
+    return {"uploadable": uploadable, "missingLocal": missing_local}
 
 
 def _iso_now() -> str:
@@ -147,17 +298,104 @@ def _drive_json_request(url: str, access_token: str, method: str = "GET", payloa
 def _extract_http_error(exc: urllib.error.HTTPError) -> tuple:
     detail = ""
     try:
-        detail = exc.read().decode("utf-8", errors="ignore")[:320]
+        detail = exc.read().decode("utf-8", errors="ignore")[:640]
     except Exception:
         pass
-    low = detail.lower()
-    if exc.code == 401:
-        return "needsAuth", "انتهت صلاحية جلسة Google Drive — أعد التأكيد بحساب Google."
-    if exc.code == 403 and ("accessnotconfigured" in low or "drive api has not been used" in low or "disabled" in low):
-        return "driveApiDisabled", "فعّل Google Drive API مرة واحدة في Google Cloud Console لمشروع Firebase الخاص بك ثم أعد المحاولة."
-    if exc.code == 403:
-        return "needsAuth", "لم تُمنح صلاحية Google Drive (drive.file) — أعد التأكيد ووافق على الصلاحية."
-    return "error", f"Google Drive HTTP {exc.code}"
+    classified = error_engine.classify_http_error(exc.code, detail, operation="drive_upload")
+    if classified["errorCode"] == "drive_api_disabled":
+        return "driveApiDisabled", classified["userMessage"]
+    if classified["errorCode"] in ("missing_drive_permission", "session_expired"):
+        return "needsAuth", classified["userMessage"]
+    return "error", classified["userMessage"]
+
+
+def check_drive_api_connectivity(access_token: str, timeout: int = 10) -> dict:
+    """Lightweight Google Drive API health probe (`about?fields=user,storageQuota`)."""
+    tok = str(access_token or "").strip()
+    if not tok:
+        return {"ok": False, "error": "لا يوجد رمز وصول لـ Google Drive."}
+    url = f"{DRIVE_ABOUT_API}?fields=user(emailAddress),storageQuota(limit,usage)"
+    try:
+        data = _drive_json_request(url, tok, method="GET", timeout=timeout)
+        quota = data.get("storageQuota") if isinstance(data.get("storageQuota"), dict) else {}
+        return {
+            "ok": True,
+            "email": str((data.get("user") or {}).get("emailAddress") or ""),
+            "storageUsage": int(quota.get("usage") or 0) if str(quota.get("usage") or "").isdigit() else 0,
+            "storageLimit": int(quota.get("limit") or 0) if str(quota.get("limit") or "").isdigit() else 0,
+        }
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="ignore")[:500]
+        except Exception:
+            pass
+        return {"ok": False, "errorInfo": error_engine.classify_http_error(exc.code, body, operation="drive_health")}
+    except Exception as exc:
+        return {"ok": False, "errorInfo": error_engine.classify_exception(exc, operation="drive_health")}
+
+
+def _escape_drive_q_value(val: str) -> str:
+    return str(val or "").replace("\\", "\\\\").replace("'", "\\'")
+
+
+def reconcile_remote_drive_file(access_token: str, folder_id: str, local_fid: str = "", sha256: str = "", course_id: str = "", share_mode: str = "anyone_with_link") -> dict:
+    """
+    Searches Drive appProperties before retrying an interrupted/timed-out upload
+    so Masar never creates duplicate remote files when a prior request succeeded server-side.
+    """
+    tok = str(access_token or "").strip()
+    if not tok or (not local_fid and not sha256):
+        return {}
+    clauses = ["trashed = false"]
+    if folder_id and re.fullmatch(r"[A-Za-z0-9_\-]{6,128}", folder_id):
+        clauses.append(f"'{_escape_drive_q_value(folder_id)}' in parents")
+    if sha256 and re.fullmatch(r"[a-f0-9]{64}", sha256):
+        clauses.append(f"appProperties has {{ key='masarSha256' and value='{sha256}' }}")
+        if course_id:
+            clauses.append(f"appProperties has {{ key='masarCourseId' and value='{_escape_drive_q_value(course_id[:64])}' }}")
+    elif local_fid:
+        clauses.append(f"appProperties has {{ key='masarFileId' and value='{_escape_drive_q_value(local_fid)}' }}")
+    q = " and ".join(clauses)
+    url = f"{DRIVE_FILES_API}?q={urllib.parse.quote(q, safe='')}&pageSize=5&fields=files(id,name,size,appProperties,trashed)"
+    try:
+        data = _drive_json_request(url, tok, method="GET", timeout=15)
+        files = data.get("files") if isinstance(data.get("files"), list) else []
+        for f in files:
+            fid = str(f.get("id") or "").strip()
+            if fid and not f.get("trashed"):
+                suffix = "?usp=sharing" if share_mode == "anyone_with_link" else ""
+                return {
+                    "driveFileId": fid,
+                    "url": f"https://drive.google.com/file/d/{fid}/view{suffix}",
+                    "name": str(f.get("name") or ""),
+                    "sizeBytes": int(f.get("size") or 0) if str(f.get("size") or "").isdigit() else 0,
+                }
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise
+    except Exception:
+        pass
+    return {}
+
+
+def verify_remote_drive_file(access_token: str, drive_file_id: str) -> dict:
+    """Confirms that a newly uploaded Drive file exists and is not trashed."""
+    fid = str(drive_file_id or "").strip()
+    if not fid or not re.fullmatch(r"[A-Za-z0-9_\-]{6,128}", fid):
+        return {"ok": False, "error": "Invalid Drive file ID"}
+    url = f"{DRIVE_FILES_API}/{urllib.parse.quote(fid, safe='')}?fields=id,name,size,trashed"
+    try:
+        meta = _drive_json_request(url, access_token, method="GET", timeout=15)
+        if meta.get("id") and not meta.get("trashed"):
+            return {"ok": True, "id": str(meta["id"]), "size": int(meta.get("size") or 0) if str(meta.get("size") or "").isdigit() else 0}
+        return {"ok": False, "trashed": bool(meta.get("trashed"))}
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise
+        return {"ok": False, "httpCode": exc.code}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:140]}
 
 
 def ensure_masar_folder(access_token: str, existing_folder_id: str = "", folder_name: str = "", parent_folder_id: str = "") -> str:
@@ -217,16 +455,118 @@ def _build_multipart_body(metadata: dict, file_bytes: bytes, mime_type: str) -> 
     return b"".join(parts), f"multipart/related; boundary={boundary}"
 
 
+def _upload_resumable(
+    access_token: str,
+    file_path: Path,
+    meta: dict,
+    safe_mime: str,
+    total_size: int,
+    progress_cb=None,
+) -> dict:
+    """Uploads files larger than RESUMABLE_THRESHOLD_BYTES in 2 MB chunks with progress callbacks."""
+    init_body = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+    init_req = urllib.request.Request(
+        DRIVE_RESUMABLE_API,
+        data=init_body,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Type": safe_mime,
+            "X-Upload-Content-Length": str(total_size),
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(init_req, timeout=30) as resp:
+        upload_url = str(resp.headers.get("Location") or "").strip()
+    try:
+        up_parsed = urllib.parse.urlparse(upload_url)
+        up_host = (up_parsed.hostname or "").lower()
+    except Exception:
+        up_parsed, up_host = None, ""
+    if (
+        not up_parsed
+        or up_parsed.scheme != "https"
+        or up_parsed.username
+        or up_parsed.password
+        or not (up_host == "www.googleapis.com" or up_host.endswith(".googleapis.com"))
+    ):
+        raise RuntimeError("رابط جلسة الرفع من Google Drive غير صالح أو غير موثوق.")
+
+    offset = 0
+    stalled_retries = 0
+    last_json = {}
+    with open(file_path, "rb") as f:
+        while offset < total_size:
+            f.seek(offset)
+            chunk = f.read(RESUMABLE_CHUNK_BYTES)
+            if not chunk:
+                break
+            end = offset + len(chunk) - 1
+            put_req = urllib.request.Request(
+                upload_url,
+                data=chunk,
+                headers={
+                    "Content-Type": safe_mime,
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": f"bytes {offset}-{end}/{total_size}",
+                },
+                method="PUT",
+            )
+            try:
+                with urllib.request.urlopen(put_req, timeout=90) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    if raw.strip():
+                        last_json = json.loads(raw)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 308:
+                    rng = str((exc.headers or {}).get("Range") or "")
+                    m_rng = re.search(r"bytes=\d+-(\d+)", rng)
+                    if m_rng:
+                        next_offset = max(offset, min(total_size, int(m_rng.group(1)) + 1))
+                        if next_offset > offset:
+                            offset = next_offset
+                            stalled_retries = 0
+                        else:
+                            stalled_retries += 1
+                    else:
+                        stalled_retries += 1
+                    if stalled_retries > 5:
+                        raise RuntimeError("توقف استكمال الرفع إلى Google Drive بعد عدة محاولات متتالية.")
+                    f.seek(offset)
+                    if callable(progress_cb):
+                        try:
+                            progress_cb(offset, total_size)
+                        except Exception:
+                            pass
+                    continue
+                raise
+            stalled_retries = 0
+            offset = end + 1
+            if callable(progress_cb):
+                try:
+                    progress_cb(offset, total_size)
+                except Exception:
+                    pass
+    return last_json
+
+
 def upload_file_to_drive(
     access_token: str,
     file_path: Path,
     display_name: str,
     folder_id: str,
     mime_type: str = "application/pdf",
+    app_properties: dict = None,
+    share_mode: str = "anyone_with_link",
+    progress_cb=None,
 ) -> dict:
-    """Uploads a single file to Drive folder and grants unlisted read-only link sharing."""
-    raw_bytes = file_path.read_bytes()
-    if len(raw_bytes) > MAX_DRIVE_UPLOAD_BYTES:
+    """
+    Uploads a single file to Drive folder (resumable for > 2 MB, multipart otherwise)
+    and optionally grants unlisted read-only link sharing when `share_mode == "anyone_with_link"`.
+    Never deletes the local file and never toggles sharing automatically on errors.
+    """
+    total_size = file_path.stat().st_size
+    if total_size > MAX_DRIVE_UPLOAD_BYTES:
         raise ValueError("الملف أكبر من الحد المسموح (50 MB).")
     safe_name = str(display_name or file_path.name).replace("\r", " ").replace("\n", " ").strip()[:180] or "lecture.pdf"
     safe_mime = str(mime_type or "").strip() or mimetypes.guess_type(safe_name)[0] or "application/pdf"
@@ -236,28 +576,47 @@ def upload_file_to_drive(
     meta = {"name": safe_name}
     if folder_id:
         meta["parents"] = [folder_id]
-    body, content_type = _build_multipart_body(meta, raw_bytes, safe_mime)
-    req = urllib.request.Request(
-        DRIVE_UPLOAD_API,
-        data=body,
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": content_type,
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+    if isinstance(app_properties, dict):
+        clean_props = {
+            str(k)[:40]: str(v)[:100]
+            for k, v in app_properties.items()
+            if k and v is not None and str(v).strip()
+        }
+        if clean_props:
+            meta["appProperties"] = clean_props
+
+    if total_size > RESUMABLE_THRESHOLD_BYTES:
+        data = _upload_resumable(access_token, file_path, meta, safe_mime, total_size, progress_cb=progress_cb)
+    else:
+        raw_bytes = file_path.read_bytes()
+        body, content_type = _build_multipart_body(meta, raw_bytes, safe_mime)
+        req = urllib.request.Request(
+            DRIVE_UPLOAD_API,
+            data=body,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": content_type,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        if callable(progress_cb):
+            try:
+                progress_cb(total_size, total_size)
+            except Exception:
+                pass
     fid = str(data.get("id") or "").strip()
     if not fid:
         raise RuntimeError("لم يرجع Google Drive معرّف الملف بعد الرفع.")
 
-    perm_url = f"{DRIVE_FILES_API}/{urllib.parse.quote(fid, safe='')}/permissions"
-    _drive_json_request(perm_url, access_token, method="POST", payload={"role": "reader", "type": "anyone"})
+    if share_mode == "anyone_with_link":
+        perm_url = f"{DRIVE_FILES_API}/{urllib.parse.quote(fid, safe='')}/permissions"
+        _drive_json_request(perm_url, access_token, method="POST", payload={"role": "reader", "type": "anyone"})
     return {
         "driveFileId": fid,
-        "url": f"https://drive.google.com/file/d/{fid}/view?usp=sharing",
-        "sizeBytes": len(raw_bytes),
+        "url": f"https://drive.google.com/file/d/{fid}/view?usp=sharing" if share_mode == "anyone_with_link" else f"https://drive.google.com/file/d/{fid}/view",
+        "sizeBytes": total_size,
     }
 
 
@@ -408,13 +767,23 @@ def mirror_local_catalog_files_to_drive(db: dict, access_token: str, files_dir: 
                                 raise
                             course_subfolder_id = folder_id
                         course_subfolder_resolved = True
-                    up = upload_file_to_drive(
-                        tok,
-                        fpath,
-                        str(fobj.get("name") or fpath.name),
-                        course_subfolder_id or folder_id,
-                        str(fobj.get("mimeType") or mimetypes.guess_type(str(fobj.get("name") or ""))[0] or "application/octet-stream"),
-                    )
+                    if settings.get("driveShareMode") == "private":
+                        up = upload_file_to_drive(
+                            tok,
+                            fpath,
+                            str(fobj.get("name") or fpath.name),
+                            course_subfolder_id or folder_id,
+                            str(fobj.get("mimeType") or mimetypes.guess_type(str(fobj.get("name") or ""))[0] or "application/octet-stream"),
+                            share_mode="private",
+                        )
+                    else:
+                        up = upload_file_to_drive(
+                            tok,
+                            fpath,
+                            str(fobj.get("name") or fpath.name),
+                            course_subfolder_id or folder_id,
+                            str(fobj.get("mimeType") or mimetypes.guess_type(str(fobj.get("name") or ""))[0] or "application/octet-stream"),
+                        )
                     drive_map[local_fid] = up["url"]
                     fobj["url"] = up["url"]
                     fobj["localFileId"] = local_fid

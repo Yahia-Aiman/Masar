@@ -1195,3 +1195,12 @@ def perform_bidirectional_sync(db: dict, files_dir: Path) -> dict:
         "syncedAt": now_iso,
         "error": "",
     }
+
+
+def clear_cached_id_token() -> None:
+    """Clears the cached short-lived Firebase ID token (used on disconnect/account switch)."""
+    with SYNC_STATE_LOCK:
+        _CACHED_ID_TOKEN["token"] = ""
+        _CACHED_ID_TOKEN["expiresAt"] = 0.0
+        _CACHED_ID_TOKEN["refreshToken"] = ""
+        _CACHED_ID_TOKEN["rotatedRefreshToken"] = ""

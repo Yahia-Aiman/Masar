@@ -36,9 +36,11 @@ class _IsolatedServerMixin:
         self._tmp = pathlib.Path(self._td.name)
         self._data_dir = self._tmp / "data"
         self._files_dir = self._data_dir / "files"
+        self._backups_dir = self._data_dir / "backups"
         self._ext_dir = self._tmp / "extension"
         self._data_dir.mkdir(parents=True)
         self._files_dir.mkdir(parents=True)
+        self._backups_dir.mkdir(parents=True)
         self._ext_dir.mkdir(parents=True)
         self._db_path = self._data_dir / "masar_db.json"
 
@@ -57,6 +59,7 @@ class _IsolatedServerMixin:
             mock.patch.object(masar_server, "PORT", self._port),
             mock.patch.object(masar_server, "DATA_DIR", self._data_dir),
             mock.patch.object(masar_server, "FILES_DIR", self._files_dir),
+            mock.patch.object(masar_server, "BACKUPS_DIR", self._backups_dir),
             mock.patch.object(masar_server, "DB_PATH", self._db_path),
             mock.patch.object(masar_server, "EXTENSION_DIR", self._ext_dir),
             mock.patch.object(masar_server, "DB", fresh_db),

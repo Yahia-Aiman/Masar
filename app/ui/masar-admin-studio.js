@@ -25,6 +25,7 @@
     {
       label: 'النظام',
       items: [
+        ['health', 'صحة النظام'],
         ['trash', 'سلة المحذوفات'],
         ['settings', 'الإعدادات'],
       ],
@@ -58,6 +59,12 @@
     studio: { items: [], versions: [], schedules: [], activityLog: [], autosave: {} },
     catalogVersion: 0,
     cloudStatus: null,
+    alerts: [],
+    integrations: [],
+    queue: null,
+    health: null,
+    activityEvents: [],
+    logFilters: { q: '', severity: '', integration: '', from: '' },
     importBusy: false,
     importMsg: '',
     savedScrollY: 0,
@@ -71,6 +78,7 @@
   let toastEl = null;
   let toastTimer = null;
   let autosaveTimer = null;
+  let queuePollTimer = null;
 
   function esc(v) {
     return String(v == null ? '' : v).replace(/[&<>"']/g, (ch) => (
@@ -207,7 +215,17 @@
         ]);
         if (csRes && csRes.ok && csRes.data) {
           state.cloudStatus = csRes.data;
+          state.alerts = Array.isArray(csRes.data.activeAlerts) ? csRes.data.activeAlerts : [];
+          state.integrations = Array.isArray(csRes.data.integrations) ? csRes.data.integrations : [];
+          state.queue = csRes.data.queueSummary || null;
         }
+        if (state.page === 'log') {
+          await loadActivityLogs();
+        } else if (state.page === 'health' && !state.health) {
+          const hRes = await apiReq('GET', '/api/health/full');
+          if (hRes.ok) state.health = hRes.data;
+        }
+        syncQueuePolling();
         if (res.ok && res.data && res.data.studio) {
           state.studio = res.data.studio;
           state.catalogVersion = Number(res.data.catalogVersion || 0);
@@ -323,12 +341,12 @@
       const u = new URL(String(raw || '').trim());
       const host = u.hostname.toLowerCase();
       if (u.protocol === 'https:' && host === 'accounts.google.com') return u.href;
-      if (u.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1') && u.pathname === '/cloud-login') {
+      if (u.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1') && u.pathname === '/cloud-login' && !u.username && !u.password) {
         if (u.port && (!/^\d+$/.test(u.port) || Number(u.port) < 1 || Number(u.port) > 65535)) return '';
         const curPort = (global.location && global.location.port) ? String(global.location.port) : '';
-        if (curPort && u.port && u.port !== curPort) return '';
+        if (curPort && u.port !== curPort) return '';
         const mode = u.searchParams.get('mode') || '';
-        if (mode !== '' && mode !== 'drive' && mode !== 'deploy') return '';
+        if (mode !== '' && mode !== 'drive' && mode !== 'deploy' && mode !== 'switch') return '';
         return u.href;
       }
     } catch {}
@@ -412,6 +430,78 @@
       '</div></div>';
   }
 
+  function syncQueuePolling() {
+    clearTimeout(queuePollTimer);
+    if (!state.open || !state.unlocked || !state.queue) return;
+    const busy = Number(state.queue.activeCount || 0) > 0 || Number(state.queue.pendingCount || 0) > 0;
+    if (busy && !state.queue.paused) {
+      queuePollTimer = setTimeout(async () => {
+        if (!state.open) return;
+        const qr = await apiReq('GET', '/api/sync/queue');
+        if (qr.ok && qr.data) {
+          state.queue = qr.data.queue;
+          if (state.cloudStatus && qr.data.driveStatus) state.cloudStatus.drive = qr.data.driveStatus;
+          if (state.page === 'sync' && !state.inlineId) render();
+          syncQueuePolling();
+        }
+      }, 2500);
+    }
+  }
+
+  async function loadActivityLogs() {
+    const f = state.logFilters;
+    const qs = new URLSearchParams();
+    if (f.q) qs.set('q', f.q);
+    if (f.severity) qs.set('severity', f.severity);
+    if (f.integration) qs.set('integration', f.integration);
+    if (f.from) qs.set('from', f.from);
+    const r = await apiReq('GET', '/api/activity/logs?' + qs.toString());
+    if (r.ok && r.data) state.activityEvents = Array.isArray(r.data.events) ? r.data.events : [];
+  }
+
+  async function downloadAuthenticatedJson(url, fallbackName) {
+    try {
+      const resp = await fetch(url, { headers: apiHeaders() });
+      if (!resp.ok) { showToast('تعذر تنزيل التقرير'); return; }
+      const blob = await resp.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = fallbackName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      showToast('تم تنزيل الملف المنقّى بأمان ✓');
+    } catch {
+      showToast('تعذر تنزيل التقرير');
+    }
+  }
+
+  function stateBadgeClass(code) {
+    if (code === 'connected_ready' || code === 'healthy' || code === 'completed') return 'is-ok';
+    if (code === 'failed' || code === 'needs_reauth' || code === 'session_expired' || code === 'authorization_revoked') return 'is-bad';
+    if (code === 'syncing' || code === 'uploading' || code === 'preparing' || code === 'verifying' || code === 'info') return 'is-info';
+    return 'is-warn';
+  }
+
+  function renderAlertBar() {
+    const list = Array.isArray(state.alerts) ? state.alerts : [];
+    if (!list.length) return '';
+    return '<div class="mas-alert-bar" role="alert">' + list.slice(0, 4).map((a) => {
+      const act = a.recoveryAction;
+      const sevCls = a.severity === 'critical' || a.severity === 'error' ? ' is-' + esc(a.severity) : '';
+      const btnHtml = act && act.type
+        ? '<button type="button" class="primary" style="height:34px;padding:0 12px;font-size:12.5px" data-mas="alertAction" data-v="' + esc(act.type) + '">' + esc(act.label || 'إصلاح الآن') + '</button>'
+        : '';
+      return '<div class="mas-alert-item' + sevCls + '">' +
+        '<div class="mas-alert-msg"><strong>' + esc(a.userMessage) + '</strong>' +
+        (a.errorCode ? '<small>رمز: ' + esc(a.errorCode) + (a.count > 1 ? ' · تكرر ' + a.count + ' مرات' : '') + '</small>' : '') +
+        '</div><div class="row tight">' + btnHtml +
+        '<button type="button" class="ico" style="width:30px;height:30px" data-mas="dismissAlert" data-v="' + esc(a.alertId || a.alertKey) + '" aria-label="إغلاق التنبيه">×</button>' +
+        '</div></div>';
+    }).join('') + '</div>';
+  }
+
   function renderCloudCommandCard() {
     const cs = state.cloudStatus;
     const dr = (cs && cs.drive) || {};
@@ -422,6 +512,8 @@
     const dTotal = Number(dr.totalFiles || 0);
     const dLocal = Number(dr.localPendingCount || 0);
     const dExt = Number(dr.externalOnlyCount || 0);
+    const dMissLoc = Number(dr.missingLocalCount || 0);
+    const dFail = Number(dr.failedUploadCount || 0);
     return '<section class="panel pad" style="margin-bottom:18px;display:grid;gap:12px">' +
       '<div class="space" style="flex-wrap:wrap;gap:8px">' +
       '<div><h2 style="font-size:15.5px;margin:0">مركز التحكم السحابي و Google Drive</h2>' +
@@ -429,7 +521,9 @@
       ' · الكتالوج v' + state.catalogVersion + (lv.build ? (' · بناء ' + esc(lv.build)) : '') + '</small></div>' +
       '<div class="row tight wrap">' +
       '<span class="mas-status-pill is-published">على Drive: ' + dReady + ' / ' + dTotal + '</span>' +
-      (dLocal > 0 ? '<span class="mas-status-pill is-draft">محلي بانتظار الرفع: ' + dLocal + '</span>' : '') +
+      (dLocal > 0 ? '<span class="mas-status-pill is-draft">متاح بانتظار الرفع: ' + dLocal + '</span>' : '') +
+      (dFail > 0 ? '<span class="mas-state-badge is-bad">فشل: ' + dFail + '</span>' : '') +
+      (dMissLoc > 0 ? '<span class="mas-state-badge is-warn">مفقود محلياً: ' + dMissLoc + '</span>' : '') +
       (dExt > 0 ? '<span class="mas-status-pill">روابط Teams فقط: ' + dExt + '</span>' : '') +
       '<span class="mas-status-pill">كشوف الدرجات: ' + Number(gr.sheetCount || 0) + '</span>' +
       '</div></div>' +
@@ -517,6 +611,14 @@
       (drafts.length ? '<button type="button" class="soft" data-mas="openSchedule">جدولة نشر</button><button type="button" class="primary" data-mas="pubAllDrafts">نشر كل المسودات (' + drafts.length + ')</button>' : '') +
       '</div></div>';
 
+    const pr = (state.cloudStatus && state.cloudStatus.publishReadiness) || {};
+    html += '<section class="panel pad" style="margin-bottom:14px"><div class="row tight wrap">' +
+      '<span class="mas-state-badge is-info">الإصدار المنشور: v' + Number(pr.publishedVersion || state.catalogVersion) + '</span>' +
+      '<span class="mas-state-badge ' + (drafts.length ? 'is-warn' : 'is-ok') + '">مسودات غير منشورة: ' + drafts.length + '</span>' +
+      '<span class="mas-state-badge ' + (Number(pr.drivePendingUploads || 0) > 0 ? 'is-warn' : 'is-ok') + '">ملفات بانتظار Drive: ' + Number(pr.drivePendingUploads || 0) + '</span>' +
+      '<span class="mas-state-badge ' + (pr.mobileWebStatus === 'up_to_date' ? 'is-ok' : 'is-warn') + '">موقع الموبايل: ' + (pr.mobileWebStatus === 'up_to_date' ? 'محدّث ✓' : pr.mobileWebStatus === 'outdated' ? 'يحتاج تحديث' : 'غير مفحوص') + '</span>' +
+      '</div><small class="muted" style="display:block;margin-top:8px">ملاحظة: رفع الملفات إلى Google Drive لا ينشر المسودات أو الدرجات تلقائياً للطلاب — النشر يبقى دائماً بقرارك الصريح.</small></section>';
+
     html += '<section class="panel pad" style="margin-bottom:16px"><h2 style="margin-bottom:10px">المسودات الجاهزة للنشر (' + drafts.length + ')</h2>';
     if (!drafts.length) {
       html += '<p class="muted">لا توجد مسودات غير منشورة حالياً.</p>';
@@ -561,14 +663,55 @@
     return html;
   }
 
+  function renderQueuePanel() {
+    const q = state.queue;
+    if (!q || !q.totalCount) return '';
+    const pct = Number(q.progressPct || 0);
+    return '<section class="panel pad" style="margin-bottom:16px">' +
+      '<div class="space" style="flex-wrap:wrap;gap:8px">' +
+      '<div><h2 style="font-size:15px;margin:0">طابور المزامنة والرفع الدائم (' + q.completedCount + ' / ' + q.totalCount + ')</h2>' +
+      '<small class="muted">معلّق: ' + q.pendingCount + ' · جاري: ' + q.activeCount + ' · بانتظار الصلاحية: ' + q.waitingPermissionCount + ' · بانتظار الإنترنت: ' + q.waitingNetworkCount + ' · فشل: ' + q.failedCount + '</small></div>' +
+      '<div class="row tight wrap">' +
+      (q.waitingPermissionCount > 0 ? '<button type="button" class="primary" style="height:32px;padding:0 12px;font-size:12px" data-mas="mirrorDrive">منح الصلاحيات واستكمال الرفع</button>' : '') +
+      (q.paused ? '<button type="button" class="soft" style="height:32px;padding:0 10px;font-size:12px" data-mas="qResume">استئناف</button>' : '<button type="button" class="outline" style="height:32px;padding:0 10px;font-size:12px" data-mas="qPause">إيقاف مؤقت</button>') +
+      (q.failedCount > 0 || q.waitingNetworkCount > 0 ? '<button type="button" class="soft" style="height:32px;padding:0 10px;font-size:12px" data-mas="qRetry">إعادة الفاشل</button>' : '') +
+      '<button type="button" class="outline" style="height:32px;padding:0 10px;font-size:12px" data-mas="qClear">مسح المكتمل</button>' +
+      '<button type="button" class="danger" style="height:32px;padding:0 10px;font-size:12px" data-mas="qCancel">إلغاء المتبقي</button>' +
+      '</div></div>' +
+      '<div class="mas-queue-bar"><span style="width:' + pct + '%"></span></div>' +
+      '<div class="mas-queue-list">' + (q.items || []).slice(0, 30).map((it) => (
+        '<div class="mas-queue-row"><div><strong><bdi>' + esc(it.fileName) + '</bdi></strong><br><small class="muted">' + esc(it.courseName) + (it.lastError && it.lastError.userMessage ? ' — ' + esc(it.lastError.userMessage) : '') + '</small></div>' +
+        '<span class="mas-state-badge ' + stateBadgeClass(it.status) + '">' + esc(it.statusLabel || it.status) + '</span></div>'
+      )).join('') + '</div></section>';
+  }
+
   function renderSimplePage(pg) {
     if (pg === 'sync') {
+      const integCards = (state.integrations || []).length
+        ? '<div class="mas-integ-grid">' + state.integrations.map((card) => (
+            '<article class="mas-integ-card">' +
+            '<div class="mas-integ-head"><strong>' + esc(card.name) + '</strong>' +
+            '<span class="mas-state-badge ' + stateBadgeClass(card.statusCode) + '">' + esc(card.statusLabel) + '</span></div>' +
+            '<div class="mas-integ-meta">' +
+            (card.account ? '<span>الحساب / المصدر: <bdi dir="ltr">' + esc(card.account) + '</bdi></span>' : '') +
+            '<span>الصلاحيات: ' + esc(card.permissionStatus || '—') + '</span>' +
+            (card.lastVerifiedAt ? '<span>آخر تحقق: <bdi dir="ltr">' + esc(String(card.lastVerifiedAt).slice(0, 16).replace('T', ' ')) + '</bdi></span>' : '') +
+            (card.lastSyncAt ? '<span>آخر مزامنة: <bdi dir="ltr">' + esc(String(card.lastSyncAt).slice(0, 16).replace('T', ' ')) + '</bdi></span>' : '') +
+            (card.pendingCount > 0 ? '<span>عمليات معلّقة: <strong>' + Number(card.pendingCount) + '</strong></span>' : '') +
+            '</div>' +
+            (card.warning ? '<div class="mas-integ-warn">' + esc(card.warning) + '</div>' : '') +
+            '<div class="row tight wrap">' + (card.actions || []).map((a) => (
+              '<button type="button" class="' + (a.primary ? 'primary' : (a.danger ? 'danger' : 'outline')) + '" style="height:32px;padding:0 10px;font-size:12px" data-mas="integAct" data-v="' + esc(a.id) + '">' + esc(a.label) + '</button>'
+            )).join('') + '</div></article>'
+          )).join('') + '</div>'
+        : '';
+
       const drCourses = (state.cloudStatus && state.cloudStatus.drive && Array.isArray(state.cloudStatus.drive.courses))
         ? state.cloudStatus.drive.courses
         : [];
       const matrixHtml = drCourses.length
         ? '<div class="mas-table-wrap" style="margin-top:12px"><table class="mas-table"><thead><tr>' +
-          '<th>المادة</th><th>مجلدات Teams</th><th>محاضرات</th><th>على Drive</th><th>محلي ينتظر الرفع</th><th>Teams فقط</th><th>إجراء</th>' +
+          '<th>المادة</th><th>مجلدات Teams</th><th>محاضرات</th><th>على Drive</th><th>متاح بانتظار الرفع</th><th>فشل / مفقود</th><th>Teams فقط</th><th>إجراء</th>' +
           '</tr></thead><tbody>' +
           drCourses.map((c) => (
             '<tr><td><bdi>' + esc(c.name) + '</bdi></td>' +
@@ -576,12 +719,16 @@
             '<td>' + Number(c.lecturesCount || 0) + '</td>' +
             '<td><span class="mas-status-pill is-published">' + Number(c.driveReadyCount || 0) + ' / ' + Number(c.totalFiles || 0) + '</span></td>' +
             '<td>' + (Number(c.localPendingCount || 0) > 0 ? '<span class="mas-status-pill is-draft">' + Number(c.localPendingCount || 0) + '</span>' : '0') + '</td>' +
+            '<td>' + Number((c.failedUploadCount || 0) + (c.missingLocalCount || 0)) + '</td>' +
             '<td>' + Number(c.externalOnlyCount || 0) + '</td>' +
             '<td><button type="button" class="outline" style="height:30px;padding:0 10px;font-size:12px" data-mas="openImportGeneral" data-v="' + esc(c.id) + '">استيراد General</button></td></tr>'
           )).join('') +
           '</tbody></table></div>'
         : '<p class="muted" style="margin-top:10px">لا توجد مواد في الكتالوج بعد — استورد مجلد General أو انشر موادك من نافذة الكتالوج.</p>';
-      return '<div class="mas-head"><div><h1>الربط والمزامنة</h1><small>حالة Google Drive و Firestore لكل مادة + استيراد مجلد General مباشرة بدون الإكستنشن.</small></div></div>' +
+      return '<div class="mas-head"><div><h1>مركز التكاملات والربط</h1><small>حالة Google Drive و Microsoft Teams وموقع الموبايل مع تحقق فعلي للصلاحيات وطابور رفع دائم.</small></div>' +
+        '<button type="button" class="outline" data-mas="verifyAuth">اختبار كل الاتصالات</button></div>' +
+        integCards +
+        renderQueuePanel() +
         renderCloudCommandCard() +
         '<div class="panel pad" style="display:grid;gap:12px">' +
         '<h2 style="font-size:15px;margin:0">جاهزية كل مادة على Google Drive والسحابة</h2>' +
@@ -591,12 +738,43 @@
         '<button type="button" class="outline" data-mas="openLegacyGrades">فتح مدير شيتات الدرجات</button>' +
         '</div></div>';
     }
+    if (pg === 'health') {
+      const h = state.health;
+      const checks = (h && Array.isArray(h.checks)) ? h.checks : [];
+      const sum = (h && h.summary) || {};
+      const stLabels = { healthy: 'سليم', warning: 'تحذير', failed: 'يحتاج إصلاح', checking: 'جاري الفحص', unavailable: 'غير متاح' };
+      return '<div class="mas-head"><div><h1>صحة النظام</h1><small>' +
+        (h && h.checkedAt ? ('آخر فحص: ' + esc(String(h.checkedAt).slice(0, 19).replace('T', ' ')) + ' · سليم: ' + (sum.healthy || 0) + ' · تحذير: ' + (sum.warning || 0) + ' · فشل: ' + (sum.failed || 0)) : 'اضغط فحص النظام لتشغيل 14 فحصاً تشخيصياً حقيقياً.') +
+        '</small></div><div class="row tight wrap">' +
+        '<button type="button" class="primary" data-mas="runHealth">فحص النظام</button>' +
+        '<button type="button" class="outline" data-mas="exportDiag">تصدير تقرير تشخيصي آمن</button>' +
+        '</div></div>' +
+        '<div class="mas-health-grid">' +
+        (checks.length ? checks.map((c) => (
+          '<div class="mas-health-row"><div style="flex:1 1 260px"><strong>' + esc(c.title) + '</strong><br><small class="muted">' + esc(c.summary) + (c.detail ? ' — ' + esc(c.detail) : '') + '</small></div>' +
+          '<div class="row tight">' +
+          (c.repairAction && c.repairAction.id ? '<button type="button" class="soft" style="height:30px;padding:0 10px;font-size:12px" data-mas="repairHealth" data-v="' + esc(c.repairAction.id) + '">' + esc(c.repairAction.label || 'إصلاح') + '</button>' : '') +
+          '<span class="mas-state-badge ' + stateBadgeClass(c.status) + '">' + esc(stLabels[c.status] || c.status) + '</span></div></div>'
+        )).join('') : '<div class="panel pad muted">جاري تحميل نتائج الفحص...</div>') +
+        '</div>';
+    }
     if (pg === 'log') {
-      const log = Array.isArray(state.studio.activityLog) ? state.studio.activityLog : [];
-      return '<div class="mas-head"><h1>سجل النشاط</h1></div><div class="panel pad">' +
-        (log.length ? log.slice(0, 80).map((e) => (
-          '<div class="mas-diff-row"><div><strong>' + esc(e.summary) + '</strong><br><small class="muted">' + esc(e.actor) + ' · ' + esc(e.action) + '</small></div><small class="muted" dir="ltr">' + esc(e.at) + '</small></div>'
-        )).join('') : '<p class="muted">لا توجد أحداث مسجّلة بعد.</p>') + '</div>';
+      const f = state.logFilters;
+      const events = state.activityEvents.length ? state.activityEvents : (Array.isArray(state.studio.activityLog) ? state.studio.activityLog.map((e) => ({ timestamp: e.at, summary: e.summary, integration: 'catalog', severity: 'info', action: e.action, actor: e.actor })) : []);
+      return '<div class="mas-head"><div><h1>سجل النشاط والمراقبة</h1><small>أحداث منقّاة بالكامل (بدون أي كلمات مرور أو توكنات).</small></div>' +
+        '<div class="row tight wrap"><button type="button" class="outline" data-mas="exportActivity">تصدير السجل (JSON)</button></div></div>' +
+        '<div class="mas-log-filters">' +
+        '<input class="mas-filter-input" data-mas-log="q" placeholder="بحث في السجل..." value="' + esc(f.q) + '">' +
+        '<select class="mas-filter-input" style="width:150px" data-mas-log="severity"><option value="">كل المستويات</option><option value="info"' + (f.severity === 'info' ? ' selected' : '') + '>معلومات</option><option value="warning"' + (f.severity === 'warning' ? ' selected' : '') + '>تحذير</option><option value="error"' + (f.severity === 'error' ? ' selected' : '') + '>خطأ</option><option value="critical"' + (f.severity === 'critical' ? ' selected' : '') + '>حرج</option></select>' +
+        '<select class="mas-filter-input" style="width:160px" data-mas-log="integration"><option value="">كل التكاملات</option><option value="google_drive"' + (f.integration === 'google_drive' ? ' selected' : '') + '>Google Drive</option><option value="google_auth"' + (f.integration === 'google_auth' ? ' selected' : '') + '>حساب Google</option><option value="catalog"' + (f.integration === 'catalog' ? ' selected' : '') + '>الكتالوج</option><option value="backup"' + (f.integration === 'backup' ? ' selected' : '') + '>النسخ الاحتياطي</option><option value="system"' + (f.integration === 'system' ? ' selected' : '') + '>النظام</option></select>' +
+        '<input type="date" class="mas-filter-input" style="width:160px" data-mas-log="from" value="' + esc(f.from) + '">' +
+        '<button type="button" class="soft" style="height:38px;padding:0 14px" data-mas="filterLogs">تطبيق</button>' +
+        '</div>' +
+        '<div class="panel pad">' +
+        (events.length ? events.slice(0, 120).map((e) => (
+          '<div class="mas-diff-row"><div><strong>' + esc(e.summary) + '</strong><br><small class="muted">' + esc(e.integration || '') + ' · ' + esc(e.actor || 'system') + ' · ' + esc(e.action || '') + (e.operationId ? ' · ' + esc(e.operationId) : '') + '</small></div>' +
+          '<div class="row tight"><span class="mas-state-badge ' + stateBadgeClass(e.severity === 'critical' || e.severity === 'error' ? 'failed' : e.severity) + '">' + esc(e.severity || 'info') + '</span><small class="muted" dir="ltr">' + esc(String(e.timestamp || '').slice(0, 19).replace('T', ' ')) + '</small></div></div>'
+        )).join('') : '<p class="muted">لا توجد أحداث مطابقة حالياً.</p>') + '</div>';
     }
     if (pg === 'trash') {
       const trashed = getItems('', true);
@@ -640,7 +818,7 @@
       '<div class="mas-top-right">' +
       '<button type="button" class="outline" style="height:36px;padding:0 12px" data-mas="close">وضع الطالب</button>' +
       '</div></header>' +
-      '<main class="mas-content">' + body + '</main></div>';
+      '<main class="mas-content">' + renderAlertBar() + body + '</main></div>';
 
     if (state.inlineId) {
       const safeSel = (global.CSS && typeof global.CSS.escape === 'function') ? global.CSS.escape(state.inlineId) : state.inlineId.replace(/[^A-Za-z0-9_\-]/g, '');
@@ -867,7 +1045,12 @@
     const v = b.dataset.v || '';
     if (act === 'close') close();
     else if (act === 'toggleSide') { state.sidebarOpen = !state.sidebarOpen; render(); }
-    else if (act === 'go') { state.page = v; state.pageNo = 0; state.selected.clear(); state.tab = 'all'; state.sidebarOpen = false; render(); }
+    else if (act === 'go') {
+      state.page = v; state.pageNo = 0; state.selected.clear(); state.tab = 'all'; state.sidebarOpen = false;
+      render();
+      if (v === 'log') { loadActivityLogs().then(render); }
+      else if (v === 'health' && !state.health) { apiReq('GET', '/api/health/full').then((r) => { if (r.ok) { state.health = r.data; render(); } }); }
+    }
     else if (act === 'tab') { state.tab = v; state.pageNo = 0; state.selected.clear(); render(); }
     else if (act === 'toggleLayout') { state.layout = state.layout === 'rows' ? 'cards' : 'rows'; render(); }
     else if (act === 'pgPrev') { state.pageNo = Math.max(0, state.pageNo - 1); render(); }
@@ -906,20 +1089,92 @@
     }
     else if (act === 'openLegacyCatalog') { close(); if (global.MasarCatalog && global.MasarCatalog.open) global.MasarCatalog.open('admin'); }
     else if (act === 'mirrorDrive') {
-      const r = await apiReq('POST', '/api/catalog/mirror-drive', {});
-      const gAuth = r.data && r.data.needsAuth ? safeGoogleAuthUrl(r.data.authUrl) : '';
-      if (gAuth) {
-        openAuthPopup(gAuth, 'Google Drive', true);
-      } else if (r.data && r.data.driveApiDisabled) {
-        showToast(r.data.error || 'فعّل Google Drive API في Google Cloud Console أولاً');
-      } else if (r.ok) {
-        const up = Number(r.data.uploaded || 0);
-        const re = Number(r.data.reused || 0);
-        showToast(up || re ? ('تم رفع ' + up + ' ملف وربط ' + re + ' على Google Drive ✓') : 'كل الملفات المنشورة جاهزة بروابط سحابية ✓');
-        refreshState();
+      const qRes = await apiReq('POST', '/api/sync/queue/start-drive', {});
+      if (qRes.ok && qRes.data) {
+        state.queue = qRes.data.queueSummary || state.queue;
+        if (qRes.data.needsAuth) {
+          const openRes = await apiReq('POST', '/api/auth/open-browser', { mode: 'drive', jobId: qRes.data.jobId || '' });
+          const gAuth = openRes.data && openRes.data.authUrl ? safeGoogleAuthUrl(openRes.data.authUrl) : safeGoogleAuthUrl(qRes.data.authUrl);
+          if (openRes.ok && openRes.data && openRes.data.openedInSystemBrowser) {
+            showToast('فُتحت نافذة Google في المتصفح — وافق على الصلاحية وسيبدأ رفع الملفات تلقائياً ✓');
+            [8000, 18000].forEach((ms) => setTimeout(() => { if (state.open) refreshState(); }, ms));
+          } else if (gAuth) {
+            openAuthPopup(gAuth, 'Google Drive', true);
+          } else {
+            showToast('يحتاج مسار إلى صلاحية Google Drive (drive.file) لاستكمال الرفع.');
+          }
+          await refreshState();
+        } else if (Number(qRes.data.enqueuedCount || 0) > 0) {
+          showToast('بدأ رفع ' + qRes.data.enqueuedCount + ' ملف في الخلفية ✓');
+          syncQueuePolling();
+          render();
+        } else {
+          showToast('لا توجد ملفات محلية جاهزة بانتظار الرفع حالياً ✓');
+          await refreshState();
+        }
       } else {
-        showToast((r.data && r.data.error) || 'تعذر رفع الملفات إلى Google Drive');
+        showToast((qRes.data && qRes.data.error) || 'تعذر تجهيز طابور الرفع');
       }
+    }
+    else if (act === 'qPause') { await apiReq('POST', '/api/sync/queue/pause', {}); refreshState(); }
+    else if (act === 'qResume') { await apiReq('POST', '/api/sync/queue/resume', {}); refreshState(); }
+    else if (act === 'qRetry') { await apiReq('POST', '/api/sync/queue/retry-failed', {}); showToast('تمت إعادة جدولة الملفات الفاشلة'); refreshState(); }
+    else if (act === 'qCancel') { await apiReq('POST', '/api/sync/queue/cancel', {}); showToast('تم إلغاء العمليات المتبقية'); refreshState(); }
+    else if (act === 'qClear') { await apiReq('POST', '/api/sync/queue/clear-completed', {}); refreshState(); }
+    else if (act === 'verifyAuth') {
+      const r = await apiReq('POST', '/api/auth/verify', {});
+      showToast(r.ok ? 'تم التحقق من حالة الحساب والاتصال ✓' : 'تعذر التحقق حالياً');
+      refreshState();
+    }
+    else if (act === 'integAct') {
+      if (v === 'grantDrive' || v === 'syncDrive') onRootClick({ target: { closest: () => ({ dataset: { mas: 'mirrorDrive', v: '' } }) } });
+      else if (v === 'testDrive') { const r = await apiReq('POST', '/api/auth/verify', {}); showToast(r.ok ? 'تم فحص الاتصال ✓' : 'تعذر الفحص'); refreshState(); }
+      else if (v === 'switchAccount') { const r = await apiReq('POST', '/api/auth/switch-account', {}); showToast(r.ok ? 'اختر حساب Google الجديد في المتصفح...' : 'تعذر تبديل الحساب'); }
+      else if (v === 'disconnectAccount') {
+        if (global.confirm('هل تريد فصل حساب Google؟ لن تُحذف موادك أو ملفاتك المحلية.')) {
+          await apiReq('POST', '/api/cloud/disconnect', {});
+          showToast('تم فصل الحساب بأمان');
+          refreshState();
+        }
+      } else if (v === 'openImportGeneral') openImportGeneralDrawer('');
+      else if (v === 'openLegacyCatalog') { close(); if (global.MasarCatalog && global.MasarCatalog.open) global.MasarCatalog.open('admin'); }
+      else if (v === 'deployWeb') onRootClick({ target: { closest: () => ({ dataset: { mas: 'deployWeb', v: '' } }) } });
+      else if (v === 'checkMobileWeb') { await apiReq('GET', '/api/cloud/version-check'); refreshState(); }
+      else if (v === 'pushCloudAll') onRootClick({ target: { closest: () => ({ dataset: { mas: 'pushCloudAll', v: '' } }) } });
+    }
+    else if (act === 'alertAction') {
+      if (v === 'grant_drive_permission') onRootClick({ target: { closest: () => ({ dataset: { mas: 'mirrorDrive', v: '' } }) } });
+      else if (v === 'reconnect_account' || v === 'switch_account') { await apiReq('POST', '/api/auth/switch-account', {}); showToast('أكمل اختيار الحساب في المتصفح...'); }
+      else if (v === 'retry_queue') { await apiReq('POST', '/api/sync/queue/retry-failed', {}); refreshState(); }
+      else if (v === 'open_health') { state.page = 'health'; render(); const r = await apiReq('GET', '/api/health/full'); if (r.ok) { state.health = r.data; render(); } }
+      else if (v === 'locate_file') openImportGeneralDrawer('');
+    }
+    else if (act === 'dismissAlert') {
+      const r = await apiReq('POST', '/api/alerts/dismiss', { alertId: v });
+      if (r.ok && r.data) { state.alerts = r.data.alerts || []; render(); }
+    }
+    else if (act === 'runHealth') {
+      showToast('جاري تشغيل 14 فحصاً...');
+      const r = await apiReq('POST', '/api/health/run', { verifyLiveAuth: true, checkWeb: true });
+      if (r.ok) { state.health = r.data; showToast('اكتمل فحص النظام ✓'); render(); }
+    }
+    else if (act === 'repairHealth') {
+      const r = await apiReq('POST', '/api/health/repair', { repairId: v });
+      showToast(r.ok ? 'تم تنفيذ الإصلاح الآمن ✓' : ((r.data && r.data.error) || 'تعذر الإصلاح'));
+      const h = await apiReq('POST', '/api/health/run', { verifyLiveAuth: false });
+      if (h.ok) state.health = h.data;
+      refreshState();
+    }
+    else if (act === 'exportDiag') {
+      downloadAuthenticatedJson('/api/health/export-report', 'masar-diagnostics.json');
+    }
+    else if (act === 'exportActivity') {
+      downloadAuthenticatedJson('/api/activity/export', 'masar-activity.json');
+    }
+    else if (act === 'filterLogs') {
+      rootEl.querySelectorAll('[data-mas-log]').forEach((el) => { state.logFilters[el.dataset.masLog] = el.value || ''; });
+      await loadActivityLogs();
+      render();
     }
     else if (act === 'openLegacyGrades') { close(); if (global.MasarPersonalGrades && global.MasarPersonalGrades.openAdminModal) global.MasarPersonalGrades.openAdminModal(); else if (global.MasarCatalog && global.MasarCatalog.openModal) global.MasarCatalog.openModal('admin'); }
     else if (act === 'pubOne' || act === 'pubSelected' || act === 'pubAllDrafts') {
@@ -1033,20 +1288,7 @@
     else if (act === 'mirrorDrive') {
       b.disabled = true;
       try {
-        const r = await apiReq('POST', '/api/catalog/mirror-drive', {});
-        const gAuth = r.data && r.data.needsAuth ? safeGoogleAuthUrl(r.data.authUrl) : '';
-        if (gAuth) {
-          openAuthPopup(gAuth, 'Google Drive', true);
-        } else if (r.data && r.data.driveApiDisabled) {
-          showToast(r.data.error || 'فعّل Google Drive API في Google Cloud Console أولاً');
-        } else if (r.ok) {
-          const up = Number(r.data.uploaded || 0);
-          const re = Number(r.data.reused || 0);
-          showToast(up || re ? ('تم رفع ' + up + ' ملف وربط ' + re + ' على Google Drive ✓') : 'كل الملفات المنشورة جاهزة بروابط سحابية ✓');
-          await refreshState();
-        } else {
-          showToast((r.data && r.data.error) || 'تعذر رفع الملفات إلى Google Drive');
-        }
+        await onRootClick({ target: { closest: () => ({ dataset: { mas: 'mirrorDrive', v: '' } }) } });
       } finally {
         b.disabled = false;
       }

@@ -1257,6 +1257,24 @@ function renderWelcomeRow(title, desc, actionsHtml) {
   return '<div class="space welcome wrap"><div><h1>' + title + '</h1><p class="sub">' + desc + '</p></div><div class="row tight">' + actionsHtml + '</div></div>';
 }
 
+function renderPersistentAlertsBarHTML() {
+  const alerts = Array.isArray(dbState.activeAlerts) ? dbState.activeAlerts : [];
+  if (!alerts.length) return '';
+  return '<div class="mas-alert-bar" role="alert" style="margin-bottom:14px">' + alerts.slice(0, 3).map((a) => {
+    const act = a.recoveryAction;
+    const sevCls = a.severity === 'critical' || a.severity === 'error' ? ' is-' + esc(a.severity) : '';
+    const actBtn = act && act.type
+      ? '<button type="button" class="primary" style="height:34px;padding:0 12px;font-size:12.5px" data-act="appAlertAction" data-v="' + esc(act.type) + '">' + esc(act.label || 'إصلاح الآن') + '</button>'
+      : '';
+    return '<div class="mas-alert-item' + sevCls + '">' +
+      '<div class="mas-alert-msg"><strong>' + esc(a.userMessage || '') + '</strong>' +
+      (a.errorCode ? '<small>رمز: ' + esc(a.errorCode) + '</small>' : '') +
+      '</div><div class="row tight">' + actBtn +
+      '<button type="button" class="ico" style="width:30px;height:30px" data-act="appDismissAlert" data-v="' + esc(a.alertId || a.alertKey) + '" aria-label="إغلاق">×</button>' +
+      '</div></div>';
+  }).join('') + '</div>';
+}
+
 function renderPlannerHome() {
   const C = window.MasarUiCore;
   const rawName = String(dbState.settings?.displayName || '').trim();
@@ -1292,12 +1310,12 @@ function renderPlannerHome() {
   const hasFbCfg = Boolean(dbState.settings?.firebaseConfig?.projectId);
   const isEmptyWorkspace = semesterCourses().length === 0 && semesterTasks().length === 0;
   const pubCatCount = (dbState.catalog?.courses || []).filter((c) => c && c.published !== false).length;
-  let startCard = '';
+  let startCard = renderPersistentAlertsBarHTML();
   if (isEmptyWorkspace) {
     const subMsg = pubCatCount > 0
       ? ('حسابك جاهز — اختر موادك من الكتالوج (' + pubCatCount + ' مادة منشورة) أو أضف موادك الشخصية مباشرة.')
       : 'حسابك جاهز — ابدأ بإضافة موادك الشخصية أو اسحبها من Teams / واتساب أو جدول PDF.';
-    startCard = '<section class="panel" style="margin-bottom:14px;padding:14px 16px;display:flex;flex-direction:column;gap:10px">' +
+    startCard += '<section class="panel" style="margin-bottom:14px;padding:14px 16px;display:flex;flex-direction:column;gap:10px">' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">' +
       '<div><strong style="display:block;margin-bottom:2px">حسابك جاهز — ابدأ بإضافة موادك أو اختيارها من الكتالوج</strong>' +
       '<span class="sub" style="margin:0">' + esc(subMsg) + '</span></div>' +
@@ -1311,7 +1329,7 @@ function renderPlannerHome() {
       (!dbState.system?.isFriendDistribution ? '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 16) + '<span>لوحة الإدارة (Admin Studio)</span></button>' : '') +
       '</div></section>';
   } else if (!isCloudConn) {
-    startCard = '<section class="panel" style="margin-bottom:14px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
+    startCard += '<section class="panel" style="margin-bottom:14px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
       '<span class="sub" style="margin:0">سجّل الدخول بحساب Google لمزامنة جدولك وموادك، أو اختر موادك من الكتالوج.</span>' +
       '<div class="row" style="gap:8px;flex-wrap:wrap">' +
       '<button type="button" class="primary" data-act="' + (hasFbCfg ? 'cloudGoogleLogin' : 'cloudSync') + '">' + icon('bolt', '', 16) + '<span>تسجيل الدخول بحساب Google</span></button>' +
@@ -3582,10 +3600,11 @@ function onboardingDialog() {
     '</div>' +
 
     '<div class="panel secondary">' +
-    '<strong>3) اسحب موادك وابدأ فوراً</strong>' +
-    '<p class="quiet" style="font-size:.84rem;line-height:1.6">افتح <strong>Microsoft Teams</strong> ← اضغط أيقونة مسار ← حدّد موادك، وبعدها كل واجب وامتحان ومحاضرة هتنزل تلقائياً على جهازك وموبايلك!</p>' +
+    '<strong>3) اسحب موادك وابدأ فوراً (اختياري: Google Drive)</strong>' +
+    '<p class="quiet" style="font-size:.84rem;line-height:1.6">افتح <strong>Microsoft Teams</strong> ← اضغط أيقونة مسار ← حدّد موادك، ويمكنك في أي وقت منح صلاحية Google Drive أو ضبط تفضيلات المزامنة من الإعدادات.</p>' +
     '<div class="actions">' +
     btn('completeOnboarding', 'ابدأ استخدام مسار الآن', 'check', 'primary') +
+    btn('openHealthSettings', 'فحص جاهزية النظام', 'chart', 'control') +
     btn('autosync', 'إعدادات السحب التلقائي', 'bolt', 'control') +
     '</div></div>'
   );
@@ -3877,7 +3896,8 @@ const SETTINGS_CATEGORIES = [
   ['sync', 'السحب والربط', 'whatsapp'],
   ['appearance', 'المظهر والمواد', 'courses'],
   ['alerts', 'التنبيهات والتشغيل', 'bell'],
-  ['data', 'البيانات والصيانة', 'file']
+  ['data', 'النسخ الاحتياطي والبيانات', 'file'],
+  ['health', 'صحة النظام والتحديثات', 'chart']
 ];
 
 function settingsDialog(tabOverride) {
@@ -3919,6 +3939,8 @@ function settingsDialog(tabOverride) {
         (sys.webVersionCheck?.status === 'outdated' ? ' <span class="ver-badge-old">يحتاج نشر ⚠️</span>' : (sys.webVersionCheck?.status === 'up_to_date' ? ' <span class="ver-badge-ok">مطابق ✓</span>' : '')) + '</p>' +
         '<div class="actions">' +
         btn('cloudSync', 'مقارنة الإصدار والنشر على الويب', 'bolt', 'primary') +
+        btn('verifyAuthNow', 'اختبار الاتصال والجلسة', 'check', 'control') +
+        btn('switchGoogleAccount', 'تبديل الحساب', 'reset', 'control') +
         (sys.webVersionCheck?.status === 'outdated' ? btn('deployWebNow', 'نشر الآن', 'download', 'control') : '') +
         '</div></div>' +
         studentProfilePanel +
@@ -3990,8 +4012,33 @@ function settingsDialog(tabOverride) {
       btn('reminderRules', 'تخصيص', 'clock', 'control pill-toggle on') + '</div>' +
       '<div class="actions">' + btn('testAlert', 'اختبار تنبيه الآن', 'bell') + btn('createShortcut', 'اختصار على سطح المكتب', 'plus') + '</div>' +
       '</div>';
-  } else {
+  } else if (settingsTab === 'health') {
+    const lv = sys.localVersion || { version: '4.0.0', build: '' };
     paneHtml =
+      '<div class="panel secondary"><h3 class="settings-section-head">صحة النظام والتشخيص (14 فحصاً)</h3>' +
+      '<p class="quiet">يفحص قاعدة البيانات، مساحة القرص، الإنترنت، جلسة Google، صلاحية Google Drive، طابور المزامنة، Teams، وموقع الموبايل — مع إصلاحات آمنة وتقرير تشخيصي منقّى بدون أي أسرار.</p>' +
+      '<div class="actions">' +
+      btn('runFullHealthSettings', 'فحص النظام الآن', 'chart', 'primary') +
+      btn('exportDiagReport', 'تصدير تقرير تشخيصي آمن', 'download', 'control') +
+      '</div><div id="settingsHealthResults" class="quiet" style="margin-top:10px;display:grid;gap:6px"></div></div>' +
+      '<div class="panel secondary"><h3 class="settings-section-head">الإصدار والتحديثات</h3>' +
+      '<p class="quiet">الإصدار الحالي: <strong dir="ltr">v' + esc(lv.version) + '</strong> · بناء <bdi dir="ltr">' + esc(lv.build || '') + '</bdi></p>' +
+      '<p class="quiet" style="font-size:.82rem">التطبيق يتحقق من إصدار موقع الموبايل مباشرة ولا يقوم باستبدال ملفات سطح المكتب ذاتياً بدون حزمة توزيع موقّعة.</p>' +
+      '<div class="actions">' +
+      btn('checkUpdatesSettings', 'مقارنة إصدار الموبايل والتحديثات', 'reset', 'control') +
+      '</div></div>';
+  } else {
+    const bp = dbState.backupPrefs || { autoBackupEnabled: true, intervalHours: 24, maxKeep: 10 };
+    paneHtml =
+      '<div class="panel secondary"><h3 class="settings-section-head">مدير النسخ الاحتياطي الآمن</h3>' +
+      '<p class="quiet">يحفظ نسخاً محلية مع تحقق SHA-256 وبدون أي توكنات أو كلمات مرور في النسخ المحمولة. يتم إنشاء نسخة أمان تلقائية قبل أي استعادة.</p>' +
+      '<div class="setting-row"><div><strong>نسخ احتياطي تلقائي دوري</strong><small>كل ' + esc(bp.intervalHours || 24) + ' ساعة (يحتفظ بآخر ' + esc(bp.maxKeep || 10) + ' نسخ)</small></div>' +
+      btn('toggleAutoBackup', bp.autoBackupEnabled !== false ? 'مفعّل' : 'متوقف', '', 'control pill-toggle ' + (bp.autoBackupEnabled !== false ? 'on' : '')) + '</div>' +
+      '<div class="actions">' +
+      btn('createManualBackup', 'إنشاء نسخة احتياطية الآن', 'download', 'primary') +
+      btn('listBackupsModal', 'عرض السجل والاستعادة', 'reset', 'control') +
+      '</div></div>' +
+
       '<div class="panel secondary"><h3 class="settings-section-head">تشخيص النظام وصيانة الملفات</h3><div class="actions">' +
       btn('systemDiagnostics', 'تشخيص النظام', 'chart', 'control') +
       btn('cleanupOrphans', 'تنظيف الملفات اليتيمة', 'trash', 'control') +
@@ -4921,6 +4968,137 @@ async function action(a, v) {
     }
     case 'setSettingsTab':
       settingsDialog(v);
+      break;
+    case 'openHealthSettings':
+      settingsDialog('health');
+      break;
+    case 'appAlertAction':
+      if (v === 'grant_drive_permission') {
+        try {
+          const r = await api('/api/auth/open-browser', 'POST', { mode: 'drive' });
+          toast(r.openedInSystemBrowser ? 'فُتحت نافذة Google في المتصفح — وافق على الصلاحية لاستكمال الرفع ✓' : 'أكمل منح الصلاحية في المتصفح...');
+        } catch (err) { toast(err.message); }
+      } else if (v === 'reconnect_account' || v === 'switch_account') {
+        await action('switchGoogleAccount');
+      } else if (v === 'retry_queue') {
+        try { await api('/api/sync/queue/retry-failed', 'POST', {}); toast('تمت إعادة جدولة الملفات الفاشلة ✓'); await syncFromServer(); render(); } catch (err) { toast(err.message); }
+      } else if (v === 'open_health') {
+        settingsDialog('health');
+      } else if (v === 'locate_file') {
+        if (!dbState.system?.isFriendDistribution && window.MasarAdminStudio?.open) {
+          window.MasarAdminStudio.open('sync');
+        } else {
+          toast('أعد استيراد الملف من «إضافة ملف» أو مجلد المادة ثم أعد المحاولة.');
+        }
+      }
+      break;
+    case 'appDismissAlert':
+      try {
+        const r = await api('/api/alerts/dismiss', 'POST', { alertId: v });
+        dbState.activeAlerts = r.alerts || [];
+        render();
+      } catch {}
+      break;
+    case 'verifyAuthNow':
+      try {
+        const r = await api('/api/auth/verify', 'POST', {});
+        await syncFromServer();
+        if (popup === 'setting') settingsDialog('account');
+        toast('حالة الجلسة: ' + (r.session?.state || 'غير معروف'));
+      } catch (err) { toast(err.message); }
+      break;
+    case 'switchGoogleAccount':
+      try {
+        const r = await api('/api/auth/switch-account', 'POST', {});
+        toast(r.openedInSystemBrowser ? 'اختر حساب Google الجديد في المتصفح المفتوح...' : 'تعذر فتح المتصفح تلقائياً');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'toggleAutoBackup':
+      try {
+        const cur = dbState.backupPrefs || { autoBackupEnabled: true, intervalHours: 24, maxKeep: 10 };
+        const next = { ...cur, autoBackupEnabled: cur.autoBackupEnabled === false };
+        await api('/api/settings', 'POST', { backupPrefs: next });
+        dbState.backupPrefs = next;
+        if (popup === 'setting') settingsDialog('data');
+        toast(next.autoBackupEnabled ? 'تم تفعيل النسخ الاحتياطي التلقائي ✓' : 'تم إيقاف النسخ التلقائي');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'createManualBackup':
+      try {
+        const r = await api('/api/backup/create', 'POST', { reason: 'manual' });
+        toast('تم إنشاء نسخة احتياطية آمنة ✓ (' + (r.fileName || '') + ')');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'listBackupsModal':
+      try {
+        const r = await api('/api/backup/list');
+        const list = r.backups || [];
+        const bodyHtml = list.length
+          ? list.map((b) => (
+              '<div class="panel secondary" style="padding:10px 12px;margin-bottom:8px">' +
+              '<div class="between"><strong dir="ltr" style="font-size:.82rem">' + esc(b.fileName) + '</strong>' +
+              '<span class="' + (b.integrityOk ? 'good' : 'warn') + '" style="font-size:.78rem">' + (b.integrityOk ? 'سليمة ✓' : 'غير مطابقة') + '</span></div>' +
+              '<small class="quiet">مواد: ' + Number(b.stats?.coursesCount || 0) + ' · مهام: ' + Number(b.stats?.tasksCount || 0) + ' · شيتات درجات: ' + Number(b.stats?.gradeSheetsCount || 0) + ' · ' + Math.round((b.sizeBytes || 0) / 1024) + ' KB</small>' +
+              '<div class="actions" style="margin-top:6px">' + btn('restoreBackupByName', 'تحقق واستعادة', 'reset', 'control', b.fileName) + '</div></div>'
+            )).join('')
+          : '<p class="quiet">لا توجد نسخ احتياطية محفوظة بعد.</p>';
+        show('backups', 'سجل النسخ الاحتياطية', bodyHtml + '<div class="actions">' + btn('createManualBackup', 'إنشاء نسخة جديدة', 'download', 'primary') + '</div>');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'restoreBackupByName':
+      try {
+        const val = await api('/api/backup/validate', 'POST', { fileName: v });
+        if (!val.valid) { toast((val.errors || ['نسخة غير صالحة'])[0]); return; }
+        const inc = val.impact?.incoming || {};
+        const warns = (val.warnings || []).length ? ('\nتنبيهات: ' + val.warnings.join(' | ')) : '';
+        if (!confirm('تأكيد استعادة النسخة:\n' + v + '\n(مواد: ' + (inc.coursesCount || 0) + ' · مهام: ' + (inc.tasksCount || 0) + ' · درجات: ' + (inc.gradeSheetsCount || 0) + ')\nسيتم أخذ نسخة أمان تلقائية لبياناتك الحالية قبل الاستعادة.' + warns)) return;
+        const res = await api('/api/backup/restore', 'POST', { fileName: v, confirmed: true });
+        if (res.ok) {
+          await syncFromServer();
+          close();
+          render();
+          toast('تمت الاستعادة بأمان ✓ (نسخة الأمان: ' + (res.safetyBackup || '') + ')');
+        }
+      } catch (err) { toast(err.message); }
+      break;
+    case 'runFullHealthSettings':
+      try {
+        const box = $('#settingsHealthResults');
+        if (box) box.textContent = 'جاري تشغيل 14 فحصاً تشخيصياً...';
+        const r = await api('/api/health/run', 'POST', { verifyLiveAuth: true, checkWeb: true });
+        const stLbl = { healthy: 'سليم ✓', warning: 'تحذير', failed: 'فشل', unavailable: 'غير متاح' };
+        if (box) {
+          box.innerHTML = (r.checks || []).map((c) => (
+            '<div class="between" style="padding:6px 8px;border-radius:8px;background:rgba(255,255,255,.04);gap:8px">' +
+            '<span><strong>' + esc(c.title) + '</strong><br><small class="quiet">' + esc(c.summary) + '</small></span>' +
+            '<span class="mas-state-badge ' + (c.status === 'healthy' ? 'is-ok' : c.status === 'failed' ? 'is-bad' : 'is-warn') + '">' + esc(stLbl[c.status] || c.status) + '</span></div>'
+          )).join('');
+        }
+        toast('اكتمل فحص النظام (' + (r.summary?.healthy || 0) + '/' + (r.summary?.total || 14) + ' سليم)');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'exportDiagReport':
+      try {
+        const resp = await fetch('/api/health/export-report', { headers: { 'X-Masar-Session': (document.querySelector('meta[name="masar-token"]')?.content || '') } });
+        if (!resp.ok) throw new Error('تعذر تنزيل التقرير');
+        const blob = await resp.blob();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'masar-diagnostics.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+        toast('تم تصدير التقرير التشخيصي المنقّى ✓');
+      } catch (err) { toast(err.message); }
+      break;
+    case 'checkUpdatesSettings':
+      try {
+        const r = await api('/api/system/updates');
+        const chk = await api('/api/cloud/version-check');
+        if (dbState.system) dbState.system.webVersionCheck = chk;
+        toast('الكمبيوتر: v' + (r.current?.version || '4.0.0') + ' (' + (r.current?.build || '') + ') · الموبايل: ' + (chk.upToDate ? 'مطابق ✓' : (chk.status === 'outdated' ? 'يحتاج تحديث' : 'غير معروف')));
+      } catch (err) { toast(err.message); }
       break;
     case 'cloudSyncNow':
       try {

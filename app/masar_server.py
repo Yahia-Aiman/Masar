@@ -12,6 +12,7 @@ Zero-dependency Python 3 stdlib local server:
 """
 
 import base64
+import copy
 import datetime
 import hashlib
 import html
@@ -30,6 +31,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,15 +39,22 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import activity_engine  # noqa: E402
 import admin_studio_engine  # noqa: E402
+import auth_manager  # noqa: E402
+import backup_engine  # noqa: E402
 import catalog_engine  # noqa: E402
+import error_engine  # noqa: E402
 import extension_builder  # noqa: E402
 import firebase_hosting_deploy  # noqa: E402
 import firebase_sync  # noqa: E402
 import gdrive_catalog_mirror  # noqa: E402
+import health_engine  # noqa: E402
 import pdf_library  # noqa: E402
 import pdf_schedule_parser  # noqa: E402
 import release_builder  # noqa: E402
+import secret_store  # noqa: E402
+import sync_queue_engine  # noqa: E402
 import grades_engine  # noqa: E402
 import onedrive_watcher  # noqa: E402
 import sync_engine  # noqa: E402
@@ -63,21 +72,25 @@ DATA_DIR = ROOT_DIR / "data"
 FILES_DIR = DATA_DIR / "files"
 PDFS_DIR = DATA_DIR / "pdfs"
 PDF_TEXT_DIR = DATA_DIR / "pdf_text"
+BACKUPS_DIR = DATA_DIR / "backups"
 DB_PATH = DATA_DIR / "masar_db.json"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 FILES_DIR.mkdir(parents=True, exist_ok=True)
 PDFS_DIR.mkdir(parents=True, exist_ok=True)
 PDF_TEXT_DIR.mkdir(parents=True, exist_ok=True)
+BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
 
 DB_LOCK = threading.RLock()
 PDF_UPLOAD_LOCK = threading.Lock()
 NOTIF_LOCK = threading.Lock()
 CLOUD_SYNC_LOCK = threading.Lock()
 CLOUD_SYNC_EVENT = threading.Event()
+SYNC_QUEUE_EVENT = threading.Event()
 WEB_DEPLOY_LOCK = threading.Lock()
 HOSTING_OAUTH_TOKEN = {"token": "", "expiresAt": 0.0}
 LAST_WEB_VERSION_CHECK = {}
+LAST_HEALTH_RESULT = {}
 PENDING_TRAY_NOTIFICATIONS = []
 PENDING_UI_NOTIFICATIONS = []
 SERVER_INSTANCE = None
@@ -240,6 +253,8 @@ def redact_settings_for_client(settings: dict) -> dict:
     s["cloudConnected"] = bool(
         s.get("firebaseUid") and rt and (s.get("firebaseConfig") or {}).get("projectId")
     )
+    s["driveShareMode"] = "private" if s.get("driveShareMode") == "private" else "anyone_with_link"
+    s["dpapiProtected"] = secret_store.is_dpapi_supported()
     s["geminiApiKey"] = ""
     s["telegramBotToken"] = ""
     s["firebaseRefreshToken"] = ""
@@ -596,6 +611,7 @@ def default_db() -> dict:
     is_friend = cloud_defaults.get("distributionMode") == "friend"
     return {
         "version": 2,
+        "schemaVersion": backup_engine.SCHEMA_VERSION,
         "settings": {
             "language": "ar",
             "theme": "dark",
@@ -637,6 +653,8 @@ def default_db() -> dict:
             "reviewInboxThreshold": "medium",
             "focusDuration": 25,
             "adminPasscodeHash": "",
+            "driveShareMode": "anyone_with_link",
+            "driveCatalogHashMap": {},
             "uiPrefs": default_ui_prefs(),
             "reminderRules": default_reminder_rules(),
             "freeSlots": [
@@ -664,6 +682,12 @@ def default_db() -> dict:
         "whatsappChats": {},
         "catalog": catalog_engine.default_catalog(),
         "enrolledCourseIds": [],
+        "authState": auth_manager.default_auth_state(),
+        "syncQueue": sync_queue_engine.default_sync_queue(),
+        "activityEvents": [],
+        "systemAlerts": [],
+        "backupPrefs": backup_engine.default_backup_prefs(),
+        "syncPrefs": backup_engine.default_sync_prefs(),
         "filesMeta": {},
         "deletedIds": {},
         "cloudSyncedFileIds": [],
@@ -864,6 +888,7 @@ def normalize_db(data: dict) -> dict:
 
     return {
         "version": 2,
+        "schemaVersion": int(data.get("schemaVersion") or 2),
         "settings": merged_settings,
         "semesters": semesters,
         "courses": courses,
@@ -880,6 +905,12 @@ def normalize_db(data: dict) -> dict:
         "catalog": catalog_engine.normalize_catalog(data.get("catalog")),
         "enrolledCourseIds": catalog_engine.normalize_enrolled_course_ids(data.get("enrolledCourseIds")),
         "studio": admin_studio_engine.normalize_studio_state(data.get("studio")),
+        "authState": auth_manager.normalize_auth_state(data.get("authState")),
+        "syncQueue": sync_queue_engine.normalize_sync_queue(data.get("syncQueue")),
+        "activityEvents": activity_engine.normalize_activity_events(data.get("activityEvents")),
+        "systemAlerts": error_engine.normalize_system_alerts(data.get("systemAlerts")),
+        "backupPrefs": backup_engine.normalize_backup_prefs(data.get("backupPrefs")),
+        "syncPrefs": backup_engine.normalize_sync_prefs(data.get("syncPrefs")),
         "filesMeta": files_meta,
         "deletedIds": data.get("deletedIds") if isinstance(data.get("deletedIds"), dict) else {},
         "cloudSyncedFileIds": data.get("cloudSyncedFileIds") if isinstance(data.get("cloudSyncedFileIds"), list) else [],
@@ -906,7 +937,23 @@ def load_db() -> dict:
             raise last_perm if last_perm else PermissionError("Database file unreadable")
         try:
             raw = json.loads(raw_text)
-            return normalize_db(raw)
+            secret_store.decrypt_db_secrets_inplace(raw)
+            migrated, mig_report = backup_engine.run_schema_migrations(raw, db_path=DB_PATH, backups_dir=BACKUPS_DIR)
+            if not mig_report.get("ok") and mig_report.get("error"):
+                LOGGER.error("Schema migration failed safely (original DB kept): %s", mig_report["error"].get("technicalDetail"))
+            db = normalize_db(migrated)
+            if not mig_report.get("ok") and mig_report.get("error"):
+                error_engine.upsert_alert(db, "schema_migration_failed", mig_report["error"])
+            recovered = sync_queue_engine.recover_interrupted_on_startup(db)
+            if recovered:
+                activity_engine.record_event(
+                    db, "sync", "google_drive", "queue_recovered",
+                    f"تمت استعادة {recovered} عملية رفع متقطعة بعد إعادة تشغيل مسار.",
+                    severity="warning",
+                )
+            if mig_report.get("migrated") or recovered:
+                save_db(db, trigger_cloud=False)
+            return db
         except json.JSONDecodeError as je:
             LOGGER.error("Corrupted DB JSON: %s", je)
             backup_path = DATA_DIR / f"masar_db_corrupt_{int(time.time())}.json"
@@ -921,7 +968,8 @@ def save_db(db: dict, trigger_cloud: bool = True) -> None:
     with DB_LOCK:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         tmp = DATA_DIR / f"masar_db.{os.getpid()}.{threading.get_ident()}.tmp"
-        payload = json.dumps(db, ensure_ascii=False, indent=2)
+        disk_db = secret_store.encrypt_db_copy_for_disk(db)
+        payload = json.dumps(disk_db, ensure_ascii=False, indent=2)
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(payload)
             f.flush()
@@ -4541,19 +4589,28 @@ class MasarHandler(BaseHTTPRequestHandler):
         if p == "/cloud-login":
             qs = parse_qs(parsed.query)
             mode = (qs.get("mode") or ["login"])[0]
+            oauth_state_param = re.sub(r"[^A-Za-z0-9_\-]", "", str((qs.get("state") or [""])[0]).strip())[:120]
+            oauth_job_id = re.sub(r"[^A-Za-z0-9_\-]", "", str((qs.get("jobId") or [""])[0]).strip())[:80]
             friend_mode = is_friend_distribution()
             is_deploy_mode = (mode == "deploy") and (not friend_mode)
             is_drive_mode = (mode == "drive") and (not friend_mode)
+            is_switch_mode = (mode == "switch")
             bound_port = getattr(self.server, "server_port", PORT) or PORT
             host_hdr = str(self.headers.get("Host") or "").strip().lower()
             if host_hdr == "127.0.0.1" or host_hdr.startswith("127.0.0.1:"):
-                redir_qs = "?mode=deploy" if is_deploy_mode else ("?mode=drive" if is_drive_mode else "")
+                q_parts = [f"mode={mode}"] if (is_deploy_mode or is_drive_mode or is_switch_mode) else []
+                if oauth_state_param:
+                    q_parts.append("state=" + oauth_state_param)
+                if oauth_job_id:
+                    q_parts.append("jobId=" + oauth_job_id)
                 self.send_response(302)
-                self.send_header("Location", f"http://localhost:{bound_port}/cloud-login{redir_qs}")
+                self.send_header("Location", f"http://localhost:{bound_port}/cloud-login" + ("?" + "&".join(q_parts) if q_parts else ""))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
+            if not oauth_state_param and (is_drive_mode or is_deploy_mode):
+                oauth_state_param = auth_manager.create_oauth_state(mode="drive" if is_drive_mode else "deploy", job_id=oauth_job_id)["state"]
             with DB_LOCK:
                 cfg = dict(DB["settings"].get("firebaseConfig") or {})
                 hosting_url = str(DB["settings"].get("firebaseHostingUrl") or "").strip()
@@ -4627,23 +4684,33 @@ class MasarHandler(BaseHTTPRequestHandler):
       }[code];
       st.textContent = friendly || 'تعذّر إتمام تسجيل الدخول — أعد المحاولة بعد لحظات.';"""
             else:
+                state_js = json.dumps(oauth_state_param).replace("<", "\\u003c").replace(">", "\\u003e")
+                job_js = json.dumps(oauth_job_id).replace("<", "\\u003c").replace(">", "\\u003e")
                 scope_js = (
                     "  if (isDeployMode) {\n    provider.addScope('https://www.googleapis.com/auth/firebase.hosting');\n  }\n"
-                    "  if (isDriveMode) {\n    provider.addScope('https://www.googleapis.com/auth/drive.file');\n  }\n"
+                    "  if (isDriveMode) {\n    provider.addScope('https://www.googleapis.com/auth/drive.file');\n    provider.setCustomParameters({ prompt: 'consent' });\n  }\n"
+                    f"  if ({'true' if is_switch_mode else 'false'}) {{\n    provider.setCustomParameters({{ prompt: 'select_account' }});\n  }}\n"
                 )
                 auth_action_js = f"""      if (isDriveMode) {{
-        if (!hostingToken) throw new Error('لم يتم منح صلاحية Google Drive (drive.file) من جوجل.');
-        st.textContent = 'تم التأكيد ✓ جاري رفع ملفات PDF المنشورة إلى مجلد Masar Catalog PDFs على Google Drive...';
-        const mResp = await fetch('/api/catalog/mirror-drive', {{
+        if (!hostingToken) {{
+          await fetch('/api/auth/drive-callback', {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json', 'X-Masar-Session': '{SESSION_TOKEN}' }},
+            body: JSON.stringify({{ canceled: true, state: {state_js}, jobId: {job_js}, reason: 'missing_token' }})
+          }}).catch(() => {{}});
+          throw new Error('لم يتم منح صلاحية Google Drive (drive.file) من جوجل. تم الاحتفاظ بالملفات المعلّقة.');
+        }}
+        st.textContent = 'تم التأكيد ✓ جاري التحقق من الصلاحيات واستكمال رفع الملفات في الخلفية...';
+        const cbResp = await fetch('/api/auth/drive-callback', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json', 'X-Masar-Session': '{SESSION_TOKEN}' }},
-          body: JSON.stringify({{ driveAccessToken: hostingToken }})
+          body: JSON.stringify({{ driveAccessToken: hostingToken, state: {state_js}, jobId: {job_js}, uid: user.uid, email: user.email || '' }})
         }});
-        const mData = await mResp.json();
-        if (!mResp.ok && !mData.uploaded && !mData.reused) throw new Error(mData.error || 'فشل رفع الملفات');
+        const cbData = await cbResp.json();
+        if (!cbResp.ok || !cbData.ok) throw new Error((cbData.error && cbData.error.userMessage) || cbData.error || 'تعذر التحقق من صلاحية Google Drive');
         st.className = 'status ok';
-        st.textContent = 'تم تحديث روابط الكتالوج السحابي ✓\\nمرفوع جديد: ' + (mData.uploaded || 0) + ' · مرتبط مسبقاً: ' + (mData.reused || 0) + (mData.failed ? (' · فشل: ' + mData.failed) : '') + '\\nيمكنك إغلاق النافذة الآن.';
-        setTimeout(() => {{ try {{ window.close(); }} catch {{}} }}, 3000);
+        st.textContent = 'تم التحقق من صلاحية Google Drive بنجاح ✓\\n' + (cbData.resumedCount ? ('تم استئناف رفع ' + cbData.resumedCount + ' ملف تلقائياً في مسار.') : 'حساب Google Drive متصل وجاهز الآن.') + '\\nيمكنك إغلاق هذه النافذة والعودة لمسار.';
+        setTimeout(() => {{ try {{ window.close(); }} catch {{}} }}, 2600);
       }} else if (isDeployMode) {{
         if (!hostingToken) throw new Error('لم يتم منح صلاحية النشر (Firebase Hosting) من جوجل.');
         st.textContent = 'تم التأكيد ✓ جاري رفع ملفات الإصدار الجديد على Firebase Hosting...';
@@ -4790,6 +4857,11 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "reviewInbox": [r for r in (DB.get("reviewInbox") or []) if r.get("status", "pending") == "pending"],
                     "whatsappChats": DB.get("whatsappChats") or {},
                     "studyNotes": DB.get("studyNotes") or {},
+                    "activeAlerts": error_engine.get_active_alerts(DB),
+                    "authState": auth_manager.normalize_auth_state(DB.get("authState")),
+                    "syncPrefs": backup_engine.normalize_sync_prefs(DB.get("syncPrefs")),
+                    "backupPrefs": backup_engine.normalize_backup_prefs(DB.get("backupPrefs")),
+                    "queueSummary": sync_queue_engine.summarize_queue(DB.get("syncQueue")),
                     "activity": get_activity_state(),
                     "pdfStats": build_pdf_stats(DB.get("filesMeta") or {}),
                     "system": {
@@ -4819,6 +4891,148 @@ if (!cfg.apiKey || !cfg.projectId) {{
 
         if p == "/api/activity/status":
             self._send_json({"ok": True, "activity": get_activity_state()})
+            return
+
+        if p == "/api/auth/status":
+            with DB_LOCK:
+                s = DB.get("settings") or {}
+                uid_str = str(s.get("firebaseUid") or "").strip()
+                auth_st = auth_manager.normalize_auth_state(DB.get("authState"))
+                d_cache = auth_manager.get_drive_cache_snapshot(uid_str)
+                q_summary = sync_queue_engine.summarize_queue(DB.get("syncQueue"))
+                drive_status = gdrive_catalog_mirror.compute_catalog_drive_status(DB, files_dir=FILES_DIR, queue_state=DB.get("syncQueue"))
+                cat = DB.get("catalog") or {}
+                teams_stats = {
+                    "extensionReady": bool(EXTENSION_DIR.exists() and (EXTENSION_DIR / "manifest.json").exists()),
+                    "lastSyncAt": str(s.get("lastSyncAt") or ""),
+                    "teamsCoursesCount": len([c for c in (cat.get("courses") or []) if isinstance(c, dict) and (c.get("teamsFolders") or [])]),
+                    "teamsLinksCount": int(drive_status.get("externalOnlyCount") or 0),
+                }
+                integrations = auth_manager.compute_integrations_summary(
+                    DB, queue_summary=q_summary, web_version_check=LAST_WEB_VERSION_CHECK or {}, teams_stats=teams_stats
+                )
+                self._send_json({
+                    "ok": True,
+                    "authState": auth_st,
+                    "driveCache": d_cache,
+                    "accountEmail": str(s.get("firebaseEmail") or ""),
+                    "hasCredentials": bool(uid_str and s.get("firebaseRefreshToken") and (s.get("firebaseConfig") or {}).get("projectId")),
+                    "integrations": integrations,
+                    "activeAlerts": error_engine.get_active_alerts(DB),
+                })
+            return
+
+        if p == "/api/alerts":
+            with DB_LOCK:
+                self._send_json({"ok": True, "alerts": error_engine.get_active_alerts(DB)})
+            return
+
+        if p == "/api/sync/queue":
+            with DB_LOCK:
+                self._send_json({
+                    "ok": True,
+                    "queue": sync_queue_engine.summarize_queue(DB.get("syncQueue")),
+                    "driveStatus": gdrive_catalog_mirror.compute_catalog_drive_status(DB, files_dir=FILES_DIR, queue_state=DB.get("syncQueue")),
+                })
+            return
+
+        if p == "/api/health/full":
+            global LAST_HEALTH_RESULT
+            with DB_LOCK:
+                db_snap = copy.deepcopy(DB)
+            res = health_engine.run_health_checks(
+                db_snap, DB_PATH, FILES_DIR, BACKUPS_DIR,
+                local_version=firebase_hosting_deploy.LOCAL_VERSION_INFO,
+                web_version_check=LAST_WEB_VERSION_CHECK or {},
+                extension_dir=EXTENSION_DIR,
+                probe_network=True,
+                verify_live_auth=False,
+            )
+            LAST_HEALTH_RESULT = res
+            self._send_json(res)
+            return
+
+        if p == "/api/health/export-report":
+            with DB_LOCK:
+                db_snap = copy.deepcopy(DB)
+            log_tail = ""
+            if LOG_FILE.exists():
+                try:
+                    log_tail = "\n".join(LOG_FILE.read_text(encoding="utf-8", errors="ignore").splitlines()[-40:])
+                except Exception:
+                    pass
+            h_res = LAST_HEALTH_RESULT or health_engine.run_health_checks(
+                db_snap, DB_PATH, FILES_DIR, BACKUPS_DIR,
+                local_version=firebase_hosting_deploy.LOCAL_VERSION_INFO,
+                web_version_check=LAST_WEB_VERSION_CHECK or {},
+                extension_dir=EXTENSION_DIR,
+                probe_network=False,
+            )
+            report = health_engine.build_sanitized_diagnostic_report(db_snap, h_res, log_tail)
+            raw = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+            self._send_bytes(
+                raw,
+                "application/json; charset=utf-8",
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="masar-diagnostics-{datetime.date.today().isoformat()}.json"',
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "no-store",
+                },
+            )
+            return
+
+        if p == "/api/activity/logs":
+            qs = parse_qs(parsed.query)
+            with DB_LOCK:
+                events = activity_engine.query_events(
+                    DB,
+                    search=(qs.get("q") or [""])[0],
+                    severity=(qs.get("severity") or [""])[0],
+                    integration=(qs.get("integration") or [""])[0],
+                    date_from=(qs.get("from") or [""])[0],
+                    date_to=(qs.get("to") or [""])[0],
+                    limit=int((qs.get("limit") or ["120"])[0] or 120) if str((qs.get("limit") or ["120"])[0]).isdigit() else 120,
+                )
+            self._send_json({"ok": True, "events": events})
+            return
+
+        if p == "/api/activity/export":
+            with DB_LOCK:
+                payload = activity_engine.export_sanitized_events(DB)
+            raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            self._send_bytes(
+                raw,
+                "application/json; charset=utf-8",
+                extra_headers={
+                    "Content-Disposition": f'attachment; filename="masar-activity-{datetime.date.today().isoformat()}.json"',
+                    "X-Content-Type-Options": "nosniff",
+                    "Cache-Control": "no-store",
+                },
+            )
+            return
+
+        if p == "/api/backup/list":
+            with DB_LOCK:
+                bp_cur = backup_engine.normalize_backup_prefs(DB.get("backupPrefs"))
+            self._send_json({
+                "ok": True,
+                "backups": backup_engine.list_backups(BACKUPS_DIR, verify_checksum=True),
+                "prefs": bp_cur,
+            })
+            return
+
+        if p == "/api/system/updates":
+            loc = firebase_hosting_deploy.LOCAL_VERSION_INFO
+            web_chk = LAST_WEB_VERSION_CHECK or None
+            self._send_json({
+                "ok": True,
+                "current": loc,
+                "webVersionCheck": web_chk,
+                "updateChannel": "manual-release-github",
+                "remoteCheckSupported": False,
+                "note": "التطبيق لا يقوم بالتحديث الثنائي الذاتي بدون خادم توزيع موقّع. يمكنك متابعة الإصدارات على GitHub أو تحديث موقع الموبايل مباشرة من هنا.",
+                "releasesUrl": "https://github.com/Yahia-Aiman/Masar/releases",
+            })
             return
 
         if p == "/api/profile/student":
@@ -4960,14 +5174,32 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 s = DB.get("settings") or {}
                 fb_cfg = s.get("firebaseConfig") or {}
                 cat = DB.get("catalog") or catalog_engine.default_catalog()
-                drive_status = gdrive_catalog_mirror.compute_catalog_drive_status(DB)
+                q_summary = sync_queue_engine.summarize_queue(DB.get("syncQueue"))
+                drive_status = gdrive_catalog_mirror.compute_catalog_drive_status(DB, files_dir=FILES_DIR, queue_state=DB.get("syncQueue"))
                 sheets = DB.get("gradeSheets") or []
                 uniq_students = set()
                 for sh in sheets:
                     if isinstance(sh, dict) and isinstance(sh.get("records"), dict):
                         uniq_students.update(sh["records"].keys())
+                uid_str = str(s.get("firebaseUid") or "").strip()
+                auth_st = auth_manager.normalize_auth_state(DB.get("authState"))
+                d_cache = auth_manager.get_drive_cache_snapshot(uid_str)
+                teams_stats = {
+                    "extensionReady": bool(EXTENSION_DIR.exists() and (EXTENSION_DIR / "manifest.json").exists()),
+                    "lastSyncAt": str(s.get("lastSyncAt") or ""),
+                    "teamsCoursesCount": len([c for c in (cat.get("courses") or []) if isinstance(c, dict) and (c.get("teamsFolders") or [])]),
+                    "teamsLinksCount": int(drive_status.get("externalOnlyCount") or 0),
+                }
+                integrations = auth_manager.compute_integrations_summary(
+                    DB, queue_summary=q_summary, web_version_check=LAST_WEB_VERSION_CHECK or {}, teams_stats=teams_stats
+                )
+                studio_items = ((DB.get("studio") or {}).get("items") or {}) if isinstance(DB.get("studio"), dict) else {}
+                draft_cnt = sum(1 for it in studio_items.values() if isinstance(it, dict) and not it.get("deleted") and it.get("status") == "draft")
                 cloud_info = {
-                    "signedIn": bool(fb_cfg.get("apiKey") and fb_cfg.get("projectId") and s.get("firebaseUid") and s.get("firebaseRefreshToken")),
+                    "signedIn": bool(fb_cfg.get("apiKey") and fb_cfg.get("projectId") and uid_str and s.get("firebaseRefreshToken")),
+                    "sessionState": auth_st["sessionState"],
+                    "drivePermissionState": "connected_ready" if d_cache["hasDriveFile"] else auth_st["drivePermissionState"],
+                    "hasDriveToken": d_cache["hasDriveFile"],
                     "email": str(s.get("firebaseEmail") or ""),
                     "projectId": str(fb_cfg.get("projectId") or ""),
                     "lastCloudSyncAt": str(s.get("lastCloudSyncAt") or ""),
@@ -4979,6 +5211,17 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "catalogUpdatedAt": str(cat.get("updatedAt") or ""),
                     "drive": drive_status,
                     "cloud": cloud_info,
+                    "authStatus": auth_st,
+                    "integrations": integrations,
+                    "queueSummary": q_summary,
+                    "activeAlerts": error_engine.get_active_alerts(DB),
+                    "publishReadiness": {
+                        "publishedVersion": int(cat.get("version") or 0),
+                        "pendingDrafts": draft_cnt,
+                        "lastPublishedAt": str(cat.get("updatedAt") or ""),
+                        "drivePendingUploads": int(drive_status.get("localPendingCount") or 0),
+                        "mobileWebStatus": str((LAST_WEB_VERSION_CHECK or {}).get("status") or "unknown"),
+                    },
                     "grades": {
                         "sheetCount": len(sheets),
                         "totalStudents": len(uniq_students),
@@ -5430,13 +5673,22 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "monitoredWhatsAppGroups", "freeSlots", "reminderRules", "autoDeployWeb",
                     "dailyDigestEnabled", "dailyDigestHour", "onboardingCompleted",
                     "pdfLibraryDir", "autoDownloadPdfs", "maxAutoPdfMb", "reviewInboxThreshold",
-                    "uiPrefs", "focusDuration",
+                    "uiPrefs", "focusDuration", "driveShareMode",
                 }
                 free_slots_changed = "freeSlots" in body
                 wa_changed = "monitoredWhatsAppGroups" in body
                 rules_changed = "reminderRules" in body
+                if isinstance(body.get("syncPrefs"), dict):
+                    DB["syncPrefs"] = backup_engine.normalize_sync_prefs(body["syncPrefs"])
+                if isinstance(body.get("backupPrefs"), dict):
+                    prev_bp = backup_engine.normalize_backup_prefs(DB.get("backupPrefs"))
+                    nxt_bp = backup_engine.normalize_backup_prefs({**prev_bp, **body["backupPrefs"]})
+                    DB["backupPrefs"] = nxt_bp
                 for k, v in body.items():
                     if k in allowed:
+                        if k == "driveShareMode":
+                            DB["settings"][k] = "private" if str(v or "") == "private" else "anyone_with_link"
+                            continue
                         if k in ("geminiApiKey", "telegramBotToken") and not str(v or "").strip():
                             # Write-only secret fields: empty input preserves stored secret unless explicitly cleared
                             continue
@@ -5609,6 +5861,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 work_db = {
                     "settings": {
                         "driveCatalogFolderId": str((DB.get("settings") or {}).get("driveCatalogFolderId") or ""),
+                        "driveShareMode": "private" if (DB.get("settings") or {}).get("driveShareMode") == "private" else "anyone_with_link",
                         "driveCatalogFileMap": gdrive_catalog_mirror.sanitize_drive_file_map(
                             (DB.get("settings") or {}).get("driveCatalogFileMap")
                         ),
@@ -7673,10 +7926,18 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 self._send_json({"error": "بيانات تسجيل الدخول ناقصة"}, 400)
                 return
             with DB_LOCK:
+                prev_uid = str(DB["settings"].get("firebaseUid") or "").strip()
+                if prev_uid and prev_uid != uid:
+                    auth_manager.prepare_account_switch(DB)
                 DB["settings"]["firebaseUid"] = uid
                 DB["settings"]["firebaseEmail"] = email
                 DB["settings"]["firebaseRefreshToken"] = rtok
                 DB["settings"]["lastCloudSyncError"] = ""
+                ast = auth_manager.normalize_auth_state(DB.get("authState"))
+                ast["sessionState"] = "signed_in"
+                ast["lastVerifiedEmail"] = email or ast.get("lastVerifiedEmail") or ""
+                ast["lastAuthError"] = ""
+                DB["authState"] = ast
                 auto_deploy_on = bool(DB["settings"].get("autoDeployWeb", True))
                 SYNC_VERSION += 1
                 save_db(DB, trigger_cloud=False)
@@ -7712,13 +7973,363 @@ if (!cfg.apiKey || !cfg.projectId) {{
 
         if p == "/api/cloud/disconnect":
             with DB_LOCK:
-                DB["settings"]["firebaseUid"] = ""
-                DB["settings"]["firebaseEmail"] = ""
-                DB["settings"]["firebaseRefreshToken"] = ""
-                DB["settings"]["lastCloudSyncError"] = ""
+                auth_manager.disconnect_account(DB)
+                activity_engine.record_event(DB, "authentication", "google_auth", "account_disconnected", "تم فصل حساب Google بأمان دون حذف بياناتك المحلية.", severity="info", actor="user")
                 SYNC_VERSION += 1
                 save_db(DB, trigger_cloud=False)
             self._send_json({"ok": True})
+            return
+
+        # --- Auth Lifecycle, Permission Repair & Persistent Alerts ---
+        if p == "/api/auth/verify":
+            with DB_LOCK:
+                res = auth_manager.verify_firebase_session(DB)
+                d_tok = auth_manager.get_cached_drive_token(str((DB.get("settings") or {}).get("firebaseUid") or ""))
+                drive_check = None
+                if d_tok:
+                    drive_check = auth_manager.verify_google_access_token_scopes(d_tok)
+                    if drive_check.get("ok") and not drive_check.get("hasDriveFile"):
+                        auth_manager.clear_drive_token()
+                activity_engine.record_event(
+                    DB, "authentication", "google_auth", "session_verified",
+                    f"تم التحقق من حالة الجلسة: {res.get('state')}",
+                    severity="info" if res.get("ok") else "warning",
+                )
+                save_db(DB, trigger_cloud=False)
+                self._send_json({
+                    "ok": True,
+                    "session": res,
+                    "driveCheck": drive_check,
+                    "authState": auth_manager.normalize_auth_state(DB.get("authState")),
+                    "activeAlerts": error_engine.get_active_alerts(DB),
+                })
+            return
+
+        if p == "/api/auth/open-browser":
+            bound_port = getattr(self.server, "server_port", PORT) or PORT
+            mode = str(body.get("mode") or "drive").strip()
+            if mode not in ("login", "drive", "deploy", "switch"):
+                self._send_json({"ok": False, "error": "وضع تأكيد غير صالح"}, 400)
+                return
+            if is_friend_distribution() and mode in ("drive", "deploy"):
+                self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة فقط"}, 403)
+                return
+            job_id = str(body.get("jobId") or "").strip()[:80]
+            with DB_LOCK:
+                acc_uid = str((DB.get("settings") or {}).get("firebaseUid") or "")
+            st_obj = auth_manager.create_oauth_state(mode=mode, job_id=job_id, account_uid=acc_uid)
+            q_parts = [f"mode={mode}", f"state={urllib.parse.quote(st_obj['state'], safe='')}"]
+            if job_id:
+                q_parts.append(f"jobId={urllib.parse.quote(job_id, safe='')}")
+            auth_url = f"http://localhost:{bound_port}/cloud-login?" + "&".join(q_parts)
+            opened_res = auth_manager.open_local_auth_in_browser(auth_url, bound_port)
+            self._send_json({
+                "ok": True,
+                "authUrl": auth_url,
+                "state": st_obj["state"],
+                "openedInSystemBrowser": bool(opened_res.get("openedInSystemBrowser")),
+            })
+            return
+
+        if p == "/api/auth/drive-callback":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "متاح لمالك النسخة فقط"}, 403)
+                return
+            state_tok = str(body.get("state") or "").strip()
+            job_id = str(body.get("jobId") or "").strip()[:80]
+            canceled = bool(body.get("canceled", False))
+            st_res = auth_manager.consume_oauth_state(state_tok, expected_mode="drive")
+            if not st_res.get("ok"):
+                self._send_json({"ok": False, "error": error_engine.make_error("authorization", st_res.get("error") or "رمز تحقق غير صالح", error_code="invalid_oauth_state")}, 400)
+                return
+            if not job_id:
+                job_id = str(st_res.get("jobId") or "")
+            if canceled:
+                with DB_LOCK:
+                    activity_engine.record_event(DB, "authorization", "google_drive", "permission_canceled", "ألغى المستخدم نافذة منح صلاحية Google Drive — تم الاحتفاظ بالملفات المعلّقة دون حذف.", severity="warning", operation_id=job_id)
+                    save_db(DB, trigger_cloud=False)
+                    q_sum = sync_queue_engine.summarize_queue(DB.get("syncQueue"))
+                self._send_json({"ok": False, "canceled": True, "queueSummary": q_sum, "message": "تم إلغاء التأكيد مع الاحتفاظ بجميع الملفات في الانتظار."}, 200)
+                return
+            drive_tok = str(body.get("driveAccessToken") or "").strip()[:4096]
+            with DB_LOCK:
+                cur_uid = str((DB.get("settings") or {}).get("firebaseUid") or "").strip()
+                st_uid = str(st_res.get("accountUid") or "").strip()
+                if st_uid and cur_uid and st_uid != cur_uid:
+                    self._send_json({"ok": False, "error": error_engine.make_error("authorization", "تغير الحساب النشط أثناء التأكيد — أعد المحاولة بالحساب الحالي.", error_code="account_mismatch")}, 409)
+                    return
+                ver_res = auth_manager.store_verified_drive_token(DB, drive_tok, expected_uid=cur_uid)
+                resumed = 0
+                if ver_res.get("ok"):
+                    resumed = sync_queue_engine.resume_waiting_permission_jobs(DB, job_id=job_id)
+                    activity_engine.record_event(
+                        DB, "authorization", "google_drive", "permission_granted",
+                        f"تم التحقق من صلاحية Google Drive (drive.file) بنجاح ✓ واستئناف {resumed} ملف في الطابور.",
+                        severity="info", operation_id=job_id,
+                    )
+                else:
+                    err_obj = ver_res.get("error")
+                    if isinstance(err_obj, dict):
+                        error_engine.upsert_alert(DB, "drive_missing_permission", err_obj)
+                    activity_engine.record_event(
+                        DB, "authorization", "google_drive", "permission_missing",
+                        "لم تُمنح صلاحية Google Drive (drive.file) — بقيت الملفات محفوظة بانتظار الصلاحية.",
+                        severity="warning", operation_id=job_id,
+                    )
+                save_db(DB, trigger_cloud=False)
+                q_sum = sync_queue_engine.summarize_queue(DB.get("syncQueue"))
+            if ver_res.get("ok") and resumed > 0:
+                SYNC_QUEUE_EVENT.set()
+            self._send_json({**ver_res, "resumedCount": resumed, "queueSummary": q_sum}, 200 if ver_res.get("ok") else 403)
+            return
+
+        if p == "/api/auth/switch-account":
+            bound_port = getattr(self.server, "server_port", PORT) or PORT
+            with DB_LOCK:
+                auth_manager.prepare_account_switch(DB)
+                activity_engine.record_event(DB, "authentication", "google_auth", "account_switch_started", "بدأ المستخدم تبديل حساب Google (تم مسح التوكنات المؤقتة بأمان).", severity="info", actor="user")
+                save_db(DB, trigger_cloud=False)
+            auth_url = f"http://localhost:{bound_port}/cloud-login?mode=switch"
+            opened = auth_manager.open_local_auth_in_browser(auth_url, bound_port)
+            self._send_json({"ok": True, "authUrl": auth_url, "openedInSystemBrowser": bool(opened.get("openedInSystemBrowser"))})
+            return
+
+        if p == "/api/alerts/dismiss":
+            aid = str(body.get("alertId") or body.get("alertKey") or "").strip()
+            with DB_LOCK:
+                changed = error_engine.dismiss_alert(DB, aid)
+                if changed:
+                    save_db(DB, trigger_cloud=False)
+                self._send_json({"ok": True, "alerts": error_engine.get_active_alerts(DB)})
+            return
+
+        # --- Durable Synchronization Queue API ---
+        if p == "/api/sync/queue/start-drive":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "متاح لمالك النسخة فقط."}, 403)
+                return
+            course_id = str(body.get("courseId") or "").strip()[:80]
+            bound_port = getattr(self.server, "server_port", PORT) or PORT
+            with DB_LOCK:
+                s = DB.get("settings") or {}
+                uid_str = str(s.get("firebaseUid") or "")
+                max_retries = int((DB.get("syncPrefs") or {}).get("maxRetries") or 4)
+                has_perm = bool(auth_manager.get_cached_drive_token(uid_str))
+                enq = sync_queue_engine.enqueue_drive_upload_job(
+                    DB, FILES_DIR, account_uid=uid_str, course_id=course_id,
+                    has_permission=has_perm, max_attempts=max_retries,
+                )
+                auth_url = ""
+                if enq.get("needsPermission"):
+                    st_obj = auth_manager.create_oauth_state(mode="drive", job_id=enq.get("jobId") or "", account_uid=uid_str)
+                    auth_url = f"http://localhost:{bound_port}/cloud-login?mode=drive&state={urllib.parse.quote(st_obj['state'], safe='')}&jobId={urllib.parse.quote(enq.get('jobId') or '', safe='')}"
+                    activity_engine.record_event(DB, "authorization", "google_drive", "upload_waiting_permission", f"تم تجهيز {enq.get('enqueuedCount')} ملفًا في الطابور بانتظار صلاحية Google Drive.", severity="warning", operation_id=enq.get("jobId") or "")
+                elif enq.get("enqueuedCount", 0) > 0:
+                    activity_engine.record_event(DB, "sync", "google_drive", "upload_job_started", f"بدأ رفع {enq.get('enqueuedCount')} ملفًا في الخلفية إلى Google Drive.", severity="info", operation_id=enq.get("jobId") or "")
+                save_db(DB, trigger_cloud=False)
+            if has_perm and enq.get("enqueuedCount", 0) > 0:
+                SYNC_QUEUE_EVENT.set()
+            self._send_json({**enq, "needsAuth": bool(enq.get("needsPermission")), "authUrl": auth_url})
+            return
+
+        if p == "/api/sync/queue/pause":
+            with DB_LOCK:
+                qs = sync_queue_engine.pause_queue(DB)
+                activity_engine.record_event(DB, "sync", "google_drive", "queue_paused", "تم إيقاف طابور الرفع مؤقتاً بأمر المستخدم.", severity="info", actor="user")
+                save_db(DB, trigger_cloud=False)
+            self._send_json({"ok": True, "queue": qs})
+            return
+
+        if p == "/api/sync/queue/resume":
+            with DB_LOCK:
+                qs = sync_queue_engine.resume_queue(DB)
+                activity_engine.record_event(DB, "sync", "google_drive", "queue_resumed", "تم استئناف طابور الرفع.", severity="info", actor="user")
+                save_db(DB, trigger_cloud=False)
+            SYNC_QUEUE_EVENT.set()
+            self._send_json({"ok": True, "queue": qs})
+            return
+
+        if p == "/api/sync/queue/retry-failed":
+            with DB_LOCK:
+                retried = sync_queue_engine.retry_failed_items(DB, job_id=str(body.get("jobId") or ""))
+                qs = sync_queue_engine.summarize_queue(DB.get("syncQueue"))
+                activity_engine.record_event(DB, "sync", "google_drive", "queue_retry", f"إعادة جدولة {retried} ملفًا فاشلًا أو معلّقًا.", severity="info", actor="user")
+                save_db(DB, trigger_cloud=False)
+            if retried > 0:
+                SYNC_QUEUE_EVENT.set()
+            self._send_json({"ok": True, "retried": retried, "queue": qs})
+            return
+
+        if p == "/api/sync/queue/cancel":
+            with DB_LOCK:
+                canceled = sync_queue_engine.cancel_job(DB, job_id=str(body.get("jobId") or ""))
+                qs = sync_queue_engine.summarize_queue(DB.get("syncQueue"))
+                activity_engine.record_event(DB, "sync", "google_drive", "queue_canceled", f"تم إلغاء {canceled} عملية في الطابور.", severity="warning", actor="user")
+                save_db(DB, trigger_cloud=False)
+            self._send_json({"ok": True, "canceled": canceled, "queue": qs})
+            return
+
+        if p == "/api/sync/queue/clear-completed":
+            with DB_LOCK:
+                removed = sync_queue_engine.clear_completed_jobs(DB)
+                qs = sync_queue_engine.summarize_queue(DB.get("syncQueue"))
+                save_db(DB, trigger_cloud=False)
+            self._send_json({"ok": True, "removed": removed, "queue": qs})
+            return
+
+        # --- System Health Run & Safe Repairs ---
+        if p == "/api/health/run":
+            global LAST_HEALTH_RESULT
+            verify_live = bool(body.get("verifyLiveAuth", True))
+            with DB_LOCK:
+                snap_uid = str((DB.get("settings") or {}).get("firebaseUid") or "")
+                db_snap = copy.deepcopy(DB)
+            res = health_engine.run_health_checks(
+                db_snap, DB_PATH, FILES_DIR, BACKUPS_DIR,
+                local_version=firebase_hosting_deploy.LOCAL_VERSION_INFO,
+                web_version_check=refresh_web_version_check() if body.get("checkWeb") else (LAST_WEB_VERSION_CHECK or {}),
+                extension_dir=EXTENSION_DIR,
+                probe_network=True,
+                verify_live_auth=verify_live,
+            )
+            LAST_HEALTH_RESULT = res
+            with DB_LOCK:
+                cur_uid = str((DB.get("settings") or {}).get("firebaseUid") or "")
+                if cur_uid == snap_uid and "authState" in db_snap:
+                    DB["authState"] = db_snap["authState"]
+                save_db(DB, trigger_cloud=False)
+            self._send_json(res)
+            return
+
+        if p == "/api/health/repair":
+            repair_id = str(body.get("repairId") or "").strip()
+            if repair_id == "repair_clean_orphans":
+                with DB_LOCK:
+                    r = cleanup_orphan_files(DB, FILES_DIR, max_age_days=1)
+                    activity_engine.record_event(DB, "system", "system", "repair_clean_orphans", f"تنظيف الملفات اليتيمة: حذف {r.get('deletedCount', 0)} ملف.", severity="info", actor="user")
+                    save_db(DB, trigger_cloud=False)
+                self._send_json({"ok": True, "repairId": repair_id, "result": r})
+                return
+            if repair_id == "repair_retry_queue":
+                with DB_LOCK:
+                    n = sync_queue_engine.retry_failed_items(DB)
+                    save_db(DB, trigger_cloud=False)
+                if n > 0:
+                    SYNC_QUEUE_EVENT.set()
+                self._send_json({"ok": True, "repairId": repair_id, "retried": n})
+                return
+            if repair_id == "repair_verify_auth":
+                with DB_LOCK:
+                    r = auth_manager.verify_firebase_session(DB)
+                    save_db(DB, trigger_cloud=False)
+                self._send_json({"ok": True, "repairId": repair_id, "session": r})
+                return
+            if repair_id == "repair_create_backup":
+                with DB_LOCK:
+                    r = backup_engine.create_backup(DB, BACKUPS_DIR, reason="health_repair", portable=True)
+                    activity_engine.record_event(DB, "backup", "backup", "backup_created", f"تم إنشاء نسخة احتياطية آمنة: {r.get('fileName')}", severity="info", actor="user")
+                    save_db(DB, trigger_cloud=False)
+                self._send_json({"ok": True, "repairId": repair_id, "backup": r})
+                return
+            self._send_json({"ok": False, "error": "إجراء الإصلاح غير مدعوم"}, 400)
+            return
+
+        # --- Safe Backup & Restore Manager ---
+        if p == "/api/backup/create":
+            reason = str(body.get("reason") or "manual").strip()[:24]
+            with DB_LOCK:
+                prefs = backup_engine.normalize_backup_prefs(DB.get("backupPrefs"))
+                res = backup_engine.create_backup(DB, BACKUPS_DIR, reason=reason, portable=True, max_keep=prefs["maxKeep"])
+                activity_engine.record_event(DB, "backup", "backup", "backup_created", f"تم إنشاء نسخة احتياطية يدوية ({res.get('fileName')}) مع تحقق SHA-256.", severity="info", actor="user")
+                save_db(DB, trigger_cloud=False)
+            self._send_json(res)
+            return
+
+        if p == "/api/backup/validate":
+            file_name = str(body.get("fileName") or "").strip()
+            incoming = body.get("data")
+            if file_name and incoming is None:
+                fpath = backup_engine.resolve_backup_file(BACKUPS_DIR, file_name)
+                if not fpath:
+                    self._send_json({"ok": False, "valid": False, "errors": ["ملف النسخة الاحتياطية غير موجود."]}, 404)
+                    return
+                try:
+                    incoming = json.loads(fpath.read_text(encoding="utf-8"))
+                except Exception:
+                    self._send_json({"ok": False, "valid": False, "errors": ["ملف النسخة الاحتياطية تالف ولا يمكن قراءته."]}, 400)
+                    return
+            with DB_LOCK:
+                val = backup_engine.validate_backup_payload(incoming, DB)
+            val.pop("data", None)
+            self._send_json(val, 200 if val.get("valid") else 400)
+            return
+
+        if p == "/api/backup/restore":
+            file_name = str(body.get("fileName") or "").strip()
+            incoming = body.get("data")
+            if not body.get("confirmed"):
+                self._send_json({"ok": False, "error": "يلزم تأكيد الاستعادة صراحة قبل استبدال البيانات."}, 400)
+                return
+            if file_name and incoming is None:
+                fpath = backup_engine.resolve_backup_file(BACKUPS_DIR, file_name)
+                if not fpath:
+                    self._send_json({"ok": False, "error": "ملف النسخة الاحتياطية غير موجود."}, 404)
+                    return
+                try:
+                    incoming = json.loads(fpath.read_text(encoding="utf-8"))
+                except Exception:
+                    self._send_json({"ok": False, "error": "ملف النسخة الاحتياطية تالف ولا يمكن قراءته."}, 400)
+                    return
+            with DB_LOCK:
+                val = backup_engine.validate_backup_payload(incoming, DB)
+                if not val.get("valid") or not isinstance(val.get("data"), dict):
+                    self._send_json({"ok": False, "error": (val.get("errors") or ["نسخة غير صالحة"])[0], "errors": val.get("errors")}, 400)
+                    return
+                # Always take a pre-restore safety snapshot of current data first!
+                safety = backup_engine.create_backup(DB, BACKUPS_DIR, reason="pre_restore", portable=False, max_keep=15)
+                client_ip = str(self.client_address[0] if self.client_address else "local")
+                ok_adm, _st, _err = _check_admin_auth(self.headers, {"settings": dict(DB.get("settings") or {})}, client_ip)
+                data_in = copy.deepcopy(val["data"])
+                secret_store.decrypt_db_secrets_inplace(data_in)
+                restored = normalize_db(data_in)
+                if not ok_adm:
+                    restored["gradeSheets"] = list(DB.get("gradeSheets") or [])
+                    restored["studio"] = admin_studio_engine.normalize_studio_state(DB.get("studio"))
+                # Always preserve active credentials atomically (never pair Account A UID with Account B token!)
+                cur_s = DB.get("settings") or {}
+                rest_s = restored["settings"]
+                rest_s["firebaseUid"] = str(cur_s.get("firebaseUid") or "")
+                rest_s["firebaseEmail"] = str(cur_s.get("firebaseEmail") or "")
+                for sk in ("geminiApiKey", "telegramBotToken", "firebaseRefreshToken", "syncToken", "adminPasscodeHash"):
+                    rest_s[sk] = cur_s.get(sk, "")
+                # Apply the same URL / color / attachment sanitizers as /api/backup/import
+                if not is_valid_hosting_url(rest_s.get("firebaseHostingUrl") or ""):
+                    rest_s["firebaseHostingUrl"] = ""
+                for rtask in (restored.get("tasks") or []):
+                    if isinstance(rtask, dict) and isinstance(rtask.get("attachments"), list):
+                        rtask["attachments"] = _sanitize_attachments(rtask["attachments"])
+                for crs in (restored.get("courses") or []):
+                    if isinstance(crs, dict):
+                        crs["color"] = sanitize_hex_color(crs.get("color") or "#5b6bf0")
+                # Sanitize imported filesMeta against traversal
+                safe_fm = {}
+                for fk, fv in (restored.get("filesMeta") or {}).items():
+                    if isinstance(fv, dict):
+                        sn = str(fv.get("storedFileName") or "").strip()
+                        if sn and Path(sn).name == sn and "/" not in sn and "\\" not in sn:
+                            safe_fm[fk] = {**fv, "mirrorPath": ""}
+                restored["filesMeta"] = safe_fm
+                activity_engine.record_event(
+                    restored, "backup", "backup", "backup_restored",
+                    f"تمت استعادة النسخة الاحتياطية بأمان (نسخة أمان سابقة: {safety['fileName']}).",
+                    severity="warning", actor="user",
+                )
+                DB.clear()
+                DB.update(restored)
+                SYNC_VERSION += 1
+                save_db(DB)
+            ensure_sync_token_and_extension()
+            self._send_json({"ok": True, "safetyBackup": safety["fileName"]})
             return
 
         if p == "/api/cloud/open-mobile-folder":
@@ -7950,6 +8561,81 @@ def _trigger_student_grades_push_async(target_ids=None) -> None:
     threading.Thread(target=_run, daemon=True).start()
 
 
+def sync_queue_worker_loop():
+    """
+    Background worker that drains persistent Google Drive upload queue items,
+    auto-resumes `waiting_for_network` items when internet returns, and runs
+    scheduled automatic backups without blocking HTTP requests or the UI.
+    """
+    last_net_probe = 0.0
+    last_auto_bk = 0.0
+    while True:
+        try:
+            SYNC_QUEUE_EVENT.wait(timeout=15)
+            SYNC_QUEUE_EVENT.clear()
+
+            now = time.time()
+            # 1. Auto-resume waiting_for_network items when online
+            if now - last_net_probe >= 30:
+                last_net_probe = now
+                with DB_LOCK:
+                    q_sum = sync_queue_engine.summarize_queue(DB.get("syncQueue"))
+                    retry_net = bool((DB.get("syncPrefs") or {}).get("retryOnNetworkReturn", True))
+                if retry_net and q_sum.get("waitingNetworkCount", 0) > 0:
+                    if health_engine._default_internet_probe():
+                        with DB_LOCK:
+                            resumed = sync_queue_engine.resume_waiting_network_jobs(DB)
+                            if resumed > 0:
+                                activity_engine.record_event(DB, "sync", "google_drive", "network_recovered", f"عاد الإنترنت — استُؤنف رفع {resumed} ملف تلقائياً.", severity="info")
+                                save_db(DB, trigger_cloud=False)
+
+            # 2. Drain up to 8 queued items per cycle
+            def _get_tok():
+                with DB_LOCK:
+                    uid_s = str((DB.get("settings") or {}).get("firebaseUid") or "")
+                return auth_manager.get_cached_drive_token(uid_s)
+
+            def _save():
+                save_db(DB, trigger_cloud=False)
+
+            def _on_cat_changed():
+                with DB_LOCK:
+                    admin_studio_engine.sync_catalog_urls_into_studio(DB)
+                    global SYNC_VERSION
+                    SYNC_VERSION += 1
+                    save_db(DB)
+                _trigger_public_catalog_push_async()
+
+            def _log(cat, integ, act, summary, sev="info", op_id="", details=None):
+                with DB_LOCK:
+                    activity_engine.record_event(DB, cat, integ, act, summary, severity=sev, operation_id=op_id, details=details)
+
+            for _ in range(8):
+                res = sync_queue_engine.process_one_item(
+                    DB, DB_LOCK, FILES_DIR,
+                    get_drive_token_fn=_get_tok,
+                    save_db_fn=_save,
+                    on_catalog_changed_fn=_on_cat_changed,
+                    log_event_fn=_log,
+                )
+                if not res.get("processed"):
+                    break
+                if res.get("status") in ("waiting_for_permission", "waiting_for_network"):
+                    break
+
+            # 3. Periodic automatic backup check (every 10 min)
+            if now - last_auto_bk >= 600:
+                last_auto_bk = now
+                with DB_LOCK:
+                    bk_res = backup_engine.maybe_run_auto_backup(DB, BACKUPS_DIR)
+                    if bk_res.get("ran"):
+                        activity_engine.record_event(DB, "backup", "backup", "auto_backup_created", f"نسخة احتياطية تلقائية: {bk_res.get('fileName')}", severity="info")
+                        save_db(DB, trigger_cloud=False)
+        except Exception:
+            LOGGER.exception("sync_queue_worker_loop error")
+            time.sleep(10)
+
+
 def studio_scheduler_loop():
     """Executes due persistent Admin Studio scheduled publications every 30s."""
     while True:
@@ -7993,6 +8679,8 @@ def main():
     ver_t.start()
     sched_t = threading.Thread(target=studio_scheduler_loop, daemon=True)
     sched_t.start()
+    sq_t = threading.Thread(target=sync_queue_worker_loop, daemon=True)
+    sq_t.start()
     SERVER_INSTANCE = ThreadingHTTPServer((HOST, PORT), MasarHandler)
     print(f"Masar Desktop Backend listening on http://{HOST}:{PORT}", flush=True)
     try:
