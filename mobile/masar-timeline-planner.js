@@ -125,8 +125,20 @@
     const p = fallbackParts ? fallbackParts(t) : null;
     const endKey = (p && p.hasDate && p.day) ? p.day : (String(t.dueAt || t.date || '').slice(0, 10));
     if (!/^\d{4}-\d{2}-\d{2}$/.test(endKey)) return null;
-    const rawStart = String(t.startDate || t.studyStart || '').slice(0, 10);
-    const startKey = /^\d{4}-\d{2}-\d{2}$/.test(rawStart) && rawStart <= endKey ? rawStart : endKey;
+    let startKey = endKey;
+    if (t.type !== 'exam') {
+      const rawStart = String(t.startDate || t.studyStart || '').slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(rawStart) && rawStart <= endKey) {
+        startKey = rawStart;
+      } else if (Array.isArray(t.studyBlocks) && t.studyBlocks.length) {
+        for (const sb of t.studyBlocks) {
+          const sd = String((sb && sb.date) || '').slice(0, 10);
+          if (/^\d{4}-\d{2}-\d{2}$/.test(sd) && sd <= endKey && diffDays(endKey, sd) <= 14 && sd < startKey) {
+            startKey = sd;
+          }
+        }
+      }
+    }
     const timeStr = (p && p.time) ? p.time : (String(t.time || '').slice(0, 5) || '');
     return { startKey, endKey, timeStr };
   }
@@ -251,11 +263,13 @@
             + (ev.timeStr ? (' · ' + ev.timeStr) : '')
             + (ev.location ? (' · ' + ev.location) : '');
           const isSingle = !ev.isExam && w === 1;
+          const subLabel = ev.done
+            ? 'مكتمل'
+            : (isSingle ? (ev.timeStr || formatShortRange(ev.startKey, ev.endKey)) : formatShortRange(ev.startKey, ev.endKey));
           const bodyHtml = ev.isExam
-            ? ('<span class="mtp-diamond" aria-hidden="true"></span><bdi>' + esc(ev.timeStr || 'امتحان') + '</bdi>')
-            : isSingle
-              ? ('<strong>' + esc(ev.done ? '✓' : '•') + '</strong>')
-              : ('<span class="mtp-block-body"><strong><bdi>' + esc(ev.title) + '</bdi></strong><small>' + esc(formatShortRange(ev.startKey, ev.endKey)) + '</small></span>');
+            ? ('<span class="mtp-exam-top"><span class="mtp-diamond" aria-hidden="true"></span><bdi>' + esc(ev.timeStr || 'امتحان') + '</bdi></span>' +
+              '<small class="mtp-exam-name"><bdi dir="auto">' + esc(ev.title) + '</bdi></small>')
+            : ('<span class="mtp-block-body"><strong>' + (ev.done ? '<span class="mtp-check" aria-hidden="true">✓</span>' : '') + '<bdi dir="auto">' + esc(ev.title) + '</bdi></strong><small>' + esc(subLabel) + '</small></span>');
 
           blocksHtml += '<button type="button" class="mtp-block' + (ev.isExam ? ' is-exam' : '') + (isSingle ? ' is-single' : '') + (ev.done ? ' is-done' : '') + '" ' +
             'style="--mtp-r:' + l + ';--mtp-w:' + w + ';--mtp-track:' + track + '" ' +
@@ -264,11 +278,11 @@
         }
 
         const isStacked = (typeof global.innerWidth === 'number' && global.innerWidth <= 690);
-        const laneH = (isStacked ? 72 : 83) + Math.max(0, trackEnds.length - 1) * (isStacked ? 58 : 65);
+        const laneH = (isStacked ? 66 : 74) + Math.max(0, trackEnds.length - 1) * (isStacked ? 56 : 60);
 
         html += '<div class="mtp-lane" style="--c:' + esc(cColor) + '">' +
           '<button type="button" class="mtp-lane-info" data-act="course" data-v="' + esc(cid) + '">' +
-          '<span class="mtp-lane-title"><span class="mtp-dot"></span><bdi>' + esc(nameOf(c)) + '</bdi></span>' +
+          '<span class="mtp-lane-title"><span class="mtp-dot"></span><bdi dir="auto">' + esc(nameOf(c)) + '</bdi></span>' +
           '<span class="mtp-prog-row"><span class="mtp-prog-track"><i style="width:' + pct + '%"></i></span><small><bdi>' + done + '/' + total + '</bdi></small></span>' +
           '</button>' +
           '<div class="mtp-cells" style="height:' + laneH + 'px">' +

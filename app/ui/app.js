@@ -1165,11 +1165,13 @@ function renderPlanner() {
   const dayTasks = (dk) => elig.filter((t) => taskLocalParts(t).day === dk).sort(byTime);
 
   const toolbar = '<div class="space topline">' +
-    '<div class="row tight"><h2>' + months[dObj.getMonth()] + ' <bdi>' + dObj.getFullYear() + '</bdi></h2>' +
-    '<button type="button" class="ico" data-act="plannerMove" data-v="-1" aria-label="السابق" title="السابق">' + icon('right', '', 17) + '</button>' +
-    '<button type="button" class="ico" data-act="plannerMove" data-v="1" aria-label="التالي" title="التالي">' + icon('left', '', 17) + '</button>' +
-    (dayKey !== today() ? '<button type="button" class="filter accent" data-act="plannerToday">اليوم</button>' : '') +
-    '</div>' +
+    (plannerView === 'timeline'
+      ? '<div class="row tight"><h2>الخط الزمني</h2></div>'
+      : '<div class="row tight"><h2>' + months[dObj.getMonth()] + ' <bdi>' + dObj.getFullYear() + '</bdi></h2>' +
+        '<button type="button" class="ico" data-act="plannerMove" data-v="-1" aria-label="السابق" title="السابق">' + icon('right', '', 17) + '</button>' +
+        '<button type="button" class="ico" data-act="plannerMove" data-v="1" aria-label="التالي" title="التالي">' + icon('left', '', 17) + '</button>' +
+        (dayKey !== today() ? '<button type="button" class="filter accent" data-act="plannerToday">اليوم</button>' : '') +
+        '</div>') +
     '<div class="seg" role="group" aria-label="طريقة عرض المخطط">' +
     [['list', 'list', 'قائمة'], ['cards', 'cards', 'بطاقات'], ['timeline', 'week', 'خط زمني'], ['week', 'week', 'أسبوع'], ['month', 'cal', 'شهر'], ['board', 'board', 'لوحة']].map(([k, ic, lbl]) =>
       '<button type="button" class="' + (plannerView === k ? 'on' : '') + '" data-act="plannerView" data-v="' + k + '" aria-pressed="' + (plannerView === k) + '">' + icon(ic, '', 16) + lbl + '</button>'
