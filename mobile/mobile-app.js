@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.25.24';
+const APP_BUILD = '2026.12.25.25';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   return /^https?:\/\//i.test(s) ? s : '';
@@ -757,6 +757,106 @@ async function pushStateToCloud() {
   }
 }
 
+async function pullPublicCatalogFromCloud({ forceServer = true } = {}) {
+  if (!navigator.onLine || !currentUser || !fbDb || !fbModules) {
+    return { ok: false, pulled: false };
+  }
+  try {
+    const pubRef = fbModules.doc(fbDb, 'public', 'catalog');
+    const pubSnap = (forceServer && typeof fbModules.getDocFromServer === 'function')
+      ? await fbModules.getDocFromServer(pubRef)
+      : await fbModules.getDoc(pubRef);
+    if (!pubSnap || !pubSnap.exists || !pubSnap.exists()) {
+      return { ok: true, pulled: false, count: 0 };
+    }
+    const pubPj = pubSnap.data()?.payloadJson;
+    if (!pubPj) return { ok: true, pulled: false, count: 0 };
+    const pubCat = JSON.parse(pubPj);
+    if (!pubCat || !Array.isArray(pubCat.courses) || !pubCat.courses.length) {
+      return { ok: true, pulled: false, count: 0 };
+    }
+    const locCat = (dbState.catalog && Array.isArray(dbState.catalog.courses))
+      ? dbState.catalog
+      : { version: 0, updatedAt: '', courses: [] };
+    const pubVer = Number(pubCat.version || 1);
+    const locVer = Number(locCat.version || 0);
+    const pubTs = parseTs(pubCat.updatedAt || '');
+    const locTs = parseTs(locCat.updatedAt || '');
+    const pubCourses = pubCat.courses.filter((c) => c && c.published !== false);
+    let pulled = false;
+    if (locCat.courses.length === 0 || pubVer > locVer || (pubVer === locVer && pubTs > locTs)) {
+      dbState.catalog = {
+        version: Math.max(locVer, pubVer),
+        updatedAt: pubCat.updatedAt || isoNow(),
+        courses: pubCourses
+      };
+      saveLocalState();
+      pulled = true;
+    }
+    return { ok: true, pulled, version: Number(dbState.catalog.version || 1), count: pubCourses.length };
+  } catch {
+    return { ok: false, pulled: false };
+  }
+}
+
+async function pullStudentGradesFromCloud(universityId, { forceServer = true } = {}) {
+  if (!navigator.onLine || !currentUser || !fbDb || !fbModules) {
+    return { ok: false, skipped: true };
+  }
+  const sid = String(universityId || dbState.settings?.studentProfile?.universityId || '')
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toUpperCase();
+  if (!/^[A-Z0-9]{4,15}$/.test(sid)) {
+    return { ok: false, skipped: true };
+  }
+  try {
+    const gRef = fbModules.doc(fbDb, 'student_grades', sid);
+    const gSnap = (forceServer && typeof fbModules.getDocFromServer === 'function')
+      ? await fbModules.getDocFromServer(gRef)
+      : await fbModules.getDoc(gRef);
+    if (!gSnap || !gSnap.exists || !gSnap.exists()) {
+      return { ok: true, data: dbState.myGradesCache || null, missing: true };
+    }
+    const rawDoc = gSnap.data() || {};
+    if (!rawDoc.claimedUid && rawDoc.ownerUid && rawDoc.ownerUid !== currentUser.uid && typeof fbModules.updateDoc === 'function') {
+      fbModules.updateDoc(gRef, { claimedUid: currentUser.uid }).catch(() => {});
+    }
+    if (!rawDoc.payloadJson) {
+      return { ok: true, data: dbState.myGradesCache || null };
+    }
+    const parsed = JSON.parse(rawDoc.payloadJson);
+    if (parsed && typeof parsed === 'object') {
+      const profile = dbState.settings?.studentProfile && dbState.settings.studentProfile.universityId
+        ? dbState.settings.studentProfile
+        : { fullName: '', universityId: sid };
+      const merged = {
+        ok: true,
+        needsOnboarding: false,
+        profile,
+        courses: Array.isArray(parsed.courses) ? parsed.courses : [],
+        summary: parsed.summary || { totalEarned: 0, totalGradedMax: 0, percentage: 0, assessmentCount: 0, courseCount: 0 },
+        syncedAt: parsed.syncedAt || isoNow()
+      };
+      dbState.myGradesCache = merged;
+      saveLocalState();
+      window.MasarPersonalGrades?.setSyncedData?.(merged, false);
+      return { ok: true, data: merged };
+    }
+    return { ok: true, data: dbState.myGradesCache || null };
+  } catch (err) {
+    const code = String(err?.code || err?.message || '').toLowerCase();
+    if (code.includes('permission-denied') || code.includes('permission')) {
+      return { ok: false, error: 'هذا الرقم الجامعي مرتبط بحساب جوجل آخر — تواصل مع الأدمن إذا كان هناك خطأ.' };
+    }
+    return { ok: false, error: 'تعذر تحديث الدرجات من السحابة حالياً.' };
+  }
+}
+
+window.MasarMobileCloud = {
+  pullPublicCatalog: pullPublicCatalogFromCloud,
+  pullStudentGrades: pullStudentGradesFromCloud
+};
+
 let activePullPromise = null;
 async function pullStateFromCloudServer({ forceServer = true, skipRender = false } = {}) {
   if (!navigator.onLine) {
@@ -783,36 +883,9 @@ async function pullStateFromCloudServer({ forceServer = true, skipRender = false
           if (merged.newlyArrived && merged.newlyArrived.length > 0) notifyNewSyncedItems(merged.newlyArrived);
         }
       }
-      // Pull Shared Public Catalog (published by Admin, readable by all signed-in Google accounts)
-      try {
-        const pubRef = fbModules.doc(fbDb, 'public', 'catalog');
-        const pubSnap = (forceServer && typeof fbModules.getDocFromServer === 'function')
-          ? await fbModules.getDocFromServer(pubRef)
-          : await fbModules.getDoc(pubRef);
-        if (pubSnap && pubSnap.exists && pubSnap.exists()) {
-          const pubPj = pubSnap.data()?.payloadJson;
-          if (pubPj) {
-            const pubCat = JSON.parse(pubPj);
-            if (pubCat && Array.isArray(pubCat.courses) && pubCat.courses.length) {
-              const locCat = (dbState.catalog && Array.isArray(dbState.catalog.courses))
-                ? dbState.catalog
-                : { version: 0, updatedAt: '', courses: [] };
-              const pubVer = Number(pubCat.version || 1);
-              const locVer = Number(locCat.version || 0);
-              const pubTs = parseTs(pubCat.updatedAt || '');
-              const locTs = parseTs(locCat.updatedAt || '');
-              if (locCat.courses.length === 0 || pubVer > locVer || (pubVer === locVer && pubTs > locTs)) {
-                dbState.catalog = {
-                  version: Math.max(locVer, pubVer),
-                  updatedAt: pubCat.updatedAt || isoNow(),
-                  courses: pubCat.courses.filter((c) => c && c.published !== false)
-                };
-                saveLocalState();
-              }
-            }
-          }
-        }
-      } catch {}
+      // Pull Shared Public Catalog & Personal Student Grades (isolated per University ID)
+      await pullPublicCatalogFromCloud({ forceServer });
+      const gradeRes = await pullStudentGradesFromCloud(dbState.settings?.studentProfile?.universityId, { forceServer });
       if (window.MasarCatalog?.runAutoDeltaSync) {
         void window.MasarCatalog.runAutoDeltaSync(false).catch(() => {});
       }
@@ -820,7 +893,12 @@ async function pullStateFromCloudServer({ forceServer = true, skipRender = false
       syncStatus.error = '';
       updateSyncPill('live', 'متزامن ✓');
       if (!skipRender) render();
-      return { ok: true, needPush, data: dbState.myGradesCache || null };
+      return {
+        ok: true,
+        needPush,
+        data: (gradeRes && gradeRes.ok && gradeRes.data) ? gradeRes.data : (dbState.myGradesCache || null),
+        gradeError: (gradeRes && !gradeRes.ok && gradeRes.error) ? gradeRes.error : ''
+      };
     } catch (err) {
       syncStatus.error = err?.message || String(err || 'network_error');
       updateSyncPill('err', 'فشل التحديث');
@@ -918,6 +996,16 @@ async function initFirebase() {
           updateSyncPill(navigator.onLine ? 'live' : 'offline', navigator.onLine ? 'متزامن ✓' : 'أوفلاين ✓');
         }
         render();
+        // Auto-pull Shared Public Catalog & Student Grades immediately on Google sign-in
+        if (navigator.onLine) {
+          void (async () => {
+            const pc = await pullPublicCatalogFromCloud({ forceServer: true });
+            const pg = dbState.settings?.studentProfile?.universityId
+              ? await pullStudentGradesFromCloud(dbState.settings.studentProfile.universityId, { forceServer: true })
+              : null;
+            if ((pc && pc.pulled) || (pg && pg.ok && pg.data)) render();
+          })();
+        }
       }, (err) => {
         syncStatus.error = err.message || String(err);
         updateSyncPill(navigator.onLine ? 'err' : 'offline', navigator.onLine ? 'خطأ مزامنة' : 'أوفلاين ✓');
@@ -2202,7 +2290,6 @@ function profileMenuDialog() {
         '<button type="button" class="outline" data-act="googleLogin">' + icon('bolt', '', 18) + 'تغيير حساب Google</button>'
       : '<button type="button" class="primary" data-act="' + (fbConfig ? 'googleLogin' : 'cloudSync') + '">' + icon('bolt', '', 18) + 'تسجيل الدخول بحساب Google</button>') +
     '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 18) + 'كتالوج المواد (اختيار موادي ومواعيدي)</button>' +
-    '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 18) + 'لوحة الإدارة المتكاملة (Admin Studio)</button>' +
     '<div class="sep"></div>' +
     '<button type="button" class="outline" data-act="courses">' + icon('books', '', 18) + 'إدارة المواد الدراسية</button>' +
     '<button type="button" class="outline" data-act="overviewStats">' + icon('chart', '', 18) + 'إحصائيات الفصل</button>' +
@@ -4314,7 +4401,15 @@ window.MasarPersonalGrades?.bindEvents(() => ({
     dbState.settings.updatedAt = isoNow();
     dbState.myGradesCache = pg;
     saveLocalState(true);
-    if (currentUser) scheduleCloudPush();
+    if (currentUser) {
+      scheduleCloudPush();
+      if (prof && prof.universityId) {
+        void pullStudentGradesFromCloud(prof.universityId, { forceServer: true }).then((res) => {
+          if (res && !res.ok && res.error) toast(res.error);
+          render();
+        });
+      }
+    }
   },
 }));
 render();

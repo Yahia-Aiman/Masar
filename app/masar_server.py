@@ -5081,6 +5081,11 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     DB["myGradesCache"] = grades_engine.build_student_personal_grades(db_sheets, prof, sem_courses)
                 SYNC_VERSION += 1
                 save_db(DB)
+                affected_pub_sids = set()
+                for _sh in db_sheets:
+                    if isinstance(_sh, dict) and any(pm.get("id") == _sh.get("id") for pm in published_meta):
+                        affected_pub_sids.update((_sh.get("records") or {}).keys())
+            _trigger_student_grades_push_async(affected_pub_sids)
             self._send_json({"ok": True, "publishedCount": len(published_meta), "sheets": published_meta})
             return
 
@@ -5182,11 +5187,13 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     return
                 target["courseId"] = norm_sh["courseId"]
                 target["courseName"] = norm_sh["courseName"]
+                old_sids = set((target.get("records") or {}).keys())
                 target["courseCode"] = norm_sh["courseCode"]
                 target["assessmentName"] = norm_sh["assessmentName"]
                 target["maxScore"] = norm_sh["maxScore"]
                 target["records"] = norm_sh["records"]
                 target["updatedAt"] = now
+                new_sids = set((norm_sh.get("records") or {}).keys())
                 prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
                 if prof["universityId"]:
                     sem_id = DB["settings"].get("activeSemesterId")
@@ -5195,6 +5202,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 SYNC_VERSION += 1
                 save_db(DB)
                 meta = grades_engine.summarize_grade_sheet_meta(target)
+            _trigger_student_grades_push_async(old_sids | new_sids)
             self._send_json({"ok": True, "sheet": meta})
             return
 
@@ -5261,7 +5269,13 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 return
             with DB_LOCK:
                 sheets = DB.get("gradeSheets") or []
-                new_sheets = [s for s in sheets if s.get("id") != sid]
+                deleted_sids = set()
+                new_sheets = []
+                for s in sheets:
+                    if s.get("id") == sid:
+                        deleted_sids.update((s.get("records") or {}).keys())
+                    else:
+                        new_sheets.append(s)
                 if len(new_sheets) == len(sheets):
                     self._send_json({"error": "الشيت غير موجود"}, 404)
                     return
@@ -5273,6 +5287,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     DB["myGradesCache"] = grades_engine.build_student_personal_grades(new_sheets, prof, sem_courses)
                 SYNC_VERSION += 1
                 save_db(DB)
+            _trigger_student_grades_push_async(deleted_sids)
             self._send_json({"ok": True})
             return
 
@@ -6577,6 +6592,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
 
         if p == "/api/cloud/sync-now":
             res = run_cloud_sync_once()
+            if res.get("ok") and not is_friend_distribution():
+                _trigger_student_grades_push_async(None)
             self._send_json(res, 200 if res.get("ok") else 502)
             return
 
@@ -6784,6 +6801,38 @@ def _trigger_public_catalog_push_async() -> None:
                 LOGGER.warning("public/catalog push skipped/failed: %s", res.get("error"))
         except Exception:
             LOGGER.exception("public/catalog background push error")
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _trigger_student_grades_push_async(target_ids=None) -> None:
+    """Best-effort background push of strictly isolated per-student grades to student_grades/{id}."""
+    if is_friend_distribution():
+        return
+    with DB_LOCK:
+        s = DB.get("settings") or {}
+        if not (s.get("firebaseUid") and s.get("firebaseRefreshToken") and (s.get("firebaseConfig") or {}).get("projectId")):
+            return
+        if target_ids is None and not (DB.get("gradeSheets") or []):
+            return
+        snap = {
+            "settings": {
+                "firebaseConfig": dict(s.get("firebaseConfig") or {}),
+                "firebaseUid": str(s.get("firebaseUid") or ""),
+                "firebaseRefreshToken": str(s.get("firebaseRefreshToken") or ""),
+            },
+            "gradeSheets": list(DB.get("gradeSheets") or []),
+            "courses": list(DB.get("courses") or []),
+        }
+        t_ids = list(target_ids) if target_ids is not None else None
+
+    def _run():
+        try:
+            res = firebase_sync.push_student_grades_to_cloud(snap, t_ids)
+            if not res.get("ok") and not res.get("skipped"):
+                LOGGER.warning("student_grades push partial/failed: %s", res.get("error"))
+        except Exception:
+            LOGGER.exception("student_grades background push error")
 
     threading.Thread(target=_run, daemon=True).start()
 

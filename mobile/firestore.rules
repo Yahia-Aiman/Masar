@@ -88,24 +88,47 @@ service cloud.firestore {
       allow delete: if request.auth != null && resource.data.ownerUid == request.auth.uid;
     }
 
-    // Personal Grades (Privacy-First: strict ownership binding, NO enumeration/listing!)
+    // Personal Grades (Privacy-First: owner-written, zero listing, one-time Google account claim per ID)
     match /student_grades/{studentId} {
+      allow list: if false;
       allow get: if request.auth != null
         && studentId.matches('^[A-Z0-9]{4,15}$')
         && (
-          request.auth.token.admin == true
-          || request.auth.token.universityId == studentId
-          || (resource != null && resource.data.ownerUid == request.auth.uid)
+          resource == null
+          || resource.data.ownerUid == request.auth.uid
+          || !('claimedUid' in resource.data)
+          || resource.data.claimedUid == ''
+          || resource.data.claimedUid == request.auth.uid
         );
-      allow list: if false;
-      allow create, update: if request.auth != null
-        && request.auth.token.admin == true
+      allow create: if request.auth != null
         && studentId.matches('^[A-Z0-9]{4,15}$')
-        && request.resource.data.keys().hasOnly(['universityId', 'ownerUid', 'courses', 'summary', 'syncedAt'])
+        && request.resource.data.keys().hasOnly(['universityId', 'ownerUid', 'claimedUid', 'payloadJson', 'syncedAt'])
+        && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.universityId == studentId
+        && request.resource.data.payloadJson is string
+        && request.resource.data.payloadJson.size() <= 200000
         && request.resource.data.syncedAt is string
         && request.resource.data.syncedAt.size() <= 40;
-      allow delete: if request.auth != null && request.auth.token.admin == true;
+      allow update: if request.auth != null
+        && studentId.matches('^[A-Z0-9]{4,15}$')
+        && (
+          (
+            resource.data.ownerUid == request.auth.uid
+            && request.resource.data.ownerUid == request.auth.uid
+            && request.resource.data.universityId == studentId
+            && request.resource.data.keys().hasOnly(['universityId', 'ownerUid', 'claimedUid', 'payloadJson', 'syncedAt'])
+            && request.resource.data.payloadJson is string
+            && request.resource.data.payloadJson.size() <= 200000
+            && request.resource.data.syncedAt is string
+            && request.resource.data.syncedAt.size() <= 40
+          )
+          || (
+            (!('claimedUid' in resource.data) || resource.data.claimedUid == '')
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimedUid'])
+            && request.resource.data.claimedUid == request.auth.uid
+          )
+        );
+      allow delete: if request.auth != null && resource.data.ownerUid == request.auth.uid;
     }
   }
 }

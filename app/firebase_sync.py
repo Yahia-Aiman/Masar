@@ -28,6 +28,10 @@ SECURE_TOKEN_URL = "https://securetoken.googleapis.com/v1/token"
 FIRESTORE_BASE = "https://firestore.googleapis.com/v1"
 PUBLIC_CATALOG_DOC_PATH = "public/catalog"
 MAX_PUBLIC_CATALOG_BYTES = 900_000
+STUDENT_GRADES_COLLECTION = "student_grades"
+MAX_STUDENT_GRADES_BYTES = 180_000
+MAX_GRADE_PUSH_STUDENTS = 400
+STUDENT_ID_DOC_RE = re.compile(r"^[A-Z0-9]{4,15}$")
 
 SYNC_STATE_LOCK = threading.Lock()
 _CACHED_ID_TOKEN = {"token": "", "expiresAt": 0.0, "refreshToken": "", "rotatedRefreshToken": ""}
@@ -268,11 +272,25 @@ def firestore_get_doc(project_id: str, doc_path: str, id_token: str):
         raise RuntimeError(f"Firestore GET {e.code}: {detail}")
 
 
-def firestore_patch_doc(project_id: str, doc_path: str, id_token: str, fields: dict, update_time: str = "") -> dict:
-    """Writes/overwrites a Firestore document via PATCH (optional optimistic concurrency precondition)."""
+def firestore_patch_doc(
+    project_id: str,
+    doc_path: str,
+    id_token: str,
+    fields: dict,
+    update_time: str = "",
+    update_mask=None,
+) -> dict:
+    """Writes/overwrites a Firestore document via PATCH (optional precondition & field updateMask)."""
     url = _firestore_doc_url(project_id, doc_path)
+    qparams = []
     if update_time:
-        url += f"?currentDocument.updateTime={urllib.parse.quote(update_time, safe='')}"
+        qparams.append(f"currentDocument.updateTime={urllib.parse.quote(update_time, safe='')}")
+    if update_mask:
+        for fp in update_mask:
+            if fp:
+                qparams.append(f"updateMask.fieldPaths={urllib.parse.quote(str(fp), safe='')}")
+    if qparams:
+        url += "?" + "&".join(qparams)
     body = json.dumps({"fields": fields}, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -931,6 +949,103 @@ def push_public_catalog(db: dict) -> dict:
         return {"ok": True, "version": int(pub_snap.get("version") or 1), "courseCount": len(pub_snap["courses"])}
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:200]}
+
+
+def build_per_student_grade_payloads(db: dict, target_student_ids=None) -> dict:
+    """
+    Builds strictly isolated per-student grade payloads keyed by normalized University ID.
+    NEVER includes any other student's ID, name, score, or raw sheet data.
+    """
+    grade_sheets = (db or {}).get("gradeSheets") or []
+    courses = (db or {}).get("courses") or []
+    if target_student_ids is not None:
+        raw_ids = target_student_ids
+    else:
+        raw_ids = []
+        for sh in grade_sheets:
+            if isinstance(sh, dict) and isinstance(sh.get("records"), dict):
+                raw_ids.extend(sh["records"].keys())
+    clean_ids = []
+    seen = set()
+    for rid in raw_ids:
+        sid = grades_engine.normalize_university_id(rid)
+        if not sid or sid in seen or not STUDENT_ID_DOC_RE.match(sid):
+            continue
+        seen.add(sid)
+        clean_ids.append(sid)
+        if len(clean_ids) >= MAX_GRADE_PUSH_STUDENTS:
+            break
+
+    out = {}
+    for sid in clean_ids:
+        res = grades_engine.build_student_personal_grades(
+            grade_sheets, {"fullName": "", "universityId": sid}, courses
+        )
+        out[sid] = {
+            "ok": True,
+            "needsOnboarding": False,
+            "courses": res.get("courses") or [],
+            "summary": res.get("summary") or {
+                "totalEarned": 0, "totalGradedMax": 0, "percentage": 0, "assessmentCount": 0, "courseCount": 0
+            },
+            "syncedAt": str(res.get("syncedAt") or utc_now_iso())[:40],
+        }
+    return out
+
+
+def push_student_grades_to_cloud(db: dict, target_student_ids=None) -> dict:
+    """
+    Publishes isolated per-student grade documents to student_grades/{studentId}.
+    Uses updateMask so any student-claimed `claimedUid` binding is preserved.
+    """
+    settings = (db or {}).get("settings") or {}
+    cfg = settings.get("firebaseConfig") or {}
+    api_key = str(cfg.get("apiKey") or "").strip()
+    project_id = str(cfg.get("projectId") or "").strip()
+    uid = str(settings.get("firebaseUid") or "").strip()
+    refresh_token = str(settings.get("firebaseRefreshToken") or "").strip()
+    if not (api_key and project_id and uid and refresh_token):
+        return {"ok": False, "skipped": True, "pushedCount": 0, "failedCount": 0, "error": "Cloud sync not signed in"}
+
+    payloads = build_per_student_grade_payloads(db, target_student_ids)
+    if not payloads:
+        return {"ok": True, "pushedCount": 0, "failedCount": 0, "error": ""}
+
+    try:
+        id_token = exchange_refresh_token(api_key, refresh_token)
+    except Exception as exc:
+        return {"ok": False, "pushedCount": 0, "failedCount": len(payloads), "error": str(exc)[:200]}
+
+    pushed = 0
+    failed = 0
+    last_err = ""
+    now_iso = utc_now_iso()[:40]
+    mask = ["universityId", "ownerUid", "payloadJson", "syncedAt"]
+    for sid, payload in payloads.items():
+        try:
+            p_str = json.dumps(payload, ensure_ascii=False)
+            if len(p_str.encode("utf-8")) > MAX_STUDENT_GRADES_BYTES:
+                failed += 1
+                last_err = f"Payload too large for {sid}"
+                continue
+            fields = {
+                "universityId": {"stringValue": sid},
+                "ownerUid": {"stringValue": uid},
+                "payloadJson": {"stringValue": p_str},
+                "syncedAt": {"stringValue": str(payload.get("syncedAt") or now_iso)[:40]},
+            }
+            firestore_patch_doc(
+                project_id,
+                f"{STUDENT_GRADES_COLLECTION}/{sid}",
+                id_token,
+                fields,
+                update_mask=mask,
+            )
+            pushed += 1
+        except Exception as exc:
+            failed += 1
+            last_err = str(exc)[:200]
+    return {"ok": failed == 0, "pushedCount": pushed, "failedCount": failed, "error": last_err}
 
 
 def perform_bidirectional_sync(db: dict, files_dir: Path) -> dict:

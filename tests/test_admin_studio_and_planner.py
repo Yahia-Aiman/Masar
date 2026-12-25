@@ -403,6 +403,74 @@ class TestAdminStudioEngine(unittest.TestCase):
             self.assertIn("ownerUid == request.auth.uid", txt)
             self.assertNotIn("{document=**}", txt)
 
+    def test_per_student_cloud_grades_isolation_and_mobile_friend_readiness(self):
+        import json
+        from unittest import mock
+        import firebase_sync  # noqa: E402
+
+        db = {
+            "settings": {
+                "firebaseConfig": {"apiKey": "k", "projectId": "p"},
+                "firebaseUid": "admin_uid_1",
+                "firebaseRefreshToken": "rt_admin",
+            },
+            "courses": [{"id": "c1", "name": "Linear Algebra", "code": "MA101", "color": "#bba6ff"}],
+            "gradeSheets": [
+                {
+                    "id": "gs1",
+                    "courseId": "c1",
+                    "courseName": "Linear Algebra",
+                    "assessmentName": "Quiz 1",
+                    "maxScore": 10,
+                    "records": {
+                        "2501001": {"studentId": "2501001", "studentName": "Secret Name A", "score": 9.5, "status": "graded"},
+                        "2501002": {"studentId": "2501002", "studentName": "Secret Name B", "score": 4.0, "status": "graded"},
+                    },
+                }
+            ],
+        }
+        payloads = firebase_sync.build_per_student_grade_payloads(db)
+        self.assertEqual(set(payloads.keys()), {"2501001", "2501002"})
+        s1_json = json.dumps(payloads["2501001"], ensure_ascii=False)
+        self.assertIn("9.5", s1_json)
+        self.assertNotIn("2501002", s1_json)
+        self.assertNotIn("Secret Name A", s1_json)
+        self.assertNotIn("Secret Name B", s1_json)
+
+        patched_calls = []
+
+        def fake_patch(pid, doc_path, tok, fields, update_time="", update_mask=None):
+            patched_calls.append((doc_path, fields, update_mask))
+            return {}
+
+        with mock.patch.object(firebase_sync, "exchange_refresh_token", return_value="tok_a"), \
+             mock.patch.object(firebase_sync, "firestore_patch_doc", side_effect=fake_patch):
+            res = firebase_sync.push_student_grades_to_cloud(db)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["pushedCount"], 2)
+        for doc_path, fields, mask in patched_calls:
+            self.assertTrue(doc_path.startswith("student_grades/"))
+            self.assertNotIn("claimedUid", fields)
+            self.assertIsNotNone(mask)
+            self.assertNotIn("claimedUid", mask)
+
+        # Rules check: exact-path student_grades, no listing, one-time claim
+        rules_txt = (ROOT / "mobile" / "firestore.rules").read_text(encoding="utf-8")
+        app_js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
+        for txt in (rules_txt, app_js):
+            self.assertIn("match /student_grades/{studentId}", txt)
+            self.assertIn("allow list: if false;", txt)
+            self.assertIn("claimedUid", txt)
+            self.assertNotIn("{document=**}", txt)
+
+        # Mobile UI checks: hides Admin tab & auto-pulls catalog + grades
+        cat_js = (ROOT / "mobile" / "masar-catalog.js").read_text(encoding="utf-8")
+        mob_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
+        self.assertIn("MasarMobileCloud.pullPublicCatalog", cat_js)
+        self.assertIn("mob ? '' : `<button", cat_js)
+        self.assertIn("pullPublicCatalogFromCloud", mob_js)
+        self.assertIn("pullStudentGradesFromCloud", mob_js)
+
     def test_paired_assets_csp_and_registration(self):
         paired = (
             "masar-timeline-planner.js",

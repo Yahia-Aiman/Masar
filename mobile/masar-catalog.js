@@ -1750,7 +1750,7 @@
               <div class="mc-row-actions" style="flex-wrap:wrap">
                 <button type="button" class="mc-btn primary" data-action="open-personal-courses">+ إضافة مادة لحسابي الشخصي</button>
                 ${!isMobileApp() && window.MasarAdminStudio ? '<button type="button" class="mc-btn" data-action="open-admin-studio-direct">فتح لوحة الإدارة المتكاملة (Admin Studio)</button>' : ''}
-                <button type="button" class="mc-btn" data-action="switch-admin-tab">تبويب إدارة الكتالوج</button>
+                ${!isMobileApp() ? '<button type="button" class="mc-btn" data-action="switch-admin-tab">تبويب إدارة الكتالوج</button>' : ''}
               </div>
             </div>`)}
       </div>
@@ -2111,6 +2111,8 @@
 
   function renderDialog() {
     const dlg = ensureDialog();
+    const mob = isMobileApp();
+    if (mob && state.tab === 'admin') state.tab = 'picker';
     const content =
       state.tab === 'picker'
         ? renderPickerTab()
@@ -2130,7 +2132,7 @@
         <div class="mc-tabs" role="tablist">
           <button type="button" role="tab" class="mc-tab ${state.tab === 'picker' ? 'active' : ''}" data-tab="picker">اختيار موادك (${state.enrolledIds.size})</button>
           <button type="button" role="tab" class="mc-tab ${state.tab === 'offline' ? 'active' : ''}" data-tab="offline">ملفاتي الأوفلاين (${state.offlineFiles.length})</button>
-          <button type="button" role="tab" class="mc-tab ${state.tab === 'admin' ? 'active' : ''}" data-tab="admin">إدارة (Admin)</button>
+          ${mob ? '' : `<button type="button" role="tab" class="mc-tab ${state.tab === 'admin' ? 'active' : ''}" data-tab="admin">إدارة (Admin)</button>`}
         </div>
         <div class="mc-body">
           ${content}
@@ -2228,7 +2230,11 @@
       renderDialog();
     });
     dlg.querySelector('[data-action="check-delta"]')?.addEventListener('click', async () => {
-      if (!isMobileApp()) {
+      if (isMobileApp()) {
+        if (window.MasarMobileCloud && typeof window.MasarMobileCloud.pullPublicCatalog === 'function') {
+          try { await window.MasarMobileCloud.pullPublicCatalog({ forceServer: true }); } catch {}
+        }
+      } else {
         try {
           await fetch('/api/catalog/sync-public', { method: 'POST', headers: apiHeaders(), body: '{}' });
         } catch {}
@@ -2334,11 +2340,15 @@
 
   async function openCatalogDialog(initialTab) {
     if (initialTab) state.tab = initialTab;
+    if (isMobileApp() && state.tab === 'admin') state.tab = 'picker';
     const dlg = ensureDialog();
     renderDialog();
     if (!dlg.open) dlg.showModal();
+    if (isMobileApp() && navigator.onLine && window.MasarMobileCloud && typeof window.MasarMobileCloud.pullPublicCatalog === 'function') {
+      try { await window.MasarMobileCloud.pullPublicCatalog({ forceServer: true }); } catch {}
+    }
     await loadCatalog(false);
-    if (state.adminStatus.unlocked) {
+    if (!isMobileApp() && state.adminStatus.unlocked) {
       await Promise.all([fetchLocalSources(), fetchOneDriveStatus()]);
     }
     renderDialog();
