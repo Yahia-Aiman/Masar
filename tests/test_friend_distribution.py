@@ -425,6 +425,13 @@ class TestFrontendLauncherAndGitignore(unittest.TestCase):
         gi = (ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("app/cloud_defaults.json", gi)
         self.assertIn("python/", gi)
+        self.assertIn("_masar_backup_*/", gi)
+
+    def test_release_builder_allowlist_covers_all_app_py_modules(self):
+        disk_py = {p.name for p in (ROOT / "app").glob("*.py")}
+        allowlisted = set(release_builder.ALLOWED_APP_PY_FILES)
+        missing = sorted(disk_py - allowlisted)
+        self.assertEqual(missing, [], f"Missing app/*.py files in release_builder.ALLOWED_APP_PY_FILES: {missing}")
 
 
 if __name__ == "__main__":

@@ -166,7 +166,8 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
         self.assertIn("const allowRemovals = Boolean(explicitEdit || (opts && opts.reconcileRemovals));", cat_js)
         self.assertIn("if (allowRemovals) {", cat_js)
         mob_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
-        self.assertIn("syncEnrolledFromCatalog({ reconcileRemovals: false })", mob_js)
+        self.assertIn("reconcileRemovals: false", mob_js)
+        self.assertIn("syncEnrolledFromCatalog(", mob_js)
 
     def test_catalog_lectures_with_drive_or_sharepoint_infer_teams_source(self):
         db = {
@@ -240,6 +241,7 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
                 "lectures": [],
                 "schedule": [
                     {"id": "sch_past", "title": "Expired Assignment", "type": "assignment", "dueAt": "2020-05-01T10:00:00Z"},
+                    {"id": "sch_noise", "title": "شكرا", "type": "assignment", "dueAt": ""},
                     {"id": "sch_future", "title": "Upcoming Exam", "type": "exam", "dueAt": "2030-01-15T10:00:00Z"},
                     {"id": "sch_undated", "title": "Undated Project", "type": "project", "dueAt": ""},
                     {"id": "sch_existing", "title": "Existing Old Quiz Updated", "type": "quiz", "dueAt": "2020-01-02T10:00:00Z"},
@@ -248,11 +250,16 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
         }
         stats = catalog_engine.merge_catalog_into_user_state(db, cat, ["cat_ov"])
         item_ids = {t.get("catalogItemId") for t in db["tasks"]}
-        self.assertNotIn("sch_past", item_ids)
+        self.assertNotIn("sch_noise", item_ids)
+        self.assertIn("sch_past", item_ids)
+        past_task = next(t for t in db["tasks"] if t.get("catalogItemId") == "sch_past")
+        self.assertEqual(past_task.get("status"), "done")
+        self.assertTrue(past_task.get("completedAt"))
+        self.assertEqual(past_task.get("studyBlocks"), [])
         self.assertIn("sch_future", item_ids)
         self.assertIn("sch_undated", item_ids)
         self.assertIn("sch_existing", item_ids)
-        self.assertEqual(stats["itemsAdded"], 2)
+        self.assertEqual(stats["itemsAdded"], 3)
         self.assertEqual(stats["itemsUpdated"], 1)
 
     def test_undated_items_separated_in_desktop_and_mobile_views(self):
@@ -262,15 +269,144 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
             self.assertIn('data-act="allDue" data-v="undated"', txt, rel)
             self.assertIn("const datedActive = all.filter((t) => !isDone(t) && taskLocalParts(t).hasDate);", txt, rel)
 
-    def test_pwa_v35_and_catalog_parity(self):
-        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.25.35")
+    def test_pwa_v40_and_catalog_parity(self):
+        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.28.40")
         ver = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(ver["build"], "2026.12.25.35")
-        self.assertIn("masar-pwa-v35", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(ver["build"], "2026.12.28.40")
+        self.assertIn("masar-pwa-v40", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
         self.assertEqual(
             (ROOT / "app" / "ui" / "masar-catalog.js").read_bytes(),
             (ROOT / "mobile" / "masar-catalog.js").read_bytes(),
         )
+
+    def test_public_catalog_strips_exam_seat_and_room_but_keeps_building(self):
+        raw_exam = {
+            "id": "cat_sch_la",
+            "title": "امتحان الفاينال — Linear Algebra",
+            "type": "exam",
+            "dueAt": "2027-01-09T09:30:00Z",
+            "location": "Building C - Second Floor - Room L1",
+            "seatNumber": "7016",
+            "notes": (
+                "الوقت: من 11:30 إلى 13:30\n"
+                "Term 1 · General\n"
+                "المبنى: Building C - Second Floor - Room L1 | القاعة: C-2-L1 | رقم المقعد: 7016\n"
+                "كود المقرر: MTH 111 | الوقت: من 11:30 إلى 13:30"
+            ),
+            "published": True,
+        }
+        orig_copy = json.dumps(raw_exam, ensure_ascii=False, sort_keys=True)
+        san = catalog_engine.sanitize_public_schedule_item(raw_exam)
+        # Original dict must never be mutated
+        self.assertEqual(json.dumps(raw_exam, ensure_ascii=False, sort_keys=True), orig_copy)
+        self.assertNotIn("seatNumber", san)
+        self.assertEqual(san["location"], "Building C")
+        self.assertIn("المبنى: Building C", san["notes"])
+        self.assertIn("الوقت: من 11:30 إلى 13:30", san["notes"])
+        self.assertIn("كود المقرر: MTH 111", san["notes"])
+        self.assertIn("Term 1 · General", san["notes"])
+        for forbidden in ("7016", "C-2-L1", "Room L1", "Second Floor", "القاعة", "رقم المقعد"):
+            self.assertNotIn(forbidden, san["notes"])
+            self.assertNotIn(forbidden, san["location"])
+
+        # Location-only edge cases
+        self.assertEqual(catalog_engine.sanitize_public_schedule_item({"type": "exam", "location": "Room L1"})["location"], "")
+        self.assertEqual(catalog_engine.sanitize_public_schedule_item({"type": "exam", "location": "مبنى ج - قاعة 204"})["location"], "مبنى ج")
+
+        # Snapshot check via build_public_catalog_snapshot
+        fake_db = {
+            "catalog": {
+                "version": 10,
+                "updatedAt": "2026-12-26T00:00:00Z",
+                "courses": [{
+                    "id": "cat_la",
+                    "name": "Linear Algebra",
+                    "published": True,
+                    "lectures": [],
+                    "schedule": [raw_exam],
+                }],
+            }
+        }
+        pub = fsync.build_public_catalog_snapshot(fake_db)
+        pub_s = pub["courses"][0]["schedule"][0]
+        self.assertEqual(pub_s["location"], "Building C")
+        self.assertNotIn("7016", json.dumps(pub, ensure_ascii=False))
+        # Owner catalog untouched
+        self.assertIn("7016", fake_db["catalog"]["courses"][0]["schedule"][0]["notes"])
+
+    def test_mobile_exam_auto_heal_for_friends_preserves_owner_node_vm(self):
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        cat_path = str((ROOT / "mobile" / "masar-catalog.js").resolve()).replace("\\", "/")
+        script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync('{cat_path}', 'utf8');
+function runCase(overwriteExamDetails) {{
+  const store = {{}};
+  store['masar.pwa.state.v3'] = JSON.stringify({{
+    schemaVersion: 3,
+    updatedAt: '2026-12-25T20:00:00.000Z',
+    settings: {{ activeSemesterId: 'sem_current', updatedAt: '2026-12-25T20:00:00.000Z' }},
+    semesters: [{{ id: 'sem_current', name: 'Current', status: 'active' }}],
+    courses: [{{ id: 'crs_la', semesterId: 'sem_current', name: 'Linear Algebra', code: 'CRS101', catalogCourseId: 'cat_la', catalogVersion: 1 }}],
+    tasks: [{{
+      id: 'tsk_cat_sch_la', semesterId: 'sem_current', courseId: 'crs_la',
+      title: 'امتحان الفاينال — Linear Algebra', type: 'exam', dueAt: '2027-01-09T09:30:00Z',
+      location: 'Building C - Second Floor - Room L1', seatNumber: '7016',
+      notes: 'المبنى: Building C - Second Floor - Room L1 | القاعة: C-2-L1 | رقم المقعد: 7016',
+      catalogCourseId: 'cat_la', catalogItemId: 'sch_la', updatedAt: '2026-12-25T20:00:00.000Z',
+    }}],
+    catalog: {{
+      version: 11, updatedAt: '2026-12-26T00:00:00.000Z',
+      courses: [{{
+        id: 'cat_la', name: 'Linear Algebra', code: 'CRS101', version: 2, published: true, lectures: [],
+        schedule: [{{
+          id: 'sch_la', title: 'امتحان الفاينال — Linear Algebra', type: 'exam',
+          dueAt: '2027-01-09T09:30:00Z', location: 'Building C',
+          notes: 'المبنى: Building C',
+        }}],
+      }}],
+    }},
+    enrolledCourseIds: ['cat_la'], enrolledUpdatedAt: '2026-12-25T20:00:00.000Z', deletedIds: {{}},
+  }});
+  const ctx = {{
+    window: null, globalThis: null,
+    location: {{ hostname: 'masar-c074a.web.app', pathname: '/' }},
+    localStorage: {{
+      getItem: (k) => Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null,
+      setItem: (k, v) => {{ store[k] = String(v); }},
+      removeItem: (k) => {{ delete store[k]; }},
+    }},
+    document: {{
+      readyState: 'loading',
+      head: {{ appendChild: () => {{}} }},
+      createElement: () => ({{ id: '', textContent: '', setAttribute: () => {{}} }}),
+      querySelector: (s) => (s && s.includes('mobile-app.js') ? {{}} : null),
+      getElementById: () => null, addEventListener: () => {{}},
+    }},
+    dispatchEvent: () => {{}}, addEventListener: () => {{}},
+    CustomEvent: class CustomEvent {{ constructor(t, o) {{ this.type = t; this.detail = o && o.detail; }} }},
+    navigator: {{ onLine: true }},
+    URL, Date, Math, Number, String, Array, Object, JSON, RegExp, Boolean, Set, Map, Promise, parseInt, setTimeout, clearTimeout,
+  }};
+  ctx.window = ctx; ctx.globalThis = ctx;
+  vm.runInNewContext(code, ctx);
+  ctx.MasarCatalog.syncEnrolledFromCatalog({{ reconcileRemovals: false, overwriteExamDetails }});
+  return JSON.parse(store['masar.pwa.state.v3']).tasks[0];
+}}
+const friendTask = runCase(true);
+if (friendTask.location !== 'Building C') throw new Error('Friend location wrong: ' + friendTask.location);
+if (friendTask.notes !== 'المبنى: Building C') throw new Error('Friend notes wrong: ' + friendTask.notes);
+if (friendTask.seatNumber !== '') throw new Error('Friend seatNumber not cleared');
+const ownerTask = runCase(false);
+if (ownerTask.seatNumber !== '7016') throw new Error('Owner seatNumber wiped!');
+if (!ownerTask.notes.includes('7016')) throw new Error('Owner notes wiped!');
+console.log('EXAM_SANITIZE_VM_PASS');
+"""
+        res = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False, encoding="utf-8")
+        self.assertEqual(res.returncode, 0, f"Exam auto-heal VM test failed:\\n{res.stdout}\\n{res.stderr}")
+        self.assertIn("EXAM_SANITIZE_VM_PASS", res.stdout)
 
     def test_no_sync_loop_and_no_nav_layout_shift_on_routine_sync(self):
         mob_js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")
@@ -295,8 +431,8 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
         self.assertIn("hasPendingWrites", mob_js)
 
         # 3. Routine background sync (actBusy / actDone) must NOT shift nav buttons
-        self.assertIn("const showIsland = timerActive || actErr;", mob_js)
-        self.assertIn("const showIsland = timerActive || actErr;", desk_js)
+        self.assertIn("const showIsland = timerActive || swActive || actErr;", mob_js)
+        self.assertIn("const showIsland = timerActive || swActive || actErr;", desk_js)
 
     def test_catalog_sync_enrolled_is_idempotent_node_vm(self):
         if not shutil.which("node"):

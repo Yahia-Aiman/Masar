@@ -5,6 +5,9 @@ extension/masar-config.json
 app/cloud_defaults.json
 .ecc/
 
+# Local automated backups (NEVER commit)
+_masar_backup_*/
+
 # Python caches
 **/__pycache__/
 *.py[cod]

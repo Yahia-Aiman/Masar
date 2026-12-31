@@ -21,9 +21,14 @@ HOSTING_API = "https://firebasehosting.googleapis.com/v1beta1"
 
 LOCAL_VERSION_INFO = {
     "version": "4.0.0",
-    "build": "2026.12.25.35",
-    "releasedAt": "2026-12-25T23:25:00+02:00",
+    "build": "2026.12.28.40",
+    "releasedAt": "2026-12-31T06:00:00+02:00",
     "changes": [
+        "إعادة تصميم لوحة الإدارة (Admin Studio) بـ 6 مراكز منظمة بالمجلدات + مجلدات درجات المواد ودعم درجات البونص (allowOverMax) وماسح تنظيف الضوضاء في الكتالوج",
+        "إضافة وضع ساعة الإيقاف (Stopwatch) في المذاكرة على الكمبيوتر والموبايل مع قرص 60 شرطة وعرض مباشر في الجزيرة الديناميكية وحفظ الجلسات",
+        "ميزة التحديث الإجباري عن بُعد (Force Update) للأجهزة القديمة من لوحة الأدمن + مزامنة OneDrive/SharePoint الذكية v3 (اكتشاف تلقائي ومطابقة المواد وعزل شيتات الدرجات)",
+        "تحسين مستكشف ملفات Teams بتصميم نظيف وهادئ + نافذة إعدادات الطالب من 3 تبويبات + حارس Gemini AI Guardian لفحص السحب وتشخيص أخطاء التحميل",
+        "إخفاء رقم المقعد والقاعة والدور من مواعيد الامتحانات المشتركة لباقي الطلاب (تظهر لهم المواعيد واسم المبنى فقط) مع بقاء تفاصيلك الكاملة خاصة بحسابك أنت + تنظيف تلقائي للمهام القديمة عند الطلاب",
         "إصلاح حلقة المزامنة المتكررة («جاري المزامنة» بتظهر وتختفي) ومنع اهتزاز/زحزحة أزرار الشريط العلوي أثناء المزامنة + إصلاح تكرار المواد في تبويب «الدرجات» ومنع تسريب المواد غير المنشورة للسحابة",
         "إزالة روابط Microsoft Teams المكرّرة/الشبحية عند وجود نسخة Google Drive للملف، وتفضيل Google Drive في الترتيب، وإظهار «معاينة» و«تحميل» فقط لملفات Drive/المحلية بينما روابط Teams تظهر بوضوح كـ «فتح في Teams»",
         "رفع حد نشر الدرجات من 400 إلى 5000 طالب بالرفع الدفعي السريع (:commit) لوصول درجات جميع الطلاب + إظهار أسماء المواد الحقيقية بدلاً من أكواد CRS100/CRS103 في عداد الفاينال والبطاقات",
@@ -100,8 +105,31 @@ ALLOWED_DEPLOY_FILES = {
 }
 
 
+def _sync_local_version_from_mobile_json(mobile_dir: Path = None) -> dict:
+    """MASAR_SYNC_MOBILE_VERSION_V1: Keep LOCAL_VERSION_INFO synced with mobile/version.json so deploys and Force Update always target the real latest mobile build."""
+    try:
+        mdir = mobile_dir if mobile_dir is not None else (Path(__file__).resolve().parent.parent / "mobile")
+        vp = mdir / "version.json"
+        if vp.is_file():
+            data = json.loads(vp.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and str(data.get("build") or "").strip():
+                bt = lambda s: tuple(int(x) if x.isdigit() else 0 for x in str(s or "").split("."))
+                if bt(data.get("build")) >= bt(LOCAL_VERSION_INFO.get("build")):
+                    LOCAL_VERSION_INFO["version"] = str(data.get("version") or LOCAL_VERSION_INFO.get("version") or "4.0.0")
+                    LOCAL_VERSION_INFO["build"] = str(data.get("build")).strip()
+                    if data.get("releasedAt"):
+                        LOCAL_VERSION_INFO["releasedAt"] = str(data.get("releasedAt"))
+                    if isinstance(data.get("changes"), list) and data.get("changes"):
+                        LOCAL_VERSION_INFO["changes"] = list(data.get("changes"))
+    except Exception:
+        pass
+    return LOCAL_VERSION_INFO
+
+_sync_local_version_from_mobile_json()
+
 def write_local_version_json(mobile_dir: Path) -> Path:
     mobile_dir.mkdir(parents=True, exist_ok=True)
+    _sync_local_version_from_mobile_json(mobile_dir)
     vpath = mobile_dir / "version.json"
     vpath.write_text(json.dumps(LOCAL_VERSION_INFO, ensure_ascii=False, indent=2), encoding="utf-8")
     return vpath

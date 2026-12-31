@@ -172,7 +172,8 @@ class TestUserPresenceTelemetry(unittest.TestCase):
         self.assertIn("window.addEventListener('masar:copy-firestore-rules'", app_js)
 
         studio_js = (ROOT / "app" / "ui" / "masar-admin-studio.js").read_text(encoding="utf-8")
-        self.assertIn("['users', 'المستخدمون والتشخيص']", studio_js)
+        self.assertIn("users: { page: 'grades', subTab: 'users' }", studio_js)
+        self.assertIn("['users', 'المستخدمون والتشخيص',", studio_js)
         self.assertIn("/api/admin/studio/users", studio_js)
         self.assertIn("copyRulesFromStudio", studio_js)
         self.assertIn("masar:copy-firestore-rules", studio_js)

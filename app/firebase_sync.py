@@ -512,7 +512,10 @@ def fetch_user_presence_list(db: dict, latest_build: str = "") -> dict:
             error_users += 1
         if enrolled_count == 0:
             zero_course_users += 1
-        if latest_b and device_type != "Desktop" and app_build and app_build != latest_b:
+        # MASAR_PRESENCE_FU_V3: numeric build compare so newer builds are never marked outdated
+        def _bt(bv):
+            return tuple(int(x) if x.isdigit() else 0 for x in str(bv or "").split("."))
+        if latest_b and device_type != "Desktop" and (not app_build or _bt(app_build) < _bt(latest_b)):
             outdated_users += 1
         if app_build:
             build_counts[app_build] = build_counts.get(app_build, 0) + 1
@@ -539,6 +542,8 @@ def fetch_user_presence_list(db: dict, latest_build: str = "") -> dict:
             "enrolledCourseIds": cids,
             "enrolledCourseNames": cnames,
             "hasUniversityId": bool(rec_raw.get("hasUniversityId")),
+            "lastForceUpdateToken": (str(rec_raw.get("lastForceUpdateToken") or "").strip() or (str(rec_raw.get("diagNote") or "").split("[fu:", 1)[1].split("]", 1)[0].strip() if "[fu:" in str(rec_raw.get("diagNote") or "") and "]" in str(rec_raw.get("diagNote") or "").split("[fu:", 1)[1] else "")),
+            "lastForceUpdateAt": str(rec_raw.get("lastForceUpdateAt") or "").strip(),
             "lastSeenAt": last_seen_at,
             "lastSyncAt": str(rec_raw.get("lastSyncAt") or "").strip(),
             "lastSyncError": last_sync_err,
@@ -1358,15 +1363,20 @@ def build_public_catalog_snapshot(db: dict) -> dict:
             clean_lecs.append(cl)
         clean_c["lectures"] = clean_lecs
         clean_c["schedule"] = [
-            s for s in (c.get("schedule") or [])
+            catalog_engine.sanitize_public_schedule_item(s)
+            for s in (c.get("schedule") or [])
             if isinstance(s, dict) and s.get("published") is not False
         ]
         pub_courses.append(clean_c)
-    return {
+    out = {
         "version": int(cat.get("version") or 1),
         "updatedAt": str(cat.get("updatedAt") or utc_now_iso()),
         "courses": pub_courses,
     }
+    fu_cfg = ((db or {}).get("settings") or {}).get("forceUpdate")
+    if isinstance(fu_cfg, dict) and fu_cfg.get("token"):
+        out["forceUpdate"] = fu_cfg
+    return out
 
 
 def merge_public_catalog_into_local(local_cat, public_cat) -> tuple:
@@ -1433,6 +1443,7 @@ def push_public_catalog(db: dict) -> dict:
         return {"ok": False, "skipped": True, "error": "Cloud sync not signed in"}
 
     pub_snap = build_public_catalog_snapshot(db)
+    pub_snap["updatedAt"] = utc_now_iso()
     payload_str = json.dumps(pub_snap, ensure_ascii=False)
     if len(payload_str.encode("utf-8")) > MAX_PUBLIC_CATALOG_BYTES:
         return {"ok": False, "error": "Public catalog exceeds Firestore 900KB limit"}

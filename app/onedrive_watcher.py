@@ -1,15 +1,3 @@
-#!/usr/bin/env python3
-"""
-Masar OneDrive Local Folder Auto-Watcher (Zero-CORS, Zero External Dependencies)
-- Safely watches a locally synced OneDrive/Teams academic folder (e.g. via "Add shortcut to OneDrive")
-  and converts discovered subfolders & academic files into structured Masar catalog courses/lectures.
-- Security guarantees:
-  - Rejects NUL bytes, path traversal (`..`), POSIX system roots, Windows drive roots & Windows/Program Files dirs.
-  - Strict `os.path.realpath` confinement inside the watched root (prevents symlink escape).
-  - Enforces max depth (5), max file count (400), and max per-file size (25 MB).
-  - Pure Python stdlib background polling thread (works identically on Windows and Linux).
-"""
-
 import datetime
 import os
 import re
@@ -59,6 +47,81 @@ TRAVERSAL_SEG_RE = re.compile(r"(?:^|[\\/])\.\.(?:[\\/]|$)")
 PREFIX_STRIP_RE = re.compile(r"^(?:documents|shared documents|general)\s*[-–—]\s*", re.IGNORECASE)
 SUFFIX_STRIP_RE = re.compile(r"\s*[-–—]\s*(?:general|documents|shared documents|عامة)$", re.IGNORECASE)
 SHARED_DOCS_SEG_RE = re.compile(r"^(?:shared documents|documents)$", re.IGNORECASE)
+TEAMS_SYNC_SUBDIR_RE = re.compile(r"\s*[-–—]\s*(?:general|documents|shared documents|عامة)$", re.IGNORECASE)
+
+GRADE_FOLDER_RE = re.compile(
+    r"(?:^|[\\/\s_-])(?:grades?|scores?|marks?|results?|درجات|الدرجات|كشوف|النتائج|تقييمات)(?:$|[\\/\s_-])",
+    re.IGNORECASE,
+)
+GRADE_STRONG_RE = re.compile(
+    r"(?:grades?|scores?|marks?|results?|gpa|كشف\s*درجات|كشف|درجات|درجة|نتائج|نتيجة|رصد|اعمال\s*السنة|أعمال\s*السنة|تقييمات)",
+    re.IGNORECASE,
+)
+GRADE_ASSESS_RE = re.compile(
+    r"(?:quiz|midterm|mid-?term|final|practical|oral|lab\s*\d*\s*(?:grade|mark|score)|كويز|ميدترم|فاينال|عملي|شفوي)",
+    re.IGNORECASE,
+)
+LECTURE_EXCLUDE_RE = re.compile(
+    r"(?:lecture|lec\s*\d|chapter|ch\s*\d|slides?|syllabus|outline|book|textbook|summary|محاضرة|محاضرات|شرح|ملخص|كتاب|مذكرة)",
+    re.IGNORECASE,
+)
+
+SKIP_HOME_DIRS = {
+    "appdata",
+    "application data",
+    "contacts",
+    "cookies",
+    "desktop",
+    "documents",
+    "downloads",
+    "favorites",
+    "intelgraphicsprofiles",
+    "links",
+    "local settings",
+    "music",
+    "my documents",
+    "nethood",
+    "ntuser",
+    "pictures",
+    "printhood",
+    "recent",
+    "saved games",
+    "searches",
+    "sendto",
+    "start menu",
+    "templates",
+    "videos",
+    "3d objects",
+}
+
+COURSE_STOP_TOKENS = {
+    "fall",
+    "spring",
+    "summer",
+    "winter",
+    "term",
+    "semester",
+    "general",
+    "documents",
+    "shared",
+    "anu",
+    "2024",
+    "2025",
+    "2026",
+    "2027",
+    "2028",
+    "24",
+    "25",
+    "26",
+    "27",
+    "28",
+    "the",
+    "of",
+    "and",
+    "to",
+    "for",
+    "in",
+}
 
 
 def _iso_now() -> str:
@@ -78,6 +141,22 @@ def get_academic_mime_type(file_name: str) -> str:
     return ALLOWED_EXT_MIME.get(ext, "application/octet-stream")
 
 
+def is_likely_grade_sheet_file(file_name: str, folder: str = "") -> bool:
+    """Separates student grade sheets so they flow into the private Grades Engine, never the public catalog."""
+    clean_name = str(file_name or "").strip()
+    ext = Path(clean_name).suffix.lower()
+    if ext not in (".xlsx", ".xls", ".csv", ".pdf"):
+        return False
+    stem = Path(clean_name).stem
+    if GRADE_FOLDER_RE.search(str(folder or "")):
+        return True
+    if GRADE_STRONG_RE.search(stem):
+        return True
+    if ext != ".pdf" and GRADE_ASSESS_RE.search(stem) and not LECTURE_EXCLUDE_RE.search(stem):
+        return True
+    return False
+
+
 def _strip_win_extended_prefix(p: str) -> str:
     return WIN_EXTENDED_PREFIX_RE.sub("", str(p or ""))
 
@@ -91,6 +170,89 @@ def _is_within_root(real_entry: str, real_root: str) -> bool:
         return False
 
 
+def _count_teams_sync_children(dir_path: str) -> int:
+    """Counts direct child folders matching Microsoft Teams/SharePoint OneDrive naming ('... - General' / '... - Documents')."""
+    hits = 0
+    try:
+        with os.scandir(dir_path) as it:
+            for idx, ent in enumerate(it):
+                if idx > 80:
+                    break
+                if ent.name.startswith("."):
+                    continue
+                try:
+                    if ent.is_dir() and TEAMS_SYNC_SUBDIR_RE.search(ent.name):
+                        hits += 1
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return hits
+
+
+def detect_local_onedrive_paths() -> list:
+    """
+    Auto-detects both standard OneDrive folders AND SharePoint/Teams organization roots
+    (e.g., C:\\Users\\Name\\Alexandria National University containing '<Course> - General/Documents').
+    Ranks SharePoint university folders with synced Teams libraries first.
+    """
+    sharepoint_roots = []
+    onedrive_roots = []
+    seen = set()
+
+    def _add(p: str, bucket: list) -> None:
+        if not p:
+            return
+        try:
+            ap = _strip_win_extended_prefix(os.path.abspath(str(p).strip()))
+            k = os.path.normcase(ap)
+            if k not in seen and os.path.isdir(ap):
+                seen.add(k)
+                bucket.append(ap)
+        except OSError:
+            return
+
+    home = os.path.expanduser("~")
+    if home and os.path.isdir(home):
+        try:
+            with os.scandir(home) as it:
+                for ent in it:
+                    name = ent.name
+                    low = name.lower()
+                    if name.startswith(".") or low in SKIP_HOME_DIRS:
+                        continue
+                    try:
+                        if not ent.is_dir():
+                            continue
+                    except OSError:
+                        continue
+                    if low.startswith("onedrive"):
+                        _add(ent.path, onedrive_roots)
+                    else:
+                        sp_hits = _count_teams_sync_children(ent.path)
+                        if sp_hits > 0:
+                            sharepoint_roots.append((sp_hits, _strip_win_extended_prefix(os.path.abspath(ent.path))))
+        except OSError:
+            pass
+
+    sharepoint_roots.sort(key=lambda pair: (-pair[0], pair[1].lower()))
+    ordered = []
+    for _, sp_path in sharepoint_roots:
+        _add(sp_path, ordered)
+
+    env_cands = [
+        os.environ.get("OneDriveCommercial"),
+        os.environ.get("OneDrive"),
+        os.environ.get("OneDriveConsumer"),
+    ]
+    for c in env_cands:
+        if c:
+            _add(c, ordered)
+    for od in onedrive_roots:
+        _add(od, ordered)
+    return ordered[:10]
+
+
 def is_allowed_watch_root(raw_path: str, forbidden_roots: Optional[list] = None) -> dict:
     """Validates that a user-provided watch root is a safe non-system directory with no traversal/UNC."""
     trimmed = str(raw_path or "").strip().strip('"').strip("'")
@@ -98,7 +260,6 @@ def is_allowed_watch_root(raw_path: str, forbidden_roots: Optional[list] = None)
         return {"ok": False, "normalized": "", "error": "أدخل مسار مجلد OneDrive المحلي أولاً."}
     if "\x00" in trimmed or TRAVERSAL_SEG_RE.search(trimmed):
         return {"ok": False, "normalized": "", "error": "مسار المجلد غير مسموح به."}
-    # Reject UNC network paths (\\host\share, //host/share), Win32 device prefixes (\\?\, \\.\), and drive-relative paths (C:foo)
     if trimmed.startswith("\\\\") or trimmed.startswith("//") or DRIVE_RELATIVE_RE.match(trimmed):
         return {"ok": False, "normalized": "", "error": "مسار المجلد غير مسموح به (استخدم مسار مجلد محلي مباشر)."}
     if FORBIDDEN_WIN_RE.match(trimmed) or DRIVE_ROOT_RE.match(trimmed):
@@ -132,10 +293,84 @@ def normalize_onedrive_course_folder_name(raw_folder: str) -> str:
     return s.strip() or str(raw_folder or "").strip()
 
 
-def map_onedrive_relative_files_to_courses(items: list) -> list:
+def _course_key_tokens(name: str) -> set:
+    cleaned = normalize_onedrive_course_folder_name(name).lower()
+    parts = re.findall(r"[a-z0-9\u0600-\u06ff]+", cleaned)
+    return {p for p in parts if len(p) >= 2 and p not in COURSE_STOP_TOKENS}
+
+
+def match_onedrive_course_to_existing(folder_course_name: str, existing_courses: list) -> Optional[dict]:
+    """
+    Matches a normalized OneDrive/SharePoint folder name to an existing Masar course
+    so files flow directly into the right course instead of creating duplicate courses.
+    """
+    target_norm = normalize_onedrive_course_folder_name(folder_course_name).lower()
+    if not target_norm or not existing_courses:
+        return None
+
+    # 1. Exact match on name, normalized name, teamsChannel, or code
+    for c in existing_courses:
+        if not isinstance(c, dict):
+            continue
+        cands = [
+            str(c.get("name") or "").strip().lower(),
+            normalize_onedrive_course_folder_name(c.get("name") or "").lower(),
+            str(c.get("teamsChannel") or "").strip().lower(),
+            normalize_onedrive_course_folder_name(c.get("teamsChannel") or "").lower(),
+            str(c.get("code") or "").strip().lower(),
+        ]
+        if target_norm in [x for x in cands if x]:
+            return c
+
+    # 2. Punctuation-stripped containment / token overlap match
+    target_slug = re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", target_norm).strip()
+    target_tokens = _course_key_tokens(folder_course_name)
+    best_course = None
+    best_score = 0.0
+
+    for c in existing_courses:
+        if not isinstance(c, dict):
+            continue
+        cname = normalize_onedrive_course_folder_name(c.get("name") or "")
+        c_slug = re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", cname.lower()).strip()
+        if c_slug and target_slug and (c_slug == target_slug or (len(c_slug) >= 6 and (c_slug in target_slug or target_slug in c_slug))):
+            return c
+        c_tokens = _course_key_tokens(cname)
+        if not target_tokens or not c_tokens:
+            continue
+        inter = target_tokens & c_tokens
+        if not inter:
+            continue
+        union = target_tokens | c_tokens
+        jaccard = len(inter) / float(len(union))
+        smaller_cover = len(inter) / float(min(len(target_tokens), len(c_tokens)))
+        score = max(jaccard, smaller_cover if len(inter) >= 2 else jaccard)
+        if score >= 0.65 and score > best_score:
+            best_score = score
+            best_course = c
+
+    return best_course
+
+
+def map_onedrive_relative_files_to_courses(items: list, top_level_folders: Optional[list] = None) -> list:
     """Pure mapper converting relative file entries under a OneDrive root into course/folder/lecture groups."""
     by_course = {}
     ordered = []
+
+    for raw_folder in (top_level_folders or []):
+        course_name = normalize_onedrive_course_folder_name(raw_folder)
+        if not course_name:
+            continue
+        ckey = course_name.lower()
+        if ckey not in by_course:
+            entry = {
+                "name": course_name,
+                "rawFolder": str(raw_folder),
+                "teamsChannel": course_name,
+                "files": [],
+            }
+            by_course[ckey] = entry
+            ordered.append(entry)
 
     for item in (items or []):
         if not isinstance(item, dict):
@@ -160,7 +395,12 @@ def map_onedrive_relative_files_to_courses(items: list) -> list:
 
         ckey = course_name.lower()
         if ckey not in by_course:
-            entry = {"name": course_name, "teamsChannel": course_name, "files": []}
+            entry = {
+                "name": course_name,
+                "rawFolder": raw_course_dir,
+                "teamsChannel": course_name,
+                "files": [],
+            }
             by_course[ckey] = entry
             ordered.append(entry)
 
@@ -171,8 +411,9 @@ def map_onedrive_relative_files_to_courses(items: list) -> list:
             "folder": folder,
             "fileName": file_name,
             "lectureTitle": lecture_title,
+            "fileKind": "grade" if is_likely_grade_sheet_file(file_name, folder) else "lecture",
             "sizeBytes": int(item.get("sizeBytes") or 0),
-            "mtimeMs": int(item.get("mtimeMs") or 0),
+            "mtimeMs": int(round(float(item.get("mtimeMs") or 0))),
             "mimeType": get_academic_mime_type(file_name),
         })
 
@@ -181,13 +422,13 @@ def map_onedrive_relative_files_to_courses(items: list) -> list:
 
 def scan_onedrive_directory(
     root_dir: str,
-    max_depth: int = 5,
-    max_files: int = 400,
-    max_file_bytes: int = 25 * 1024 * 1024,
-    max_dirs: int = 1000,
+    max_depth: int = 6,
+    max_files: int = 800,
+    max_file_bytes: int = 40 * 1024 * 1024,
+    max_dirs: int = 1500,
     forbidden_roots: Optional[list] = None,
 ) -> dict:
-    """Safely walks a local OneDrive directory with strict realpath symlink confinement and caps."""
+    """Safely walks a local OneDrive/SharePoint directory with strict realpath symlink confinement and caps."""
     check = is_allowed_watch_root(root_dir, forbidden_roots=forbidden_roots)
     if not check["ok"]:
         return {"ok": False, "error": check["error"], "courses": [], "totalFiles": 0, "realRoot": ""}
@@ -205,12 +446,12 @@ def scan_onedrive_directory(
         return {"ok": False, "error": "المسار المحدد ليس مجلداً.", "courses": [], "totalFiles": 0, "realRoot": ""}
 
     real_root = _strip_win_extended_prefix(os.path.realpath(norm))
-    # Re-validate resolved real_root against system/internal dirs (blocks symlinks & NTFS junctions)
     real_check = is_allowed_watch_root(real_root, forbidden_roots=forbidden_roots)
     if not real_check["ok"]:
         return {"ok": False, "error": real_check["error"], "courses": [], "totalFiles": 0, "realRoot": ""}
 
     discovered = []
+    top_level_folders = []
     visited_dirs = set()
 
     def _walk(dir_path: str, depth: int):
@@ -224,11 +465,10 @@ def scan_onedrive_directory(
                 entries = sorted(it, key=lambda e: e.name.lower())
         except OSError:
             return
-
         for entry in entries:
             if len(discovered) >= max_files or len(visited_dirs) >= max_dirs:
                 break
-            if entry.name.startswith(".") or entry.name in ("node_modules", "Forms"):
+            if entry.name.startswith(".") or entry.name in ("node_modules", "Forms", "_vti_cnf"):
                 continue
             try:
                 real_entry = _strip_win_extended_prefix(os.path.realpath(entry.path))
@@ -236,14 +476,14 @@ def scan_onedrive_directory(
                 continue
             if not _is_within_root(real_entry, real_root):
                 continue
-
             try:
                 is_dir = os.path.isdir(real_entry)
                 is_file = os.path.isfile(real_entry)
             except OSError:
                 continue
-
             if is_dir:
+                if depth == 0:
+                    top_level_folders.append(entry.name)
                 _walk(real_entry, depth + 1)
             elif is_file and is_safe_academic_file_name(entry.name):
                 try:
@@ -261,12 +501,18 @@ def scan_onedrive_directory(
                     continue
 
     _walk(real_root, 0)
-    courses = map_onedrive_relative_files_to_courses(discovered)
-    return {"ok": True, "error": "", "courses": courses, "totalFiles": len(discovered), "realRoot": real_root}
+    courses = map_onedrive_relative_files_to_courses(discovered, top_level_folders=top_level_folders)
+    return {
+        "ok": True,
+        "error": "",
+        "courses": courses,
+        "totalFiles": len(discovered),
+        "realRoot": real_root,
+    }
 
 
 class OneDriveAutoWatcher:
-    """Thread-safe background polling watcher for a locally synced OneDrive/Teams directory."""
+    """Thread-safe background polling watcher for a locally synced OneDrive/SharePoint directory."""
 
     def __init__(
         self,
@@ -275,7 +521,7 @@ class OneDriveAutoWatcher:
         forbidden_roots: Optional[list] = None,
     ):
         self._on_import_courses = on_import_courses
-        self._poll_interval = max(10, int(poll_interval_sec))
+        self._poll_interval = max(15, int(poll_interval_sec))
         self._forbidden_roots = list(forbidden_roots or [])
         self._lock = threading.RLock()
         self._op_lock = threading.Lock()
@@ -293,7 +539,9 @@ class OneDriveAutoWatcher:
                 "filesScanned": 0,
                 "lecturesAdded": 0,
                 "pdfsAdded": 0,
+                "gradesAdded": 0,
                 "catalogVersion": 0,
+                "courseMappings": [],
             },
         }
 
@@ -328,20 +576,21 @@ class OneDriveAutoWatcher:
                 except Exception:
                     pass
 
-    def _scan_unlocked_under_op_lock(self) -> dict:
+    def _scan_unlocked_under_op_lock(self, override_folder: str = "") -> dict:
         with self._lock:
-            folder = str(self._status["folderPath"] or "").strip()
+            folder = str(override_folder or self._status["folderPath"] or "").strip()
+            if override_folder and folder != self._status["folderPath"]:
+                self._seen_fingerprints.clear()
+                self._status["folderPath"] = folder
         if not folder:
             with self._lock:
                 self._status["lastError"] = "لم يتم تحديد مسار مجلد OneDrive بعد."
             return {"ok": False, "error": "لم يتم تحديد مسار مجلد OneDrive بعد.", "status": self.get_status()}
-
         scan = scan_onedrive_directory(folder, forbidden_roots=self._forbidden_roots)
         if not scan["ok"]:
             with self._lock:
                 self._status["lastError"] = scan["error"]
             return {"ok": False, "error": scan["error"], "status": self.get_status()}
-
         with self._lock:
             fps = dict(self._seen_fingerprints)
         imported = self._on_import_courses(scan["courses"], fps, scan["realRoot"]) or {}
@@ -354,7 +603,9 @@ class OneDriveAutoWatcher:
                 "filesScanned": int(scan["totalFiles"]),
                 "lecturesAdded": int(imported.get("lecturesAdded") or 0),
                 "pdfsAdded": int(imported.get("pdfsAdded") or 0),
+                "gradesAdded": int(imported.get("gradesAdded") or 0),
                 "catalogVersion": int(imported.get("catalogVersion") or 0),
+                "courseMappings": list(imported.get("courseMappings") or []),
             }
         return {"ok": True, "error": "", "status": self.get_status()}
 
@@ -370,20 +621,17 @@ class OneDriveAutoWatcher:
                 self._status["lastError"] = ""
                 if not self._status["enabled"]:
                     return {"ok": True, "error": "", "status": self.get_status()}
-
             check = is_allowed_watch_root(clean_path, forbidden_roots=self._forbidden_roots)
             if not check["ok"]:
                 with self._lock:
                     self._status["enabled"] = False
                     self._status["lastError"] = check["error"]
                 return {"ok": False, "error": check["error"], "status": self.get_status()}
-
             initial = self._scan_unlocked_under_op_lock()
             if not initial["ok"]:
                 with self._lock:
                     self._status["enabled"] = False
                 return {"ok": False, "error": initial["error"], "status": self.get_status()}
-
             with self._lock:
                 self._stop_event = threading.Event()
                 stop_ev = self._stop_event
@@ -397,6 +645,6 @@ class OneDriveAutoWatcher:
                 self._thread.start()
             return {"ok": True, "error": "", "status": self.get_status()}
 
-    def scan_now(self) -> dict:
+    def scan_now(self, folder_path: str = "") -> dict:
         with self._op_lock:
-            return self._scan_unlocked_under_op_lock()
+            return self._scan_unlocked_under_op_lock(override_folder=str(folder_path or "").strip()[:500])

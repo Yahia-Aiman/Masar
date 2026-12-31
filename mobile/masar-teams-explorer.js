@@ -626,30 +626,67 @@
       '<input type="search" class="te-search-input" data-teams-search="1" value="' + esc(searchQuery) + '" placeholder="بحث داخل ' + esc(curNode.name) + '..." aria-label="بحث داخل مجلد المادة" />' +
       '</div>';
 
-    // Folder Rows
+    // Minimalist inline SVG helpers (no bulky text pills)
+    const svgDriveSyncIcon = (mode, tooltip) => {
+      const t = esc(tooltip || '');
+      if (mode === 'both') {
+        return '<span class="te-sync-ico is-both" title="' + t + '" aria-label="' + t + '">' +
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+          '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/><path d="m9 15 2 2 4-4"/></svg></span>';
+      }
+      if (mode === 'drive') {
+        return '<span class="te-sync-ico is-drive" title="' + t + '" aria-label="' + t + '">' +
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+          '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg></span>';
+      }
+      if (mode === 'local') {
+        return '<span class="te-sync-ico is-local" title="' + t + '" aria-label="' + t + '">' +
+          '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+          '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg></span>';
+      }
+      return '<span class="te-sync-ico is-link" title="' + t + '" aria-label="' + t + '">' +
+        '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+        '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></span>';
+    };
+
+    const ICO = {
+      eye: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
+      dl: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+      ext: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
+      check: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>',
+      circle: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>',
+      more: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="12" cy="19" r="1.3"/></svg>',
+      study: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3Z"/><path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3Z"/></svg>',
+      print: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>',
+      link: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
+      cloudDl: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 13v8l-4-4"/><path d="m12 21 4-4"/><path d="M4.393 15.269A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.436 8.284"/></svg>',
+      trash: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+      chev: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>',
+    };
+
+    // Folder Rows (Clean 2-Column Editorial Layout)
     const folderRowsHtml = foldersToShow.map((fld) => {
       const encPath = fld.path.map((s) => encodeURIComponent(s)).join('/');
-      const fldMeta = [fld.latestModified, fld.modifiedBy].filter(Boolean).join(' · ');
+      const metaParts = [fld.totalFiles + ' ملف'];
+      if (fld.latestModified) metaParts.push(fld.latestModified);
+      if (fld.modifiedBy) metaParts.push(fld.modifiedBy);
       return '<div class="te-row te-row-folder" role="row">' +
-        '<div class="te-cell te-col-name" role="gridcell">' +
-        '<button type="button" class="te-name-btn" data-act="teamsOpenFolder" data-v="' + esc(encPath) + '">' +
+        '<div class="te-cell te-col-main" role="gridcell">' +
+        '<button type="button" class="te-name-btn" data-act="teamsOpenFolder" data-v="' + esc(encPath) + '" title="' + esc(fld.name) + '">' +
         svgFolder(fld.name) +
-        '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(fld.name) + '</bdi></span>' +
-        '<span class="te-mobile-meta"><bdi>' + esc(fld.totalFiles + ' ملف' + (fldMeta ? ' · ' + fldMeta : '')) + '</bdi></span></span>' +
-        '<span class="te-folder-cnt">' + fld.totalFiles + ' ملف</span>' +
-        '</button>' +
-        '</div>' +
-        '<div class="te-cell te-col-mod" role="gridcell"><span class="te-mod-txt"><bdi>' + esc(fld.latestModified || '—') + '</bdi></span></div>' +
-        '<div class="te-cell te-col-by" role="gridcell">' +
-        (fld.modifiedBy ? '<span class="te-author-pill"><bdi>' + esc(fld.modifiedBy) + '</bdi></span>' : '<span class="te-mod-txt">—</span>') +
+        '<span class="te-item-body">' +
+        '<span class="te-item-title"><bdi>' + esc(fld.name) + '</bdi></span>' +
+        '<span class="te-meta-row">' +
+        metaParts.map((part, idx) => (idx > 0 ? '<span class="te-meta-sep" aria-hidden="true">·</span>' : '') + '<span class="te-meta-txt"><bdi>' + esc(part) + '</bdi></span>').join('') +
+        '</span></span></button>' +
         '</div>' +
         '<div class="te-cell te-col-acts" role="gridcell">' +
-        '<button type="button" class="te-act-btn" data-act="teamsOpenFolder" data-v="' + esc(encPath) + '">فتح ›</button>' +
+        '<button type="button" class="te-ico-btn" data-act="teamsOpenFolder" data-v="' + esc(encPath) + '" title="فتح المجلد" aria-label="فتح المجلد ' + esc(fld.name) + '">' + ICO.chev + '</button>' +
         '</div>' +
         '</div>';
     }).join('');
 
-    // File Rows
+    // File Rows (Decluttered Focal Title + Subtle Secondary Meta Row + Icon Actions + Overflow Menu)
     const fileRowsHtml = filesToShow.map((f) => {
       const t = f.task;
       const a = f.att;
@@ -671,78 +708,118 @@
       const localAvail = smRec ? Boolean(smRec.localAvailable) : Boolean(f.localFileId);
       const cloudAvail = smRec ? Boolean(smRec.cloudAvailable) : isOnDrive;
       const localStat = localAvail && f.localFileId && pdfStats[f.localFileId];
+
+      let statusMode = '';
       let statusLabel = '';
-      if (smRec && smRec.status && smRec.status.label) {
-        statusLabel = smRec.status.label;
-      } else if (localAvail && cloudAvail) {
-        statusLabel = 'متاح على الجهاز والسحابة';
+      if (localAvail && cloudAvail) {
+        statusMode = 'both';
+        statusLabel = (smRec && smRec.status && smRec.status.label) || 'متاح على الجهاز و Google Drive';
       } else if (!localAvail && cloudAvail) {
-        statusLabel = 'محفوظ على Google Drive';
+        statusMode = 'drive';
+        statusLabel = (smRec && smRec.status && smRec.status.label) || 'محفوظ على Google Drive';
       } else if (localAvail) {
-        statusLabel = 'محفوظ على الجهاز';
+        statusMode = 'local';
+        statusLabel = (smRec && smRec.status && smRec.status.label) || 'محفوظ على الجهاز';
       } else if (f.originalUrl && !isOnDrive) {
+        statusMode = 'link';
         statusLabel = 'رابط Microsoft Teams فقط';
       }
-      const localBadge = statusLabel
-        ? '<span class="te-local-badge" title="' + esc(localStat && localStat.pageCount ? (localStat.pageCount + ' صفحة') : statusLabel) + '">' + esc(statusLabel) + '</span>'
+
+      // Build quiet secondary metadata row (unboxed text + minimalist sync icon with tooltip)
+      const metaNodes = [];
+      if (statusMode) {
+        const tip = localStat && localStat.pageCount ? (statusLabel + ' · ' + localStat.pageCount + ' صفحة') : statusLabel;
+        metaNodes.push(svgDriveSyncIcon(statusMode, tip));
+      }
+      if (f.relSubPath) {
+        metaNodes.push('<span class="te-meta-path" title="' + esc(f.relSubPath) + '"><bdi>' + esc(f.relSubPath) + '</bdi></span>');
+      }
+      if (f.modifiedAt) {
+        metaNodes.push('<span class="te-meta-date"><bdi>' + esc(f.modifiedAt) + '</bdi></span>');
+      }
+      if (f.modifiedBy) {
+        metaNodes.push('<span class="te-meta-tag"><bdi>' + esc(f.modifiedBy) + '</bdi></span>');
+      }
+      if (localStat && localStat.pageCount) {
+        metaNodes.push('<span class="te-meta-txt">' + esc(localStat.pageCount + ' صفحة') + '</span>');
+      }
+
+      const metaRowHtml = metaNodes.length
+        ? '<span class="te-meta-row">' + metaNodes.map((n, i) => (i > 0 ? '<span class="te-meta-sep" aria-hidden="true">·</span>' : '') + n).join('') + '</span>'
         : '';
 
-      const fileMobileMeta = [f.modifiedAt, f.modifiedBy].filter(Boolean).join(' · ');
-      const mobileMetaHtml = fileMobileMeta
-        ? '<span class="te-mobile-meta"><bdi>' + esc(fileMobileMeta) + '</bdi></span>'
-        : '';
+      const titleInnerHtml =
+        svgFileBadge(f.fileType) +
+        '<span class="te-item-body">' +
+        '<span class="te-item-title" title="' + esc(f.name) + '"><bdi>' + esc(f.name) + '</bdi></span>' +
+        metaRowHtml +
+        '</span>';
+
       const nameControl = primaryAct
-        ? '<button type="button" class="te-name-btn" ' + primaryAct + '>' +
-          svgFileBadge(f.fileType) +
-          '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span>' +
-          (f.relSubPath ? '<span class="te-subpath"><bdi>' + esc(f.relSubPath) + '</bdi></span>' : '') +
-          mobileMetaHtml +
-          '</span>' + localBadge + '</button>'
+        ? '<button type="button" class="te-name-btn" ' + primaryAct + ' title="' + esc(f.name) + '">' + titleInnerHtml + '</button>'
         : (safeHttpUrl(f.originalUrl)
-          ? '<a class="te-name-btn" href="' + esc(safeHttpUrl(f.originalUrl)) + '" target="_blank" rel="noopener noreferrer">' +
-            svgFileBadge(f.fileType) +
-            '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span>' +
-            (f.relSubPath ? '<span class="te-subpath"><bdi>' + esc(f.relSubPath) + '</bdi></span>' : '') +
-            mobileMetaHtml +
-            '</span></a>'
-          : '<span class="te-name-btn">' + svgFileBadge(f.fileType) + '<span class="te-item-title-wrap"><span class="te-item-title"><bdi>' + esc(f.name) + '</bdi></span>' + mobileMetaHtml + '</span></span>');
+          ? '<a class="te-name-btn" href="' + esc(safeHttpUrl(f.originalUrl)) + '" target="_blank" rel="noopener noreferrer" title="' + esc(f.name) + '">' + titleInnerHtml + '</a>'
+          : '<span class="te-name-btn" title="' + esc(f.name) + '">' + titleInnerHtml + '</span>');
 
+      // Primary Lightweight Icon-Only Controls
       const previewBtn = isInAppPreview
-        ? '<button type="button" class="te-act-btn te-act-pv" data-act="previewModal" data-v="' + esc(t.id + '|' + attId) + '" title="معاينة PDF">معاينة</button>'
+        ? '<button type="button" class="te-ico-btn te-ico-pv" data-act="previewModal" data-v="' + esc(t.id + '|' + attId) + '" title="معاينة الملف" aria-label="معاينة ' + esc(f.name) + '">' + ICO.eye + '</button>'
         : '';
+
       const driveDlUrl = isOnDrive
         ? ('https://drive.google.com/uc?export=download&id=' + encodeURIComponent(driveId))
         : '';
+      const driveViewUrl = isOnDrive
+        ? ('https://drive.google.com/file/d/' + encodeURIComponent(driveId) + '/view')
+        : '';
       const safeExtUrl = safeHttpUrl(f.originalUrl);
+
       const dlBtn = isOnDrive
-        ? '<a class="te-act-btn" href="' + esc(driveDlUrl) + '" target="_blank" rel="noopener noreferrer" title="تحميل مباشر من Google Drive">تحميل</a>'
+        ? '<a class="te-ico-btn" href="' + esc(driveDlUrl) + '" target="_blank" rel="noopener noreferrer" title="تحميل مباشر من Google Drive" aria-label="تحميل ' + esc(f.name) + '">' + ICO.dl + '</a>'
         : (f.localFileId
           ? (isMobile
-            ? '<button type="button" class="te-act-btn" data-act="openCloudFile" data-v="' + esc(f.localFileId + '|' + f.name) + '" title="تحميل الملف">تحميل</button>'
-            : '<a class="te-act-btn" href="' + esc(directFileUrl(f.localFileId)) + '" download="' + esc(f.name) + '" title="تحميل الملف">تحميل</a>')
+            ? '<button type="button" class="te-ico-btn" data-act="openCloudFile" data-v="' + esc(f.localFileId + '|' + f.name) + '" title="تحميل الملف" aria-label="تحميل ' + esc(f.name) + '">' + ICO.dl + '</button>'
+            : '<a class="te-ico-btn" href="' + esc(directFileUrl(f.localFileId)) + '" download="' + esc(f.name) + '" title="تحميل الملف" aria-label="تحميل ' + esc(f.name) + '">' + ICO.dl + '</a>')
           : (safeExtUrl
-            ? '<a class="te-act-btn" href="' + esc(safeExtUrl) + '" target="_blank" rel="noopener noreferrer" title="فتح الملف على Microsoft Teams">فتح في Teams</a>'
+            ? '<a class="te-ico-btn" href="' + esc(safeExtUrl) + '" target="_blank" rel="noopener noreferrer" title="فتح في Microsoft Teams" aria-label="فتح في Teams: ' + esc(f.name) + '">' + ICO.ext + '</a>'
             : ''));
-      const studyBtn = !isMobile
-        ? '<button type="button" class="te-act-btn" data-act="openStudy" data-v="' + esc(t.id) + '" title="فتح في وضع المذاكرة">مذاكرة</button>'
+
+      const revBtn = '<button type="button" class="te-ico-btn te-ico-rev' + (f.isReviewed ? ' done' : '') +
+        '" data-act="toggleReviewed" data-v="' + esc(t.id) + '" title="' + (f.isReviewed ? 'تمت المراجعة' : 'تحديد كمُراجَعة') +
+        '" aria-label="' + (f.isReviewed ? 'إلغاء علامة المراجعة' : 'تحديد كمُراجَعة') + '" aria-pressed="' + Boolean(f.isReviewed) + '">' +
+        (f.isReviewed ? ICO.check : ICO.circle) + '</button>';
+
+      // Secondary Actions consolidated cleanly inside compact overflow menu (⋮)
+      const menuItems = [];
+      if (!isMobile && t.id) {
+        menuItems.push('<button type="button" class="te-menu-item" role="menuitem" data-act="openStudy" data-v="' + esc(t.id) + '">' + ICO.study + '<span>فتح في وضع المذاكرة</span></button>');
+      }
+      const printTarget = f.localFileId
+        ? ('local|' + f.localFileId)
+        : (driveViewUrl ? ('url|' + driveViewUrl) : (safeExtUrl ? ('url|' + safeExtUrl) : ''));
+      if (printTarget) {
+        menuItems.push('<button type="button" class="te-menu-item" role="menuitem" data-act="printFile" data-v="' + esc(printTarget) + '">' + ICO.print + '<span>طباعة الملف</span></button>');
+      }
+      const shareLink = driveViewUrl || safeExtUrl || '';
+      if (shareLink) {
+        menuItems.push('<button type="button" class="te-menu-item" role="menuitem" data-act="copyFileLink" data-v="' + esc(shareLink) + '">' + ICO.link + '<span>نسخ الرابط</span></button>');
+      }
+      if (!isMobile && f.localFileId && !localAvail && cloudAvail && driveId) {
+        menuItems.push('<button type="button" class="te-menu-item" role="menuitem" data-act="downloadCloudLocal" data-v="' + esc(f.localFileId) + '">' + ICO.cloudDl + '<span>حفظ نسخة محلية</span></button>');
+      }
+      if (!isMobile && f.localFileId && localAvail && cloudAvail && driveId) {
+        menuItems.push('<button type="button" class="te-menu-item is-warn" role="menuitem" data-act="freeLocalSpace" data-v="' + esc(f.localFileId) + '">' + ICO.trash + '<span>تحرير مساحة الجهاز</span></button>');
+      }
+
+      const moreMenuHtml = menuItems.length
+        ? '<details class="te-more-wrap">' +
+          '<summary class="te-ico-btn te-more-btn" title="المزيد من الإجراءات" aria-label="المزيد من الإجراءات للملف ' + esc(f.name) + '">' + ICO.more + '</summary>' +
+          '<div class="te-more-menu" role="menu">' + menuItems.join('') + '</div></details>'
         : '';
-      const freeBtn = (!isMobile && f.localFileId && localAvail && cloudAvail && driveId)
-        ? '<button type="button" class="te-act-btn" data-act="freeLocalSpace" data-v="' + esc(f.localFileId) + '" title="تحرير مساحة على الجهاز">تحرير مساحة</button>'
-        : '';
-      const dlCloudLocalBtn = (!isMobile && f.localFileId && !localAvail && cloudAvail && driveId)
-        ? '<button type="button" class="te-act-btn" data-act="downloadCloudLocal" data-v="' + esc(f.localFileId) + '" title="تحميل نسخة محلية">حفظ محلي</button>'
-        : '';
-      const revBtn = '<button type="button" class="te-act-btn te-act-rev' + (f.isReviewed ? ' done' : '') +
-        '" data-act="toggleReviewed" data-v="' + esc(t.id) + '" title="' + (f.isReviewed ? 'تمت المراجعة' : 'تحديد كمُراجَعة') + '">' +
-        (f.isReviewed ? '✓' : '○') + '</button>';
 
       return '<div class="te-row te-row-file' + (f.isReviewed ? ' is-reviewed' : '') + '" role="row">' +
-        '<div class="te-cell te-col-name" role="gridcell">' + nameControl + '</div>' +
-        '<div class="te-cell te-col-mod" role="gridcell"><span class="te-mod-txt"><bdi>' + esc(f.modifiedAt || '—') + '</bdi></span></div>' +
-        '<div class="te-cell te-col-by" role="gridcell">' +
-        (f.modifiedBy ? '<span class="te-author-pill"><bdi>' + esc(f.modifiedBy) + '</bdi></span>' : '<span class="te-mod-txt">—</span>') +
-        '</div>' +
-        '<div class="te-cell te-col-acts" role="gridcell">' + previewBtn + dlBtn + dlCloudLocalBtn + freeBtn + studyBtn + revBtn + '</div>' +
+        '<div class="te-cell te-col-main" role="gridcell">' + nameControl + '</div>' +
+        '<div class="te-cell te-col-acts" role="gridcell">' + previewBtn + dlBtn + revBtn + moreMenuHtml + '</div>' +
         '</div>';
     }).join('');
 
@@ -754,9 +831,7 @@
 
     const tableHtml = '<div class="te-table" role="grid" aria-label="ملفات ' + esc(activeCourseObj.name) + '">' +
       '<div class="te-row te-header" role="row">' +
-      '<div class="te-cell te-col-name" role="columnheader">Name</div>' +
-      '<div class="te-cell te-col-mod" role="columnheader">Modified</div>' +
-      '<div class="te-cell te-col-by" role="columnheader">Modified By</div>' +
+      '<div class="te-cell te-col-main" role="columnheader">الملف والتفاصيل</div>' +
       '<div class="te-cell te-col-acts" role="columnheader">إجراءات</div>' +
       '</div>' +
       folderRowsHtml +

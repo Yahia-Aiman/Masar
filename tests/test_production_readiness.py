@@ -496,11 +496,11 @@ class TestProductionEndpointsAndUiContracts(_IsolatedServerMixin, unittest.TestC
         studio_js = (ROOT / "app" / "ui" / "masar-admin-studio.js").read_text(encoding="utf-8")
         app_js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
         self.assertIn("منح الصلاحيات واستكمال الرفع", studio_js)
-        self.assertIn("مركز التكاملات والربط", studio_js)
+        self.assertIn("مركز النشر والسحابة", studio_js)
         self.assertIn("صحة النظام", studio_js)
         self.assertIn("طابور المزامنة والرفع الدائم", studio_js)
-        self.assertIn("صحة النظام والتحديثات", app_js)
-        self.assertIn("مدير النسخ الاحتياطي الآمن", app_js)
+        self.assertIn("النسخ الاحتياطي الآمن", studio_js)
+        self.assertIn("إعدادات الإدارة", app_js)
 
         for fname in ("masar-catalog.js", "masar-teams-explorer.js", "masar-ui-core.js", "masar-personal-grades.js", "masar-idb.js", "whatsapp-chat.js"):
             ha = hashlib.sha256((ROOT / "app" / "ui" / fname).read_bytes()).hexdigest()

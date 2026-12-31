@@ -474,7 +474,7 @@ assert.ok(htmlDeep.includes('LinearAlgebra_Lec00_Overview.pdf'));
 assert.ok(htmlDeep.includes('Ahmed Fathy Tayel'));
 assert.ok(htmlDeep.includes('September 20'));
 assert.ok(htmlDeep.includes('data-teams-course-select="1"'), 'Mobile course select picker missing');
-assert.ok(htmlDeep.includes('te-mobile-meta'), 'Mobile card metadata missing');
+assert.ok(htmlDeep.includes('te-meta-row'), 'Mobile card metadata missing');
 
 // Subtree fileType filter finds Word file from General
 const htmlWord = E.renderTeamsExplorer({

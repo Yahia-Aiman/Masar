@@ -56,7 +56,11 @@ import pdf_schedule_parser  # noqa: E402
 import release_builder  # noqa: E402
 import secret_store  # noqa: E402
 import sync_queue_engine  # noqa: E402
-import grades_engine  # noqa: E402
+import grades_engine
+try:
+    import masar_ai_guardian
+except Exception:
+    masar_ai_guardian = None  # noqa: E402
 import onedrive_watcher  # noqa: E402
 import sync_engine  # noqa: E402
 
@@ -225,6 +229,9 @@ def is_authorized_api_request(method: str, path: str, headers: dict, query_param
         "/api/sync/review-summary",
         "/api/catalog",
         "/api/catalog/import-from-extension",
+        "/api/sync/ai-verify",
+        "/api/sync/ai-diagnose-download",
+        "/api/sync/ai-report",
     ):
         return True
     if origin and origin not in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"):
@@ -4628,6 +4635,20 @@ class MasarHandler(BaseHTTPRequestHandler):
                 self._send_json({"syncVersion": SYNC_VERSION, "lastSyncAt": DB["settings"].get("lastSyncAt", "")})
             return
 
+        if p == "/api/sync/ai-report":
+            with DB_LOCK:
+                s_ai = DB.get("settings") or {}
+                rep = s_ai.get("extensionAiLastReport")
+                enabled_ai = s_ai.get("extensionAiEnabled", True) is not False
+                prompt_ai = str(s_ai.get("extensionAiPrompt") or "")
+            self._send_json({
+                "ok": True,
+                "enabled": enabled_ai,
+                "customPrompt": prompt_ai,
+                "report": rep if isinstance(rep, dict) else None,
+            })
+            return
+
         if p == "/api/sync/config":
             auth = str(self.headers.get("Authorization") or "")
             bearer = auth[7:].strip() if auth.startswith("Bearer ") else ""
@@ -5288,7 +5309,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
                             if isinstance(l, dict) and l.get("published") is not False
                         ]
                         cc["schedule"] = [
-                            s for s in (c.get("schedule") or [])
+                            catalog_engine.sanitize_public_schedule_item(s)
+                            for s in (c.get("schedule") or [])
                             if isinstance(s, dict) and s.get("published") is not False
                         ]
                         filtered_courses.append(cc)
@@ -5334,6 +5356,10 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 }
             latest_build = str(firebase_hosting_deploy.LOCAL_VERSION_INFO.get("build") or "")
             res = firebase_sync.fetch_user_presence_list(db_copy, latest_build=latest_build)
+            if isinstance(res, dict):
+                fu_cur = (db_copy.get("settings") or {}).get("forceUpdate")
+                if isinstance(fu_cur, dict) and fu_cur.get("token"):
+                    res["forceUpdate"] = fu_cur
             self._send_json(res, 200)
             return
 
@@ -5466,6 +5492,18 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 })
             return
 
+        if p == "/api/catalog/onedrive/detect":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            paths = onedrive_watcher.detect_local_onedrive_paths() if hasattr(onedrive_watcher, "detect_local_onedrive_paths") else []
+            self._send_json({"ok": True, "paths": paths})
+            return
+
         if p == "/api/catalog/onedrive/status":
             client_ip = str(self.client_address[0] if self.client_address else "local")
             with DB_LOCK:
@@ -5477,11 +5515,14 @@ if (!cfg.apiKey || !cfg.projectId) {{
             with DB_LOCK:
                 saved_path = str(DB["settings"].get("oneDriveWatchPath") or "")
                 saved_enabled = bool(DB["settings"].get("oneDriveAutoSync"))
+                saved_auto_grades = DB["settings"].get("oneDriveAutoGrades", True) is not False
             self._send_json({
                 "ok": True,
                 "status": ONEDRIVE_WATCHER.get_status(),
                 "savedPath": saved_path,
                 "savedEnabled": saved_enabled,
+                "savedAutoGrades": saved_auto_grades,
+                "detectedPaths": onedrive_watcher.detect_local_onedrive_paths() if hasattr(onedrive_watcher, "detect_local_onedrive_paths") else [],
             })
             return
 
@@ -6629,7 +6670,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
                             "assessmentName": raw_sh.get("assessmentName") or "",
                             "maxScore": raw_sh.get("maxScore") or 10,
                             "records": raw_sh.get("rows") or raw_sh.get("records") or [],
-                            "rejectDuplicates": True,
+                            "rejectDuplicates": not bool(body.get("ignoreIssues")),
+                        "allowOverMax": bool(body.get("allowOverMax") or body.get("ignoreIssues")),
                             "updatedAt": now,
                         }, now)
                     except ValueError as ve:
@@ -6770,7 +6812,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         "assessmentName": assessment_name,
                         "maxScore": max_score_val,
                         "records": raw_rows,
-                        "rejectDuplicates": True,
+                        "rejectDuplicates": not bool(body.get("ignoreIssues")),
+                        "allowOverMax": bool(body.get("allowOverMax") or body.get("ignoreIssues")),
                         "updatedAt": now,
                     }, now)
                 except ValueError as ve:
@@ -6814,6 +6857,62 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not adm_ok:
                 self._send_json(adm_err, adm_status)
                 return
+            if p == "/api/admin/studio/users/force-update":
+                if is_friend_distribution():
+                    self._send_json({"ok": False, "error": "Admin only"}, 403)
+                    return
+                mode_raw = str(body.get("mode") or "outdated").strip()
+                fu_mode = mode_raw if mode_raw in ("outdated", "all", "uids") else "outdated"
+                raw_uids = body.get("targetUids") if isinstance(body.get("targetUids"), list) else []
+                fu_uids = [str(u or "").strip()[:128] for u in raw_uids if str(u or "").strip()][:200]
+                latest_b = str(firebase_hosting_deploy.LOCAL_VERSION_INFO.get("build") or "").strip()
+                target_b = str(body.get("targetBuild") or latest_b or "").strip()[:40]
+                now_fu = iso_now()
+                fu_policy = {
+                    "targetBuild": target_b,
+                    "token": f"fu_{int(time.time() * 1000)}",
+                    "mode": fu_mode,
+                    "targetUids": fu_uids,
+                    "issuedAt": now_fu,
+                    "reason": str(body.get("reason") or "").strip()[:160],
+                }
+                with DB_LOCK:
+                    DB.setdefault("settings", {})["forceUpdate"] = fu_policy
+                    DB["settings"]["updatedAt"] = now_fu
+                    cat_obj = DB.setdefault("catalog", catalog_engine.default_catalog())
+                    cat_obj["updatedAt"] = now_fu
+                    db_push_snap = {
+                        "settings": dict(DB.get("settings") or {}),
+                        "catalog": dict(cat_obj),
+                    }
+                    save_db(DB, trigger_cloud=False)
+                push_res = firebase_sync.push_public_catalog(db_push_snap)
+                if not push_res.get("ok"):
+                    self._send_json({"ok": False, "error": push_res.get("error") or "Failed to push force update to Firestore"}, 502)
+                    return
+                web_deploy_triggered = False
+                needs_web_deploy = False
+                try:
+                    chk_web = refresh_web_version_check()
+                    if chk_web.get("status") == "outdated":
+                        cached_ht = get_cached_hosting_token() if "get_cached_hosting_token" in globals() else ""
+                        if cached_ht:
+                            threading.Thread(target=lambda: run_web_deploy(cached_ht, auto=True), daemon=True).start()
+                            web_deploy_triggered = True
+                        else:
+                            needs_web_deploy = True
+                except Exception:
+                    pass
+                self._send_json({
+                    "ok": True,
+                    "forceUpdate": fu_policy,
+                    "pushedToCloud": True,
+                    "webDeployTriggered": web_deploy_triggered,
+                    "needsWebDeploy": needs_web_deploy,
+                    "catalogVersion": int(push_res.get("version") or 1),
+                })
+                return
+
             if p == "/api/admin/studio/grade-claim/reset":
                 if is_friend_distribution():
                     self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
@@ -7018,6 +7117,78 @@ if (!cfg.apiKey || !cfg.projectId) {{
             })
             return
 
+        if p == "/api/sync/ai-verify":
+            with DB_LOCK:
+                s_ai = dict(DB.get("settings") or {})
+                courses_snap = list(DB.get("courses") or []) or list((DB.get("catalog") or {}).get("courses") or [])
+                enabled_ai = s_ai.get("extensionAiEnabled", True) is not False
+                saved_prompt = str(s_ai.get("extensionAiPrompt") or "").strip()
+            req_body = dict(body) if isinstance(body, dict) else {}
+            if isinstance(req_body.get("payload"), dict) and "items" not in req_body:
+                merged_payload = dict(req_body["payload"])
+                for k_ov in ("customPrompt", "enabled"):
+                    if k_ov in req_body:
+                        merged_payload[k_ov] = req_body[k_ov]
+                if "source" in req_body and "sourceType" not in merged_payload:
+                    merged_payload["sourceType"] = req_body["source"]
+                req_body = merged_payload
+            if not req_body.get("customPrompt") and saved_prompt:
+                req_body["customPrompt"] = saved_prompt
+            if not enabled_ai and "enabled" not in req_body and not bool(body.get("forceRun")):
+                req_body["enabled"] = False
+            if masar_ai_guardian is None:
+                raw_items = [x for x in (req_body.get("items") or []) if isinstance(x, dict)]
+                raw_files = [x for x in (req_body.get("sharedFiles") or []) if isinstance(x, dict)]
+                self._send_json({
+                    "ok": True,
+                    "aiStatus": "skipped",
+                    "skipped": True,
+                    "skipReason": "guardian_module_missing",
+                    "items": raw_items,
+                    "sharedFiles": raw_files,
+                    "downloadActions": [],
+                    "issues": [],
+                    "stats": {
+                        "inputItems": len(raw_items),
+                        "keptItems": len(raw_items),
+                        "removedNoise": 0,
+                        "fixedItems": 0,
+                        "privacyBypassed": 0,
+                        "recommendedDownloads": 0,
+                    },
+                }, 200)
+                return
+            res_ai = masar_ai_guardian.verify_scraped_batch(req_body, courses_snap, s_ai)
+            self._send_json(res_ai, 200)
+            return
+
+        if p == "/api/sync/ai-diagnose-download":
+            with DB_LOCK:
+                s_ai = dict(DB.get("settings") or {})
+            if masar_ai_guardian is None:
+                self._send_json({"ok": True, "aiStatus": "skipped", "skipped": True, "skipReason": "guardian_module_missing", "canAutoFix": False, "strategy": "none", "cause": "AI guardian module missing"}, 200)
+                return
+            res_diag = masar_ai_guardian.diagnose_download_failure(body if isinstance(body, dict) else {}, s_ai)
+            self._send_json(res_diag, 200)
+            return
+
+        if p == "/api/sync/ai-report":
+            with DB_LOCK:
+                s_ai = dict(DB.get("settings") or {})
+            rep_in = body.get("report") if isinstance(body.get("report"), dict) else (body if isinstance(body, dict) else {})
+            if masar_ai_guardian is not None:
+                built = masar_ai_guardian.build_final_report(rep_in, s_ai)
+                rep_clean = built.get("report") or {}
+            else:
+                rep_clean = rep_in
+                built = {"ok": True, "report": rep_clean}
+            with DB_LOCK:
+                DB.setdefault("settings", {})["extensionAiLastReport"] = rep_clean
+                DB["settings"]["updatedAt"] = iso_now()
+                save_db(DB, trigger_cloud=False)
+            self._send_json(built, 200)
+            return
+
         if p == "/api/catalog/onedrive/config":
             client_ip = str(self.client_address[0] if self.client_address else "local")
             with DB_LOCK:
@@ -7032,9 +7203,11 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not res["ok"]:
                 self._send_json({"ok": False, "error": res["error"] or "تعذر تفعيل مراقبة المجلد", "status": res["status"]}, 400)
                 return
+            auto_grades = body.get("autoGrades", True) is not False
             with DB_LOCK:
                 DB["settings"]["oneDriveWatchPath"] = folder_path
                 DB["settings"]["oneDriveAutoSync"] = enabled
+                DB["settings"]["oneDriveAutoGrades"] = auto_grades
                 DB["settings"]["updatedAt"] = iso_now()
                 cat_ver = int((DB.get("catalog") or {}).get("version") or 1)
                 save_db(DB)
@@ -7049,7 +7222,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
             if not adm_ok:
                 self._send_json(adm_err, adm_status)
                 return
-            res = ONEDRIVE_WATCHER.scan_now()
+            req_folder = str(body.get("folderPath") or "").strip()[:500]
+            res = ONEDRIVE_WATCHER.scan_now(req_folder) if req_folder else ONEDRIVE_WATCHER.scan_now()
             if not res["ok"]:
                 self._send_json({"ok": False, "error": res["error"] or "تعذر فحص مجلد OneDrive", "status": res["status"]}, 400)
                 return
@@ -9113,21 +9287,54 @@ if (!cfg.apiKey || !cfg.projectId) {{
         self._send_json({"error": "Not found"}, 404)
 
 
-MAX_ONEDRIVE_FILE_BYTES = 25 * 1024 * 1024
-MAX_ONEDRIVE_SCAN_BYTES = 150 * 1024 * 1024
+MAX_ONEDRIVE_FILE_BYTES = 40 * 1024 * 1024
+MAX_ONEDRIVE_SCAN_BYTES = 300 * 1024 * 1024
 
 
 def _import_onedrive_courses_into_catalog(mapped_courses: list, seen_fingerprints: dict, real_root: str = "") -> dict:
-    """Imports discovered OneDrive local files into DB['catalog'] with SHA-256 deduplication and strict bounds."""
+    """MASAR_ONEDRIVE_MATCH_V3: Matches university OneDrive/SharePoint folders to existing Masar courses, pulls PDFs/docs, isolates grade sheets, and merges into enrolled workspace."""
     global SYNC_VERSION
     to_import = []
+    grade_candidates = []
+    course_mappings = []
     pdfs_added = 0
+    grades_added = 0
+    courses_matched = 0
+    courses_created = 0
     total_ingested_bytes = 0
+    with DB_LOCK:
+        auto_grades_on = DB.get("settings", {}).get("oneDriveAutoGrades", True) is not False
+        cat_courses_snap = list((DB.get("catalog") or {}).get("courses") or [])
+        local_courses_snap = list(DB.get("courses") or [])
+
+    matcher = getattr(onedrive_watcher, "match_onedrive_course_to_existing", None)
     for c in (mapped_courses or []):
+        raw_cname = str(c.get("name") or "OneDrive Materials")[:120]
+        raw_folder = str(c.get("rawFolder") or raw_cname)[:160]
+        matched_cat = matcher(raw_cname, cat_courses_snap) if callable(matcher) else None
+        matched_loc = (matcher(raw_cname, local_courses_snap) if callable(matcher) else None) if not matched_cat else None
+        resolved_obj = matched_cat or matched_loc
+        resolved_name = str(resolved_obj.get("name") or raw_cname)[:120] if isinstance(resolved_obj, dict) else raw_cname
+        resolved_id = str(resolved_obj.get("id") or "") if isinstance(resolved_obj, dict) else ""
+        is_existing = isinstance(resolved_obj, dict)
+        c_files = list(c.get("files") or [])
+        if is_existing:
+            courses_matched += 1
+        elif c_files:
+            courses_created += 1
+
+        pdfs_in_course = 0
+        grades_in_course = 0
         lectures = []
-        for f in (c.get("files") or []):
+        for f in c_files:
+            f_kind = str(f.get("fileKind") or "lecture")
+            f_mime = str(f.get("mimeType") or "application/octet-stream")
+            if f_mime == "application/pdf" and f_kind != "grade":
+                pdfs_in_course += 1
+            if f_kind == "grade":
+                grades_in_course += 1
             if total_ingested_bytes >= MAX_ONEDRIVE_SCAN_BYTES:
-                break
+                continue
             rel_key = str(f.get("relativePath") or "").lower()
             fp = f"{f.get('sizeBytes', 0)}:{f.get('mtimeMs', 0)}"
             if rel_key and seen_fingerprints.get(rel_key) == fp:
@@ -9136,7 +9343,7 @@ def _import_onedrive_courses_into_catalog(mapped_courses: list, seen_fingerprint
             saved_url = ""
             saved_name = str(f.get("fileName") or "file.pdf")[:160]
             saved_size = int(f.get("sizeBytes") or 0)
-            saved_mime = str(f.get("mimeType") or "application/octet-stream")
+            saved_mime = f_mime
             if not abs_p:
                 continue
             try:
@@ -9150,6 +9357,12 @@ def _import_onedrive_courses_into_catalog(mapped_courses: list, seen_fingerprint
                 if not raw or len(raw) > MAX_ONEDRIVE_FILE_BYTES:
                     continue
                 if total_ingested_bytes + len(raw) > MAX_ONEDRIVE_SCAN_BYTES:
+                    continue
+                if f_kind == "grade":
+                    if rel_key:
+                        seen_fingerprints[rel_key] = fp
+                    if auto_grades_on:
+                        grade_candidates.append((resolved_name, saved_name, raw))
                     continue
                 b64 = base64.b64encode(raw).decode("ascii")
                 ok_f, info_f = _save_uploaded_base64_file(saved_name, b64, save_now=False)
@@ -9170,29 +9383,92 @@ def _import_onedrive_courses_into_catalog(mapped_courses: list, seen_fingerprint
             lectures.append({
                 "title": str(f.get("lectureTitle") or saved_name)[:200],
                 "folder": str(f.get("folder") or "General")[:120],
-                "notes": f"مزامنة تلقائية من OneDrive ({f.get('folder') or 'General'})",
+                "notes": f"OneDrive Sync ({f.get('folder') or 'General'})",
                 "files": [{"name": saved_name, "url": saved_url, "sizeBytes": saved_size, "mimeType": saved_mime}],
             })
+        course_mappings.append({
+            "folderName": raw_folder,
+            "normalizedName": raw_cname,
+            "matchedCourseName": resolved_name,
+            "matchedCourseId": resolved_id,
+            "isExisting": is_existing,
+            "filesCount": len(c_files),
+            "pdfsCount": pdfs_in_course,
+            "gradesCount": grades_in_course,
+        })
         if lectures:
             to_import.append({
-                "name": str(c.get("name") or "OneDrive Materials")[:120],
-                "teamsChannel": str(c.get("teamsChannel") or c.get("name") or "")[:120],
+                "name": resolved_name,
+                "teamsChannel": str(c.get("teamsChannel") or raw_folder)[:120],
                 "lectures": lectures,
             })
 
+    parsed_grade_sheets = []
+    for g_cname, g_fname, g_raw in grade_candidates:
+        try:
+            def_assess = os.path.splitext(g_fname)[0][:120]
+            parsed_res = grades_engine.parse_grade_file(g_raw, g_fname, def_assess, 10)
+            for sh in (parsed_res.get("sheets") or []):
+                if sh.get("rows"):
+                    parsed_grade_sheets.append((g_cname, sh))
+        except Exception as gexc:
+            LOGGER.warning("OneDrive auto-grade parse skipped for %s: %s", g_fname, gexc)
+
     with DB_LOCK:
         cat = DB.setdefault("catalog", catalog_engine.default_catalog())
-        if not to_import:
-            return {"lecturesAdded": 0, "pdfsAdded": 0, "catalogVersion": int(cat.get("version") or 1)}
-        stats = catalog_engine.import_extension_courses_to_catalog(cat, to_import, default_published=True)
-        SYNC_VERSION += 1
-        save_db(DB)
+        lec_added = 0
+        if to_import:
+            stats = catalog_engine.import_extension_courses_to_catalog(cat, to_import, default_published=True)
+            lec_added = int(stats.get("lecturesAdded") or 0)
+            try:
+                _merge_enrolled_catalog_if_needed(DB)
+            except Exception:
+                pass
+        if parsed_grade_sheets:
+            now_g = iso_now()
+            db_sheets = DB.setdefault("gradeSheets", [])
+            for g_cname, raw_sh in parsed_grade_sheets:
+                matched_c = matcher(g_cname, list(cat.get("courses") or [])) if callable(matcher) else None
+                cid = str(matched_c.get("id") or "") if isinstance(matched_c, dict) else ""
+                ccode = str(matched_c.get("code") or "") if isinstance(matched_c, dict) else ""
+                try:
+                    norm_sh = grades_engine.normalize_grade_sheet({
+                        "courseId": cid,
+                        "courseName": g_cname,
+                        "courseCode": ccode,
+                        "assessmentName": raw_sh.get("assessmentName") or "Grades",
+                        "maxScore": raw_sh.get("maxScore") or 10,
+                        "records": raw_sh.get("rows") or [],
+                        "rejectDuplicates": False,
+                        "allowOverMax": True,
+                        "updatedAt": now_g,
+                    }, now_g)
+                except Exception:
+                    norm_sh = None
+                if not norm_sh or not norm_sh.get("records"):
+                    continue
+                existing = next((s for s in db_sheets if str(s.get("courseName") or "").strip().lower() == g_cname.strip().lower() and str(s.get("assessmentName") or "").strip().lower() == norm_sh["assessmentName"].lower()), None)
+                if existing is not None:
+                    merged_r = dict(existing.get("records") or {})
+                    merged_r.update(norm_sh["records"])
+                    existing["records"] = merged_r
+                    existing["maxScore"] = norm_sh["maxScore"]
+                    existing["updatedAt"] = now_g
+                else:
+                    db_sheets.append(norm_sh)
+                grades_added += 1
+        if to_import or grades_added:
+            SYNC_VERSION += 1
+            save_db(DB)
         return {
-            "lecturesAdded": int(stats.get("lecturesAdded") or 0),
+            "lecturesAdded": lec_added,
             "pdfsAdded": pdfs_added,
+            "gradesAdded": grades_added,
+            "coursesMatched": courses_matched,
+            "coursesCreated": courses_created,
+            "courseMappings": course_mappings,
             "catalogVersion": int(cat.get("version") or 1),
         }
-
 
 ONEDRIVE_WATCHER = onedrive_watcher.OneDriveAutoWatcher(
     _import_onedrive_courses_into_catalog,

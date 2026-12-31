@@ -546,6 +546,7 @@
     if (!isMobileApp()) return { ok: true, added: 0, removedCourses: 0, removedItems: 0 };
     const explicitEdit = Boolean(opts && opts.explicitEdit);
     const allowRemovals = Boolean(explicitEdit || (opts && opts.reconcileRemovals));
+    const overwriteExamDetails = Boolean(opts && opts.overwriteExamDetails);
     try {
       let raw = null;
       try { raw = JSON.parse(localStorage.getItem(LS_MOBILE_STATE) || 'null'); } catch { raw = null; }
@@ -949,8 +950,42 @@
           }
         }
 
+        const _normTitle = (s) => String(s || '')
+          .normalize('NFKC')
+          .replace(/\.(?:pdf|pptx?|docx?|xlsx?|csv|zip|rar|txt)$/i, '')
+          .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+          .replace(/[أإآ]/g, 'ا')
+          .replace(/ة/g, 'ه')
+          .replace(/ى/g, 'ي')
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}]+/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const _isNoisy = (s) => {
+          const rawS = String(s || '').trim();
+          if (!rawS || /^https?:\/\/\S+$/i.test(rawS)) return true;
+          if (/^(?:~\$|\.~lock|thumbs\.db|desktop\.ini|\.ds_store)/i.test(rawS)) return true;
+          const n = _normTitle(rawS);
+          if (!n || n.length < 3 || /^\d+$/.test(n)) return true;
+          return /^(?:general|files|class materials|recordings|new folder|new document|ok|okay|k|thx|thanks|thank you|ty|done|yes|no|hi|hello|hey|good morning|good evening|loading\.{0,3}|untitled|null|undefined|error|test|testing|n\/a|تمام|تم|شكرا|شكراً|العفو|حاضر|ماشي|طيب|اوك|أوك|اوكي|أوكي|اه|أه|ايوه|أيوه|نعم|لا|صباح الخير|مساء الخير|السلام عليكم|وعليكم السلام|يا شباب|يا جماعة|يا جماعه|يا دكتور|ممكن|بالتوفيق)$/i.test(rawS) ||
+            /^(?:general|files|class materials|recordings|ok|okay|thx|thanks|done|loading|untitled|null|undefined|error|test|testing|تمام|تم|شكرا|حاضر|ماشي|طيب|اوك|اوكي|نعم|صباح الخير|مساء الخير|السلام عليكم|يا شباب|يا جماعه|يا دكتور)$/i.test(n);
+        };
+        const _semKey = (cid, type, title, dueAt) => {
+          const k = type === 'material' ? 'material' : 'sched';
+          const d = k === 'material' ? '' : String(dueAt || '').trim().slice(0, 10);
+          return `${cid}|${k}|${_normTitle(title)}|${d}`;
+        };
+
         for (const item of cat.schedule || []) {
-          const ex = raw.tasks.find((t) => t.catalogItemId === item.id);
+          if (_isNoisy(item.title)) continue;
+          const itemKey = _semKey(crs.id, item.type || 'assignment', item.title, item.dueAt || '');
+          const ex = raw.tasks.find(
+            (t) =>
+              t.catalogItemId === item.id ||
+              (t.courseId === crs.id && t.type !== 'material' && _semKey(t.courseId, t.type, t.title, t.dueAt) === itemKey)
+          );
+          const dueMs = item.dueAt ? Date.parse(item.dueAt) : NaN;
+          const isPast = Number.isFinite(dueMs) && dueMs < Date.now();
           if (ex) {
             const hadDeleted = Boolean(ex.id && raw.deletedIds[ex.id]);
             if (ex.id && raw.deletedIds[ex.id]) delete raw.deletedIds[ex.id];
@@ -961,13 +996,26 @@
               title: ex.title,
               dueAt: ex.dueAt,
               location: ex.location,
+              notes: ex.notes,
+              seatNumber: ex.seatNumber,
+              status: ex.status,
             });
             ex.courseId = crs.id;
             ex.catalogCourseId = cat.id;
             if (item.type) ex.type = item.type;
             ex.title = item.title;
             if (item.dueAt) ex.dueAt = item.dueAt;
-            if (item.location) ex.location = item.location;
+            if (overwriteExamDetails && (item.type === 'exam' || ex.type === 'exam')) {
+              ex.location = item.location || '';
+              ex.notes = item.notes || '';
+              ex.seatNumber = '';
+            } else if (item.location) {
+              ex.location = item.location;
+            }
+            if (explicitEdit && isPast && ex.status !== 'done' && !ex.reviewed) {
+              ex.status = 'done';
+              ex.completedAt = now;
+            }
             const nextSnap = JSON.stringify({
               courseId: ex.courseId,
               catalogCourseId: ex.catalogCourseId,
@@ -975,14 +1023,15 @@
               title: ex.title,
               dueAt: ex.dueAt,
               location: ex.location,
+              notes: ex.notes,
+              seatNumber: ex.seatNumber,
+              status: ex.status,
             });
             if (hadDeleted || nextSnap !== prevSnap) {
               ex.updatedAt = now;
               anyChanged = true;
             }
           } else {
-            const dueMs = item.dueAt ? Date.parse(item.dueAt) : NaN;
-            if (Number.isFinite(dueMs) && dueMs < Date.now()) continue;
             const newTid = `tsk_cat_${item.id}`;
             delete raw.deletedIds[newTid];
             raw.tasks.push({
@@ -992,7 +1041,7 @@
               title: item.title,
               author: cat.instructor || 'كتالوج مسار',
               type: item.type || 'assignment',
-              status: 'todo',
+              status: isPast ? 'done' : 'todo',
               priority: item.priority || 'medium',
               dueAt: item.dueAt || '',
               location: item.location || '',
@@ -1013,7 +1062,7 @@
               estimatedMinutes: item.type === 'exam' ? 240 : 120,
               snoozedUntil: '',
               sentReminderKeys: [],
-              completedAt: '',
+              completedAt: isPast ? now : '',
               createdAt: now,
               updatedAt: now,
             });
@@ -1021,26 +1070,43 @@
           }
         }
       }
-      // Deduplicate tasks sharing the same catalogItemId (prefer non-tsk_cat_ canonical ID)
+      // Deduplicate tasks sharing catalogItemId or identical semantic key (prefer done/reviewed/canonical)
       {
         const byCatItem = new Map();
+        const bySem = new Map();
         const dedupedTasks = [];
+        const _normT = (s) => String(s || '')
+          .normalize('NFKC')
+          .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+          .replace(/[أإآ]/g, 'ا')
+          .replace(/ة/g, 'ه')
+          .replace(/ى/g, 'ي')
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}]+/gu, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const taskRank = (t) =>
+          (t.status === 'done' ? 4 : 0) +
+          (t.reviewed ? 4 : 0) +
+          (Array.isArray(t.attachments) && t.attachments.length ? 2 : 0) +
+          (!String(t.id || '').startsWith('tsk_cat_') ? 1 : 0);
         for (const t of raw.tasks) {
           if (!t || typeof t !== 'object') continue;
           const ciKey = String(t.catalogItemId || '').trim();
-          if (!ciKey) { dedupedTasks.push(t); continue; }
-          if (!byCatItem.has(ciKey)) {
-            byCatItem.set(ciKey, t);
+          const hasCat = Boolean(ciKey || t.catalogCourseId);
+          const semK = hasCat
+            ? `${t.courseId || ''}|${t.type === 'material' ? 'm' : 's'}|${_normT(t.title)}|${t.type === 'material' ? '' : String(t.dueAt || '').slice(0, 10)}`
+            : '';
+          const prev = (ciKey && byCatItem.get(ciKey)) || (semK && bySem.get(semK));
+          if (!prev) {
+            if (ciKey) byCatItem.set(ciKey, t);
+            if (semK) bySem.set(semK, t);
             dedupedTasks.push(t);
-          } else {
-            const ex = byCatItem.get(ciKey);
-            const exSyn = String(ex.id || '').startsWith('tsk_cat_');
-            const curSyn = String(t.id || '').startsWith('tsk_cat_');
-            if (exSyn && !curSyn) {
-              const idx = dedupedTasks.indexOf(ex);
-              if (idx >= 0) dedupedTasks[idx] = t;
-              byCatItem.set(ciKey, t);
-            }
+          } else if (taskRank(t) > taskRank(prev)) {
+            const idx = dedupedTasks.indexOf(prev);
+            if (idx >= 0) dedupedTasks[idx] = t;
+            if (ciKey) byCatItem.set(ciKey, t);
+            if (semK) bySem.set(semK, t);
           }
         }
         if (dedupedTasks.length !== raw.tasks.length) {
@@ -2930,7 +2996,10 @@
       const courses = (raw.catalog && Array.isArray(raw.catalog.courses)) ? raw.catalog.courses : (state.catalog.courses || []);
       const enrolled = Array.isArray(raw.enrolledCourseIds) ? raw.enrolledCourseIds : Array.from(state.enrolledIds);
       if (!courses.length || !enrolled.length) return { added: 0, removedCourses: 0, removedItems: 0 };
-      const res = mergeCatalogIntoMobileLocalStorage(courses, enrolled, { reconcileRemovals: Boolean(opts && opts.reconcileRemovals) });
+      const res = mergeCatalogIntoMobileLocalStorage(courses, enrolled, {
+        reconcileRemovals: Boolean(opts && opts.reconcileRemovals),
+        overwriteExamDetails: Boolean(opts && opts.overwriteExamDetails),
+      });
       state.catalog = {
         version: Number(raw.catalog?.version || state.catalog.version || 1),
         updatedAt: raw.catalog?.updatedAt || state.catalog.updatedAt || '',

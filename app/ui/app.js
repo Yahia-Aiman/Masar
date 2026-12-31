@@ -491,6 +491,74 @@ let seen = '';
 let showAllLate = false;
 let focusSession = null; // { id, total, left, end }
 let timerPresetMins = 25;
+let focusMode = 'timer'; // 'timer' | 'stopwatch'
+try {
+  if (localStorage.getItem('msr.desktop.focusMode') === 'stopwatch') focusMode = 'stopwatch';
+} catch {}
+let stopwatchSession = { startedAt: null, elapsedMs: 0, taskId: '', courseId: '' };
+try {
+  const rawSw = JSON.parse(localStorage.getItem('msr.desktop.stopwatch') || 'null');
+  if (rawSw && typeof rawSw === 'object') {
+    stopwatchSession = {
+      startedAt: typeof rawSw.startedAt === 'number' && rawSw.startedAt > 0 ? rawSw.startedAt : null,
+      elapsedMs: Math.max(0, Number(rawSw.elapsedMs) || 0),
+      taskId: String(rawSw.taskId || ''),
+      courseId: String(rawSw.courseId || '')
+    };
+  }
+} catch {}
+let studySessionsLog = [];
+try {
+  const rawLog = JSON.parse(localStorage.getItem('msr.studySessions') || '[]');
+  if (Array.isArray(rawLog)) studySessionsLog = rawLog.slice(-200);
+} catch {}
+function saveStopwatchState() {
+  try { localStorage.setItem('msr.desktop.stopwatch', JSON.stringify(stopwatchSession)); } catch {}
+}
+function stopwatchElapsedSec() {
+  const base = Math.max(0, Number(stopwatchSession?.elapsedMs) || 0);
+  const live = stopwatchSession?.startedAt ? Math.max(0, Date.now() - stopwatchSession.startedAt) : 0;
+  return Math.floor((base + live) / 1000);
+}
+function formatStopwatchClock(totalSec) {
+  const s = Math.max(0, Math.floor(Number(totalSec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return pad(h) + ':' + pad(m) + ':' + pad(sec);
+}
+function formatStudyDurationArabic(totalSec) {
+  const s = Math.max(0, Math.floor(Number(totalSec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return h + ' س ' + (m ? (m + ' د') : '');
+  if (m > 0) return m + ' د' + (sec && m < 10 ? (' ' + sec + ' ث') : '');
+  return sec + ' ث';
+}
+function logCompletedStudySession(mode, durationSec, meta = {}) {
+  const sec = Math.max(1, Math.floor(Number(durationSec) || 0));
+  const entry = {
+    id: 'ss_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+    mode: mode === 'stopwatch' ? 'stopwatch' : 'timer',
+    durationSec: sec,
+    day: today(),
+    endedAt: new Date().toISOString(),
+    taskId: String(meta.taskId || studyState.taskId || ''),
+    courseId: String(meta.courseId || studyState.courseId || ''),
+    title: String(meta.title || '')
+  };
+  studySessionsLog.push(entry);
+  if (studySessionsLog.length > 200) studySessionsLog = studySessionsLog.slice(-200);
+  try { localStorage.setItem('msr.studySessions', JSON.stringify(studySessionsLog)); } catch {}
+  return entry;
+}
+function getTodayStudySummary() {
+  const d = today();
+  const list = studySessionsLog.filter((x) => x && x.day === d && Number(x.durationSec) > 0);
+  const totalSec = list.reduce((acc, x) => acc + Number(x.durationSec || 0), 0);
+  return { count: list.length, totalSec };
+}
 function parseTs(v) {
   if (!v) return 0;
   const t = Date.parse(v);
@@ -746,17 +814,27 @@ function nav() {
   ];
   const leftSec = focusSession ? remaining() : timerPresetMins * 60;
   const timerActive = Boolean(focusSession && (focusSession.end || leftSec !== focusSession.total));
+  const swSec = stopwatchElapsedSec();
+  const swActive = Boolean(stopwatchSession.startedAt || swSec > 0);
   const actErr = Boolean(activityState && activityState.kind === 'error' && activityState.error);
-  const showIsland = timerActive || actErr;
+  const showIsland = timerActive || swActive || actErr;
   let islandInner = '';
   let islandCls = 'island';
   if (actErr) {
     islandCls += ' is-error';
     islandInner = icon('alert', '', 15) + '<span>' + esc(activityState.label || 'خطأ مزامنة') + '</span>';
+  } else if (focusMode === 'stopwatch' && swActive) {
+    islandInner = (stopwatchSession.startedAt
+      ? '<span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>'
+      : icon('pause', '', 14)) + '<bdi class="clock-sw" dir="ltr">' + formatStopwatchClock(swSec) + '</bdi>';
   } else if (timerActive) {
     islandInner = (focusSession?.end
       ? '<span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>'
       : icon('pause', '', 14)) + '<bdi class="clock">' + fmt(leftSec) + '</bdi>';
+  } else if (swActive) {
+    islandInner = (stopwatchSession.startedAt
+      ? '<span class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>'
+      : icon('pause', '', 14)) + '<bdi class="clock-sw" dir="ltr">' + formatStopwatchClock(swSec) + '</bdi>';
   }
 
   const rawDisplay = String(dbState.settings?.displayName || '').trim();
@@ -903,6 +981,36 @@ function saveUiPrefs(patch) {
 
 function focusTimerCardHTML() {
   const C = window.MasarUiCore;
+  const isSw = focusMode === 'stopwatch';
+  const todayStats = getTodayStudySummary();
+  const modeSwitch = '<div class="seg focus-mode-seg" role="tablist" aria-label="وضع التركيز">' +
+    '<button type="button" role="tab" aria-selected="' + (!isSw) + '" class="' + (!isSw ? 'on' : '') + '" data-act="setFocusMode" data-v="timer">مؤقت</button>' +
+    '<button type="button" role="tab" aria-selected="' + isSw + '" class="' + (isSw ? 'on' : '') + '" data-act="setFocusMode" data-v="stopwatch">ساعة إيقاف</button>' +
+    '</div>';
+  const statsFooter = todayStats.count > 0
+    ? '<div class="focus-today-meta"><span>جلسات اليوم: <bdi>' + formatStudyDurationArabic(todayStats.totalSec) + '</bdi></span><span class="te-meta-sep" aria-hidden="true">·</span><span>' + todayStats.count + (todayStats.count === 1 ? ' جلسة' : ' جلسات') + '</span></div>'
+    : '';
+
+  if (isSw) {
+    const elapsedSec = stopwatchElapsedSec();
+    const running = Boolean(stopwatchSession.startedAt);
+    const paused = !running && elapsedSec > 0;
+    const cycleSec = elapsedSec === 0 ? 0 : ((elapsedSec % 60) || 60);
+    const statusLbl = running ? 'جلسة مفتوحة جارية' : paused ? 'متوقفة مؤقتًا' : 'تركيز مفتوح بدون حد';
+    const btnLbl = running ? 'إيقاف مؤقت' : paused ? 'استكمال' : 'ابدأ';
+    return '<section class="panel focus focus-is-sw">' +
+      '<div class="space"><h2 class="row tight"><span class="accent">' + icon('clock', '', 21) + '</span> ساعة الإيقاف</h2>' +
+      '<span class="focus-mode-hint">تعدّ تصاعديًا</span></div>' +
+      modeSwitch +
+      '<div class="dial"><svg viewBox="0 0 240 120" class="ticks ticks-sw" data-mode="stopwatch">' + C.renderDialTicksSvg(cycleSec, 60) + '</svg>' +
+      '<div class="dialtext"><bdi class="digits clock-sw is-sw" dir="ltr">' + formatStopwatchClock(elapsedSec) + '</bdi><small>' + statusLbl + '</small></div></div>' +
+      '<div class="row focus-acts">' +
+      '<button type="button" class="soft" data-act="toggleStopwatch">' + icon(running ? 'pause' : 'play', '', 16) + btnLbl + '</button>' +
+      ((running || elapsedSec > 0) ? '<button type="button" class="outline focus-finish-btn" data-act="finishStopwatch" title="إنهاء الجلسة وحفظ الوقت في الإحصائيات">' + icon('check', '', 16) + 'حفظ</button>' : '') +
+      ((running || elapsedSec > 0) ? '<button type="button" class="ico" data-act="resetStopwatch" aria-label="إعادة ضبط" title="إعادة ضبط">' + icon('reset', '', 18) + '</button>' : '') +
+      '</div>' + statsFooter + '</section>';
+  }
+
   const totalSec = focusSession ? Math.max(1, Number(focusSession.total) || timerPresetMins * 60) : timerPresetMins * 60;
   const remSec = focusSession ? remaining() : totalSec;
   const running = Boolean(focusSession && focusSession.end && remSec > 0);
@@ -913,12 +1021,13 @@ function focusTimerCardHTML() {
   return '<section class="panel focus">' +
     '<div class="space"><h2 class="row tight"><span class="accent">' + icon('timer', '', 21) + '</span> مؤقت التركيز</h2>' +
     '<button type="button" class="ico" data-act="timerOptions" aria-label="إعدادات المؤقت" title="إعدادات المؤقت">' + icon('more', '', 20) + '</button></div>' +
+    modeSwitch +
     '<div class="dial"><svg viewBox="0 0 240 120" class="ticks" data-total="' + totalSec + '">' + C.renderDialTicksSvg(remSec, totalSec) + '</svg>' +
-    '<div class="dialtext"><bdi class="digits clock">' + C.formatTimerClock(remSec) + '</bdi><small>' + statusLbl + '</small></div></div>' +
-    '<div class="row">' +
+    '<div class="dialtext"><bdi class="digits clock" dir="ltr">' + C.formatTimerClock(remSec) + '</bdi><small>' + statusLbl + '</small></div></div>' +
+    '<div class="row focus-acts">' +
     '<button type="button" class="soft" data-act="toggleFocus">' + icon(running ? 'pause' : 'play', '', 16) + btnLbl + '</button>' +
     (showReset ? '<button type="button" class="ico" data-act="resetFocus" aria-label="إعادة ضبط" title="إعادة ضبط">' + icon('reset', '', 18) + '</button>' : '') +
-    '</div></section>';
+    '</div>' + statsFooter + '</section>';
 }
 
 function examCardHTML(featured) {
@@ -1549,13 +1658,7 @@ function profileMenuDialog() {
     '<button type="button" class="soft" data-act="openCatalogPicker">' + icon('books', '', 18) + 'كتالوج المواد (اختيار موادي ومواعيدي)</button>' +
     (!dbState.system?.isFriendDistribution ? '<button type="button" class="outline" data-act="openAdminStudio">' + icon('gear', '', 18) + 'لوحة الإدارة المتكاملة (Admin Studio)</button>' : '') +
     '<div class="sep"></div>' +
-    '<button type="button" class="outline" data-act="semesters">' + icon('cal', '', 18) + 'تبديل وإدارة الفصول</button>' +
-    '<button type="button" class="outline" data-act="courses">' + icon('books', '', 18) + 'إدارة المواد الدراسية</button>' +
-    '<button type="button" class="outline" data-act="overviewStats">' + icon('chart', '', 18) + 'إحصائيات الفصل</button>' +
-    '<button type="button" class="outline" data-act="cloudSync">' + icon('sync', '', 18) + 'حالة المزامنة السحابية</button>' +
-    '<button type="button" class="outline" data-act="appearance">' + icon('adjust', '', 18) + 'تخصيص الواجهة</button>' +
-    '<button type="button" class="soft" data-act="setting">' + icon('gear', '', 18) + 'كل الإعدادات</button>' +
-    '<a class="link" style="text-align:center;text-decoration:none;margin-top:4px" href="/?legacy=1">فتح الواجهة السابقة مؤقتًا</a>' +
+    '<button type="button" class="outline" data-act="setting">' + icon('gear', '', 18) + 'إعدادات الطالب (المظهر، المواد، والتنبيهات)</button>' +
     '</div>';
   show('profile', display && display !== 'مسار' ? esc(display) : 'حسابي', html, false);
 }
@@ -1580,6 +1683,7 @@ function overviewStatsDialog() {
     const diff = C.calendarDayDiff(dateKey(new Date(ts)), today());
     return diff >= 0 && diff <= 7;
   });
+  const todayStudy = getTodayStudySummary();
   const html = '<div class="stack">' +
     '<div class="stat-grid">' +
     '<div class="stat-box"><small>تقدّم الفصل</small><strong>' + pct + '%</strong><small>' + done.length + ' من ' + all.length + '</small></div>' +
@@ -1587,6 +1691,7 @@ function overviewStatsDialog() {
     '<div class="stat-box"><small>المتأخرة</small><strong>' + overdue.length + '</strong></div>' +
     '<div class="stat-box"><small>خلال 7 أيام</small><strong>' + next7.length + '</strong></div>' +
     '<div class="stat-box"><small>مكتملة آخر 7 أيام</small><strong>' + done7.length + '</strong></div>' +
+    '<div class="stat-box"><small>مذاكرة اليوم</small><strong>' + (todayStudy.totalSec ? formatStudyDurationArabic(todayStudy.totalSec) : '0 د') + '</strong><small>' + todayStudy.count + ' جلسة</small></div>' +
     '</div>' +
     (overdue.length ? '<button type="button" class="primary" data-act="markAllOverdueDone">' + icon('check', '', 17) + 'إكمال كل المتأخرة (' + overdue.length + ')</button>' +
       '<button type="button" class="soft" data-act="allDue" data-v="overdue">عرض المهام المتأخرة (' + overdue.length + ')</button>' : '') +
@@ -1639,8 +1744,15 @@ function refreshFocusClocksInPlace() {
   const remSec = focusSession ? remaining() : totalSec;
   const txt = C.formatTimerClock(remSec);
   $$('.clock').forEach((el) => { el.textContent = txt; });
-  $$('.ticks').forEach((el) => {
+  $$('.ticks:not(.ticks-sw)').forEach((el) => {
     el.innerHTML = C.renderDialTicksSvg(remSec, Number(el.dataset.total) || totalSec);
+  });
+  const swSec = stopwatchElapsedSec();
+  const swTxt = formatStopwatchClock(swSec);
+  const swCycle = swSec === 0 ? 0 : ((swSec % 60) || 60);
+  $$('.clock-sw').forEach((el) => { el.textContent = swTxt; });
+  $$('.ticks-sw').forEach((el) => {
+    el.innerHTML = C.renderDialTicksSvg(swCycle, 60);
   });
 }
 
@@ -2216,53 +2328,57 @@ function materialCardHTML(t, badgeOverride = '') {
   const badge = badgeOverride || materialKindLabel(t);
   const atts = t.attachments || [];
 
-  const filePills = atts.length
+  const fileRows = atts.length
     ? '<div class="mat-files">' + atts.map((a) => {
         const pv = buildAttachmentPreview(a);
         const pvBtn = (isGrade(t) || pv)
-          ? '<button type="button" class="preview-btn" data-act="previewModal" data-v="' + esc(t.id + '|' + a.id) + '">' + icon('eye') + 'معاينة</button>'
+          ? '<button type="button" class="te-ico-btn" data-act="previewModal" data-v="' + esc(t.id + '|' + a.id) + '" aria-label="معاينة" title="معاينة ' + esc(a.name) + '">' + icon('eye', '', 16) + '</button>'
           : '';
         if (a.localFileId) {
           const st = dbState.pdfStats && dbState.pdfStats[a.localFileId];
-          const badgeTxt = st ? ('محمّل محلياً ✓' + (st.pageCount ? (' · ' + st.pageCount + ' صفحة') : '')) : '';
-          return pvBtn + '<button type="button" class="mat-file-pill" data-act="openFile" data-v="' + esc(a.localFileId) + '">' +
-            icon('download') + '<bdi>' + esc(a.name) + '</bdi></button>' +
-            (badgeTxt ? '<span class="pdf-local-badge">' + esc(badgeTxt) + '</span>' : '');
+          const metaSub = 'محفوظ محليًا' + (st?.pageCount ? (' · ' + st.pageCount + ' ص') : '');
+          return '<div class="mat-att-row">' +
+            '<button type="button" class="mat-att-name" data-act="openFile" data-v="' + esc(a.localFileId) + '" title="' + esc(a.name) + '"><bdi dir="auto">' + esc(a.name) + '</bdi><small>' + esc(metaSub) + '</small></button>' +
+            '<div class="mat-att-acts">' + pvBtn +
+            '<button type="button" class="te-ico-btn" data-act="openFile" data-v="' + esc(a.localFileId) + '" aria-label="تحميل" title="تحميل">' + icon('download', '', 16) + '</button>' +
+            '</div></div>';
         }
         const safeOrigUrl = safeHttpUrl(a.originalUrl);
         const href = safeOrigUrl || (t.sourceType === 'teams' ? 'https://teams.microsoft.com' : '');
         const isDirectDl = Boolean(safeOrigUrl && /download\.aspx|sharepoint\.com/i.test(safeOrigUrl));
-        const linkPill = href
-          ? '<a class="mat-file-pill" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer" title="' + (isDirectDl ? 'تحميل مباشر من Teams / SharePoint' : 'فتح في Teams') + '">' +
-            icon(isDirectDl ? 'download' : 'clip') + '<bdi>' + esc(a.name) + '</bdi></a>'
-          : '<span class="mat-file-pill">' + icon('clip') + '<bdi>' + esc(a.name) + '</bdi></span>';
-        return pvBtn + linkPill;
+        const linkAct = href
+          ? '<a class="te-ico-btn" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer" aria-label="فتح الرابط" title="' + (isDirectDl ? 'تحميل من Teams / SharePoint' : 'فتح في Teams') + '">' + icon(isDirectDl ? 'download' : 'external', '', 16) + '</a>'
+          : '';
+        return '<div class="mat-att-row">' +
+          '<span class="mat-att-name" title="' + esc(a.name) + '"><bdi dir="auto">' + esc(a.name) + '</bdi></span>' +
+          '<div class="mat-att-acts">' + pvBtn + linkAct + '</div></div>';
       }).join('') + '</div>'
     : '';
 
   const isMat = isMaterial(t);
   const revDone = Boolean(t.reviewed);
   const revBtn = isMat
-    ? '<button type="button" class="rev-toggle ' + (revDone ? 'done' : '') + '" data-act="toggleReviewed" data-v="' + esc(t.id) + '" title="' + (revDone ? 'تمت المراجعة' : 'تعليم كمُراجَعة') + '">' + icon(revDone ? 'check' : 'eye') + (revDone ? 'تمت' : 'مراجعة') + '</button>'
+    ? '<button type="button" class="te-ico-btn ' + (revDone ? 'is-rev-done' : '') + '" data-act="toggleReviewed" data-v="' + esc(t.id) + '" aria-label="' + (revDone ? 'تمت المراجعة' : 'تعليم كمُراجَعة') + '" title="' + (revDone ? 'تمت المراجعة' : 'تعليم كمُراجَعة') + '">' + icon('check', '', 16) + '</button>'
     : '';
   const srcKey = window.MasarTeamsExplorer ? window.MasarTeamsExplorer.getItemSource(t) : (t.source || t.sourceType || 'manual');
   const srcLabel = window.MasarTeamsExplorer ? window.MasarTeamsExplorer.getSourceLabel(srcKey) : srcKey;
+  const metaParts = [];
+  if (!courseFilter && ci.name) metaParts.push('<bdi>' + esc(ci.name) + '</bdi>');
+  if (badge) metaParts.push(esc(badge));
+  if (srcLabel) metaParts.push(esc(srcLabel));
+  if (folder && folder !== 'General') metaParts.push('مجلد ' + esc(folder));
+  if (sender) metaParts.push('<bdi>' + esc(sender) + '</bdi>');
   return '<article class="mat-card' + (revDone && isMat ? ' is-reviewed' : '') + '" data-id="' + esc(t.id) + '" style="--tint:' + ci.color + '">' +
     tile(cObj) +
     '<div class="mat-body">' +
-    '<div class="mat-head">' +
-    '<button class="open-task" data-act="detail" data-v="' + esc(t.id) + '"><bdi>' + esc(t.title) + '</bdi></button>' +
-    '<button type="button" class="rev-toggle" data-act="openStudy" data-v="' + esc(t.id) + '">' + icon('headphones', '', 14) + 'وضع المذاكرة</button>' +
+    '<div class="mat-head-clean">' +
+    '<button class="open-task mat-title-btn" data-act="detail" data-v="' + esc(t.id) + '" title="' + esc(t.title) + '"><bdi dir="auto">' + esc(t.title) + '</bdi></button>' +
+    '<div class="mat-head-acts">' +
+    '<button type="button" class="te-ico-btn" data-act="openStudy" data-v="' + esc(t.id) + '" aria-label="وضع المذاكرة" title="وضع المذاكرة">' + icon('headphones', '', 16) + '</button>' +
     revBtn +
-    '<span class="mat-source-badge src-' + esc(srcKey) + '">' + esc(srcLabel) + '</span>' +
-    '<span class="mat-badge">' + esc(badge) + '</span>' +
-    (folder && folder !== 'General' ? '<span class="folder-pill">مجلد: ' + esc(folder) + '</span>' : '') +
-    '</div>' +
-    '<div class="metadata">' +
-    (sender ? '<bdi class="subname">' + esc(sender) + '</bdi>' : '') +
-    (!courseFilter ? (sender ? '<i class="sep"></i>' : '') + '<span class="mat-course-tag"><bdi>' + esc(ci.name) + '</bdi></span>' : '') +
-    '</div>' +
-    filePills +
+    '</div></div>' +
+    (metaParts.length ? '<div class="te-meta-row mat-meta-quiet">' + metaParts.join('<span class="te-meta-sep" aria-hidden="true">·</span>') + '</div>' : '') +
+    fileRows +
     '</div></article>';
 }
 
@@ -3438,22 +3554,29 @@ async function runTimer(t) {
 }
 
 function tick() {
-  if (!focusSession) return;
-  const linked = focusSession.id ? byId(focusSession.id) : null;
-  if (focusSession.id && (!linked || isDone(linked))) {
-    void setSession(null);
-    nav();
-    return;
+  const hasSw = Boolean(stopwatchSession && stopwatchSession.startedAt);
+  if (!focusSession && !hasSw) return;
+  if (focusSession) {
+    const linked = focusSession.id ? byId(focusSession.id) : null;
+    if (focusSession.id && (!linked || isDone(linked))) {
+      void setSession(null);
+      nav();
+      if (!hasSw) return;
+    } else {
+      const val = remaining();
+      if (val === 0 && focusSession.end) {
+        const finishedSec = Math.max(60, Number(focusSession.total) || timerPresetMins * 60);
+        logCompletedStudySession('timer', finishedSec, { taskId: focusSession.id || '' });
+        void setSession({ ...focusSession, left: 0, end: null });
+        nav();
+        render();
+        playChime();
+        toast('انتهت جلسة التركيز وتم حفظ ' + formatStudyDurationArabic(finishedSec) + ' — خُد استراحة قصيرة');
+        return;
+      }
+    }
   }
-  const val = remaining();
   refreshFocusClocksInPlace();
-  if (val === 0 && focusSession.end) {
-    void setSession({ ...focusSession, left: 0, end: null });
-    nav();
-    render();
-    playChime();
-    toast('انتهت جلسة التركيز — خُد استراحة قصيرة');
-  }
 }
 
 setInterval(tick, 1000);
@@ -3926,22 +4049,28 @@ function readDraftRulesFromDOM() {
 
 let settingsTab = 'account';
 const SETTINGS_CATEGORIES = [
-  ['account', 'الحساب والمشاركة', 'bolt'],
-  ['sync', 'السحب والربط', 'whatsapp'],
+  ['account', 'حسابي', 'bolt'],
   ['appearance', 'المظهر والمواد', 'courses'],
-  ['alerts', 'التنبيهات والتشغيل', 'bell'],
-  ['data', 'النسخ الاحتياطي والبيانات', 'file'],
-  ['health', 'صحة النظام والتحديثات', 'chart']
+  ['alerts', 'التنبيهات والبيانات', 'bell']
 ];
 
 function settingsDialog(tabOverride) {
-  if (tabOverride && SETTINGS_CATEGORIES.some(([id]) => id === tabOverride)) {
-    settingsTab = tabOverride;
+  if (tabOverride) {
+    const mapped = tabOverride === 'data' ? 'alerts'
+      : (tabOverride === 'sync' || tabOverride === 'health' ? 'account' : tabOverride);
+    if (SETTINGS_CATEGORIES.some(([id]) => id === mapped)) {
+      settingsTab = mapped;
+    }
   }
+  if (!SETTINGS_CATEGORIES.some(([id]) => id === settingsTab)) settingsTab = 'account';
+
   const s = dbState.settings;
   const sys = dbState.system || {};
   const isFriend = Boolean(sys.isFriendDistribution);
   const isLight = s.theme === 'light';
+  const sem = activeSemester();
+  const hasFbCfg = Boolean(s.firebaseConfig?.projectId);
+  const fbEmail = String(s.firebaseEmail || '').trim();
 
   const tabsHtml =
     '<div class="settings-cats" role="tablist" aria-label="أقسام الإعدادات">' +
@@ -3953,89 +4082,72 @@ function settingsDialog(tabOverride) {
 
   let paneHtml = '';
   if (settingsTab === 'account') {
+    const connBadge = s.cloudConnected
+      ? '<span class="settings-badge is-good">متصل ✓' + (fbEmail ? ' · <bdi dir="ltr">' + esc(fbEmail) + '</bdi>' : '') + '</span>'
+      : '<span class="settings-badge">العمل على هذا الجهاز</span>';
+
+    const accountPanel =
+      '<div class="panel secondary">' +
+      '<div class="settings-card-head"><strong>حساب Google والمزامنة</strong>' + connBadge + '</div>' +
+      '<p class="settings-card-desc">' + esc(sem?.name || 'الفصل الدراسي الحالي') + ' — سجّل دخولك لمزامنة جدولك وموادك مع الموبايل واختر موادك من الكتالوج العام.</p>' +
+      '<div class="actions">' +
+      (s.cloudConnected
+        ? btn('cloudSyncNow', 'مزامنة السحابة الآن', 'sync', 'primary') +
+          btn('cloudGoogleLogin', 'تغيير حساب Google', 'bolt', 'control')
+        : btn(hasFbCfg ? 'cloudGoogleLogin' : 'cloudSync', 'تسجيل الدخول بحساب Google', 'bolt', 'primary')) +
+      btn('openCatalogPicker', 'كتالوج المواد (اختيار موادي ومواعيدي)', 'books', 'control') +
+      (isFriend ? btn('cloudSync', 'رابط الموبايل وحالة المزامنة', 'bolt', 'control') : '') +
+      '</div></div>';
+
     const studentProfilePanel =
       '<div class="panel secondary">' +
-      '<div class="between"><strong>بياناتي الجامعية (لعرض الدرجات)</strong><span class="' + (s.studentProfile?.universityId ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.studentProfile?.universityId ? esc(s.studentProfile.universityId) : 'لم يُضبط بعد') + '</span></div>' +
-      '<p class="quiet">' + (s.studentProfile?.universityId ? ('الاسم: ' + esc(s.studentProfile.fullName || '—') + ' · الآي دي: ' + esc(s.studentProfile.universityId)) : 'أدخل اسمك ورقمك الجامعي لتظهر درجاتك الرسمية الخاصة بك فقط.') + '</p>' +
+      '<div class="settings-card-head"><strong>بياناتي الجامعية (لعرض الدرجات)</strong>' +
+      '<span class="settings-badge ' + (s.studentProfile?.universityId ? 'is-good' : '') + '">' + (s.studentProfile?.universityId ? esc(s.studentProfile.universityId) : 'لم يُضبط بعد') + '</span></div>' +
+      '<p class="settings-card-desc">' + (s.studentProfile?.universityId
+        ? ('الاسم: ' + esc(s.studentProfile.fullName || '—') + ' · الرقم الجامعي: <bdi dir="ltr">' + esc(s.studentProfile.universityId) + '</bdi>')
+        : 'أدخل اسمك ورقمك الجامعي لتظهر درجاتك الرسمية الخاصة بك فقط بخصوصية تامة.') + '</p>' +
       '<div class="actions">' + btn('editStudentProfile', s.studentProfile?.universityId ? 'تعديل الاسم / الرقم الجامعي' : 'إدخال الرقم الجامعي', 'grades', 'control') + '</div></div>';
-    paneHtml = isFriend
-      ? '<div class="panel secondary">' +
-        '<div class="between"><strong>حسابك والمزامنة مع الموبايل</strong><span class="' + (s.cloudConnected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.cloudConnected ? 'متصل ✓' : 'غير متصل') + '</span></div>' +
-        '<p class="quiet">اربط حساب Google الخاص بك لمزامنة جدولك وموادك مع الموبايل تلقائياً — بياناتك خاصة بك ومعزولة تماماً.</p>' +
-        '<div class="actions">' +
-        btn('cloudSync', 'إدارة الحساب ورابط الموبايل', 'bolt', 'primary') +
-        btn('openOnboarding', 'معالج البدء السريع', 'reset', 'control') +
-        '</div></div>' +
-        studentProfilePanel
-      : '<div class="panel secondary">' +
-        '<div class="between"><strong>تطبيق الموبايل والمزامنة السحابية (Google)</strong><span class="' + (s.cloudConnected ? 'good' : 'quiet') + '" style="font-size:.82rem">' + (s.cloudConnected ? 'متصل ✓' : 'جاهز للإعداد') + '</span></div>' +
-        '<p class="quiet">إصدار الكمبيوتر: <bdi dir="ltr">v' + esc(sys.localVersion?.version || '4.0.0') + '</bdi> · إصدار الويب: <bdi dir="ltr">' + esc(sys.webVersionCheck?.web?.version ? (/^\d/.test(sys.webVersionCheck.web.version) ? 'v' + sys.webVersionCheck.web.version : sys.webVersionCheck.web.version) : 'اضغط للفحص') + '</bdi>' +
-        (sys.webVersionCheck?.status === 'outdated' ? ' <span class="ver-badge-old">يحتاج نشر ⚠️</span>' : (sys.webVersionCheck?.status === 'up_to_date' ? ' <span class="ver-badge-ok">مطابق ✓</span>' : '')) + '</p>' +
-        '<div class="actions">' +
-        btn('cloudSync', 'مقارنة الإصدار والنشر على الويب', 'bolt', 'primary') +
-        btn('verifyAuthNow', 'اختبار الاتصال والجلسة', 'check', 'control') +
-        btn('switchGoogleAccount', 'تبديل الحساب', 'reset', 'control') +
-        (sys.webVersionCheck?.status === 'outdated' ? btn('deployWebNow', 'نشر الآن', 'download', 'control') : '') +
-        '</div></div>' +
-        studentProfilePanel +
 
-        '<div class="panel secondary">' +
-        '<div class="between"><strong>مشاركة مسار مع أصدقائك</strong><span class="good" style="font-size:.82rem">آمن بدون أسرار ✓</span></div>' +
-        '<p class="quiet">يبني نسخة نظيفة تماماً (بدون بياناتك أو توكناتك) مربوطة مسبقاً بحيث يدخل كل صديق بحسابه فقط.</p>' +
+    const adminShortcutPanel = !isFriend
+      ? '<div class="panel secondary settings-admin-card">' +
+        '<div class="settings-card-head"><strong>لوحة الإدارة وإعدادات الأدمن</strong><span class="settings-badge is-accent">وضع محمي</span></div>' +
+        '<p class="settings-card-desc">جميع إعدادات الإدارة — التوزيع للأصدقاء، السحب التلقائي ومكتبة الـ PDF، Gemini وتليجرام، صحة النظام، والنسخ الاحتياطي — مجمّعة الآن بالكامل داخل لوحة الإدارة المتكاملة.</p>' +
         '<div class="actions">' +
-        btn('buildFriendsRelease', 'نسخة Windows للأصدقاء (.zip)', 'download', 'primary') +
-        btn('buildUbuntuRelease', 'نسخة Ubuntu / Linux (.tar.gz)', 'download', 'control') +
-        btn('copyFirestoreRules', 'نسخ قواعد Firestore المحصّنة', 'file', 'control') +
-        btn('openOnboarding', 'معاينة معالج البداية', 'eye', 'control') +
-        '</div></div>';
-  } else if (settingsTab === 'sync') {
-    paneHtml =
-      '<div class="panel secondary">' +
-      '<div class="between"><strong>السحب التلقائي (Teams · واتساب)</strong><span class="good" style="font-size:.82rem">جاهز</span></div>' +
-      '<p class="quiet">اربط إضافة المتصفح لسحب موادك ومواعيدك وملفاتك تلقائياً بدون كتابة يدوية.</p>' +
-      btn('autosync', 'إعداد السحب التلقائي وفتح مجلد الإضافة', 'bolt', 'primary') +
-      '</div>' +
+        btn('openAdminStudio', 'فتح لوحة الإدارة المتكاملة', 'gear', 'primary') +
+        btn('openAdminSettings', 'إعدادات الأدمن مباشرة', 'adjust', 'control') +
+        '</div></div>'
+      : '';
 
-      '<div class="panel secondary">' +
-      '<h3 class="settings-section-head">مكتبة الـ PDF والتحميل التلقائي</h3>' +
-      '<form id="pdfLibrarySettingsForm" class="secondary">' +
-      '<label style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" name="autoDownloadPdfs"' + (s.autoDownloadPdfs !== false ? ' checked' : '') + '> تحميل ملفات الـ PDF تلقائياً في الخلفية</label>' +
-      '<label>مجلد حفظ ملفات الـ PDF المنظّم حسب المادة<input name="pdfLibraryDir" dir="ltr" value="' + esc(s.pdfLibraryDir || '') + '" placeholder="' + esc(sys.defaultPdfLibraryDir || '') + '"></label>' +
-      '<label>الحد الأقصى لحجم الملف للتحميل التلقائي (MB)<input name="maxAutoPdfMb" type="number" min="1" max="50" value="' + esc(s.maxAutoPdfMb ?? 25) + '"></label>' +
-      '<div class="actions"><button type="submit" class="primary">' + icon('check') + 'حفظ إعدادات المكتبة</button>' + btn('openPdfFolder', 'فتح مجلد الـ PDF', 'external', 'control') + '</div>' +
-      '</form></div>' +
-
-      '<div class="panel secondary">' +
-      '<h3 class="settings-section-head">الذكاء الاصطناعي (Gemini) وبوت تليجرام (اختياري)</h3>' +
-      '<form id="integrationsForm" class="secondary">' +
-      '<label>Gemini API Key (اختياري للاستخراج الأذكى)<input name="geminiApiKey" type="password" dir="ltr" value="" placeholder="' + (s.hasGeminiApiKey ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : 'AIzaSy...') + '"></label>' +
-      '<label style="flex-direction:row;align-items:center;gap:8px;margin-top:4px"><input type="checkbox" name="geminiAutoReview"' + (s.geminiAutoReview !== false ? ' checked' : '') + '> مراجعة وفلترة تلقائية بـ Gemini Flash عند السحب من الإضافة</label>' +
-      '<label>Telegram Bot Token<input name="telegramBotToken" type="password" dir="ltr" value="" placeholder="' + (s.hasTelegramBotToken ? 'محفوظ ✓ (اتركه فارغاً للإبقاء)' : '123456:ABC...') + '"></label>' +
-      '<label>Telegram Chat ID<input name="telegramChatId" dir="ltr" value="' + esc(s.telegramChatId || '') + '" placeholder="123456789"></label>' +
-      (s.telegramPairingCode ? '<div class="quiet" style="font-size:.82rem">رمز إقران تليجرام (أرسله للبوت): <bdi dir="ltr"><code>/start ' + esc(s.telegramPairingCode) + '</code></bdi></div>' : '') +
-      '<label style="flex-direction:row;align-items:center;gap:8px;margin-top:4px"><input type="checkbox" name="dailyDigestEnabled"' + (s.dailyDigestEnabled ? ' checked' : '') + '> تفعيل ملخص تليجرام اليومي</label>' +
-      '<label>ساعة الملخص اليومي (0-23)<input name="dailyDigestHour" type="number" min="0" max="23" value="' + esc(s.dailyDigestHour ?? 8) + '"></label>' +
-      '<div class="actions"><button type="submit" class="primary">' + icon('check') + 'حفظ الإعدادات</button>' + btn('testTelegram', 'اختبار تليجرام', 'bell') + '</div>' +
-      '</form></div>';
+    paneHtml = accountPanel + studentProfilePanel + adminShortcutPanel;
   } else if (settingsTab === 'appearance') {
     paneHtml =
-      '<div class="panel secondary"><h3 class="settings-section-head">المظهر العام</h3><div class="actions">' +
+      '<div class="panel secondary">' +
+      '<div class="settings-card-head"><h3 class="settings-section-head">الفصول الدراسية والمواد</h3></div>' +
+      '<p class="settings-card-desc">بدّل بين الفصول الدراسية، عدّل موادك الشخصية، أو راجع إحصائيات إنجازك في الفصل.</p>' +
+      '<div class="actions">' +
+      btn('semesters', 'تبديل وإدارة الفصول', 'calendar', 'primary') +
+      btn('courses', 'إدارة المواد الدراسية', 'courses', 'control') +
+      btn('overviewStats', 'إحصائيات الفصل', 'chart', 'control') +
+      '</div></div>' +
+
+      '<div class="panel secondary">' +
+      '<div class="settings-card-head"><h3 class="settings-section-head">المظهر وتخصيص الواجهة</h3></div>' +
+      '<div class="actions">' +
       btn('theme', 'داكن', !isLight ? 'check' : '', !isLight ? 'primary' : 'control', 'dark') +
       btn('theme', 'فاتح', isLight ? 'check' : '', isLight ? 'primary' : 'control', 'light') +
+      btn('appearance', 'تخصيص الخلفية وملخص اليوم', 'adjust', 'control') +
       '</div></div>' +
 
-      '<div class="panel secondary"><h3 class="settings-section-head">كثافة الجدول</h3><div class="actions">' +
+      '<div class="panel secondary">' +
+      '<div class="settings-card-head"><h3 class="settings-section-head">كثافة العرض</h3></div>' +
+      '<div class="actions">' +
       btn('density', 'مريحة', !compact ? 'check' : '', !compact ? 'primary' : 'control', '0') +
       btn('density', 'مضغوطة', compact ? 'check' : '', compact ? 'primary' : 'control', '1') +
-      '</div></div>' +
-
-      '<div class="panel secondary"><h3 class="settings-section-head">الفصول الدراسية والمواد</h3><div class="actions">' +
-      btn('semesters', 'إدارة الفصول', 'calendar', 'control') +
-      btn('courses', 'إدارة المواد', 'courses', 'control') +
       '</div></div>';
-  } else if (settingsTab === 'alerts') {
+  } else {
     paneHtml =
-      '<div class="panel secondary"><h3 class="settings-section-head">البرنامج والتنبيهات على الجهاز</h3>' +
+      '<div class="panel secondary">' +
+      '<div class="settings-card-head"><h3 class="settings-section-head">تنبيهات المذاكرة والتشغيل</h3></div>' +
       '<div class="setting-row"><div><strong>إشعارات النظام في الخلفية</strong><small>تعمل حتى عند تصغير أو إغلاق النافذة</small></div>' +
       btn('toggleSetting', s.desktopNotificationsEnabled ? 'مفعّلة' : 'متوقفة', '', 'control pill-toggle ' + (s.desktopNotificationsEnabled ? 'on' : ''), 'desktopNotificationsEnabled') + '</div>' +
       '<div class="setting-row"><div><strong>صوت التنبيه داخل البرنامج</strong><small>نغمة خفيفة عند التذكير وانتهاء التركيز</small></div>' +
@@ -4044,47 +4156,17 @@ function settingsDialog(tabOverride) {
       btn('toggleStartup', sys.startupEnabled ? 'مفعّل' : 'إيقاف', '', 'control pill-toggle ' + (sys.startupEnabled ? 'on' : '')) + '</div>' +
       '<div class="setting-row"><div><strong>جدول تكرار التنبيهات المخصص</strong><small>' + esc(summarizeReminderRules(getReminderRules())) + '</small></div>' +
       btn('reminderRules', 'تخصيص', 'clock', 'control pill-toggle on') + '</div>' +
-      '<div class="actions">' + btn('testAlert', 'اختبار تنبيه الآن', 'bell') + btn('createShortcut', 'اختصار على سطح المكتب', 'plus') + '</div>' +
-      '</div>';
-  } else if (settingsTab === 'health') {
-    const lv = sys.localVersion || { version: '4.0.0', build: '' };
-    paneHtml =
-      '<div class="panel secondary"><h3 class="settings-section-head">صحة النظام والتشخيص (14 فحصاً)</h3>' +
-      '<p class="quiet">يفحص قاعدة البيانات، مساحة القرص، الإنترنت، جلسة Google، صلاحية Google Drive، طابور المزامنة، Teams، وموقع الموبايل — مع إصلاحات آمنة وتقرير تشخيصي منقّى بدون أي أسرار.</p>' +
-      '<div class="actions">' +
-      btn('runFullHealthSettings', 'فحص النظام الآن', 'chart', 'primary') +
-      btn('exportDiagReport', 'تصدير تقرير تشخيصي آمن', 'download', 'control') +
-      '</div><div id="settingsHealthResults" class="quiet" style="margin-top:10px;display:grid;gap:6px"></div></div>' +
-      '<div class="panel secondary"><h3 class="settings-section-head">الإصدار والتحديثات</h3>' +
-      '<p class="quiet">الإصدار الحالي: <strong dir="ltr">v' + esc(lv.version) + '</strong> · بناء <bdi dir="ltr">' + esc(lv.build || '') + '</bdi></p>' +
-      '<p class="quiet" style="font-size:.82rem">التطبيق يتحقق من إصدار موقع الموبايل مباشرة ولا يقوم باستبدال ملفات سطح المكتب ذاتياً بدون حزمة توزيع موقّعة.</p>' +
-      '<div class="actions">' +
-      btn('checkUpdatesSettings', 'مقارنة إصدار الموبايل والتحديثات', 'reset', 'control') +
-      '</div></div>';
-  } else {
-    const bp = dbState.backupPrefs || { autoBackupEnabled: true, intervalHours: 24, maxKeep: 10 };
-    paneHtml =
-      '<div class="panel secondary"><h3 class="settings-section-head">مدير النسخ الاحتياطي الآمن</h3>' +
-      '<p class="quiet">يحفظ نسخاً محلية مع تحقق SHA-256 وبدون أي توكنات أو كلمات مرور في النسخ المحمولة. يتم إنشاء نسخة أمان تلقائية قبل أي استعادة.</p>' +
-      '<div class="setting-row"><div><strong>نسخ احتياطي تلقائي دوري</strong><small>كل ' + esc(bp.intervalHours || 24) + ' ساعة (يحتفظ بآخر ' + esc(bp.maxKeep || 10) + ' نسخ)</small></div>' +
-      btn('toggleAutoBackup', bp.autoBackupEnabled !== false ? 'مفعّل' : 'متوقف', '', 'control pill-toggle ' + (bp.autoBackupEnabled !== false ? 'on' : '')) + '</div>' +
-      '<div class="actions">' +
-      btn('createManualBackup', 'إنشاء نسخة احتياطية الآن', 'download', 'primary') +
-      btn('listBackupsModal', 'عرض السجل والاستعادة', 'reset', 'control') +
-      btn('recoverCloudManifest', 'استعادة الكتالوج السحابي من Google', 'bolt', 'control') +
-      '</div></div>' +
+      '<div class="actions">' + btn('testAlert', 'اختبار تنبيه الآن', 'bell', 'control') + btn('createShortcut', 'اختصار على سطح المكتب', 'plus', 'control') + '</div>' +
+      '</div>' +
 
-      '<div class="panel secondary"><h3 class="settings-section-head">تشخيص النظام وصيانة الملفات</h3><div class="actions">' +
-      btn('systemDiagnostics', 'تشخيص النظام', 'chart', 'control') +
-      btn('cleanupOrphans', 'تنظيف الملفات اليتيمة', 'trash', 'control') +
-      '</div></div>' +
-
-      '<div class="panel secondary"><h3 class="settings-section-head">التصدير والنسخ الاحتياطي</h3>' +
+      '<div class="panel secondary">' +
+      '<div class="settings-card-head"><h3 class="settings-section-head">تصدير ونسخ بياناتي الشخصية</h3></div>' +
+      '<p class="settings-card-desc">صدّر مواعيدك لملف تقويم (.ics) أو احتفظ بنسخة شخصية (JSON) من جدولك ومهامك.</p>' +
       '<div class="actions">' +
       btn('export', 'تصدير التقويم .ics', 'download', 'control') +
       btn('backupExport', 'نسخة احتياطية JSON', 'file', 'control') +
       '</div>' +
-      '<label class="upload-label" style="width:100%;min-height:43px">' + icon('reset') + 'استعادة نسخة احتياطية (.json)<input type="file" id="backupImportInput" accept=".json"></label>' +
+      '<label class="upload-label" style="width:100%;min-height:42px;justify-content:center">' + icon('reset') + 'استعادة نسخة احتياطية (.json)<input type="file" id="backupImportInput" accept=".json"></label>' +
       '</div>';
   }
 
@@ -4350,6 +4432,56 @@ async function action(a, v) {
       close();
       render();
       break;
+    case 'setFocusMode':
+      focusMode = v === 'stopwatch' ? 'stopwatch' : 'timer';
+      try { localStorage.setItem('msr.desktop.focusMode', focusMode); } catch {}
+      nav();
+      render();
+      if (popup === 'island') islandDialog();
+      break;
+    case 'toggleStopwatch': {
+      if (stopwatchSession.startedAt) {
+        stopwatchSession.elapsedMs = Math.max(0, Number(stopwatchSession.elapsedMs) || 0) + Math.max(0, Date.now() - stopwatchSession.startedAt);
+        stopwatchSession.startedAt = null;
+      } else {
+        stopwatchSession.startedAt = Date.now();
+        stopwatchSession.taskId = stopwatchSession.taskId || studyState.taskId || '';
+        stopwatchSession.courseId = stopwatchSession.courseId || studyState.courseId || '';
+      }
+      saveStopwatchState();
+      nav();
+      render();
+      if (popup === 'island') islandDialog();
+      break;
+    }
+    case 'resetStopwatch':
+      stopwatchSession = { startedAt: null, elapsedMs: 0, taskId: '', courseId: '' };
+      saveStopwatchState();
+      nav();
+      render();
+      if (popup === 'island') islandDialog();
+      break;
+    case 'finishStopwatch': {
+      const elapsedSec = stopwatchElapsedSec();
+      if (elapsedSec < 1) {
+        toast('ابدأ ساعة الإيقاف أولاً لتسجيل الجلسة');
+        break;
+      }
+      const doc = getCurrentStudyDoc();
+      logCompletedStudySession('stopwatch', elapsedSec, {
+        taskId: stopwatchSession.taskId || doc.task?.id || '',
+        courseId: stopwatchSession.courseId || doc.courseId || '',
+        title: doc.name || ''
+      });
+      stopwatchSession = { startedAt: null, elapsedMs: 0, taskId: '', courseId: '' };
+      saveStopwatchState();
+      playChime();
+      nav();
+      render();
+      if (popup === 'island') islandDialog();
+      toast('تم حفظ جلسة المذاكرة (' + formatStudyDurationArabic(elapsedSec) + ') ✓');
+      break;
+    }
     case 'toggleFocus': {
       const total = focusSession ? Number(focusSession.total) || timerPresetMins * 60 : timerPresetMins * 60;
       if (focusSession && focusSession.end) {
@@ -4358,12 +4490,14 @@ async function action(a, v) {
         const left = (focusSession && remaining() > 0) ? remaining() : total;
         await setSession({ id: focusSession?.id || studyState.taskId || '', total, left, end: Date.now() + left * 1000 });
       }
+      nav();
       render();
       if (popup === 'island') islandDialog();
       break;
     }
     case 'resetFocus':
       await setSession(null);
+      nav();
       render();
       if (popup === 'island') islandDialog();
       break;
@@ -5043,8 +5177,17 @@ async function action(a, v) {
     case 'setSettingsTab':
       settingsDialog(v);
       break;
+    case 'openAdminSettings':
+      close();
+      if (window.MasarAdminStudio?.open) window.MasarAdminStudio.open('settings');
+      break;
     case 'openHealthSettings':
-      settingsDialog('health');
+      if (!dbState.system?.isFriendDistribution && window.MasarAdminStudio?.open) {
+        close();
+        window.MasarAdminStudio.open('health');
+      } else {
+        settingsDialog('account');
+      }
       break;
     case 'appAlertAction':
       if (v === 'grant_drive_permission') {
@@ -5070,7 +5213,12 @@ async function action(a, v) {
       } else if (v === 'retry_queue') {
         try { await api('/api/sync/queue/retry-failed', 'POST', {}); toast('تمت إعادة جدولة الملفات الفاشلة ✓'); await syncFromServer(); render(); } catch (err) { toast(err.message); }
       } else if (v === 'open_health') {
-        settingsDialog('health');
+        if (!dbState.system?.isFriendDistribution && window.MasarAdminStudio?.open) {
+          close();
+          window.MasarAdminStudio.open('health');
+        } else {
+          settingsDialog('account');
+        }
       } else if (v === 'locate_file') {
         if (!dbState.system?.isFriendDistribution && window.MasarAdminStudio?.open) {
           window.MasarAdminStudio.open('sync');
@@ -5787,9 +5935,81 @@ async function action(a, v) {
       try {
         await api(`/api/files/open/${v}`, 'POST', {});
       } catch {
-        window.open(apiDirectUrl(`/api/files/${encodeURIComponent(v)}`), '_blank', 'noopener,noreferrer');
+        const a = document.createElement('a');
+        a.href = apiDirectUrl(`/api/files/${encodeURIComponent(v)}`);
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
       }
       break;
+    case 'printFile': {
+      const raw = String(v || '');
+      const sepIdx = raw.indexOf('|');
+      const kind = sepIdx > -1 ? raw.slice(0, sepIdx) : 'local';
+      const targetVal = sepIdx > -1 ? raw.slice(sepIdx + 1) : raw;
+      if (kind === 'local' && targetVal) {
+        const url = apiDirectUrl('/api/files/' + encodeURIComponent(targetVal));
+        const frame = document.createElement('iframe');
+        frame.style.position = 'fixed';
+        frame.style.width = '1px';
+        frame.style.height = '1px';
+        frame.style.opacity = '0';
+        frame.style.pointerEvents = 'none';
+        frame.src = url;
+        frame.onload = () => {
+          try {
+            frame.contentWindow?.focus();
+            frame.contentWindow?.print();
+          } catch {
+            toast('افتح الملف للمعاينة ثم اضغط Ctrl+P للطباعة');
+          }
+          setTimeout(() => frame.remove(), 60000);
+        };
+        document.body.appendChild(frame);
+        toast('جاري تجهيز الملف للطباعة…');
+      } else if (kind === 'url' && safeHttpUrl(targetVal)) {
+        const a = document.createElement('a');
+        a.href = safeHttpUrl(targetVal);
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        toast('تم فتح الملف — استخدم Ctrl+P للطباعة');
+      } else {
+        toast('لا يوجد رابط صالح لطباعة هذا الملف');
+      }
+      break;
+    }
+    case 'copyFileLink': {
+      const raw = String(v || '');
+      const sepIdx = raw.indexOf('|');
+      const kind = sepIdx > -1 ? raw.slice(0, sepIdx) : 'url';
+      const targetVal = sepIdx > -1 ? raw.slice(sepIdx + 1) : raw;
+      const linkToCopy = kind === 'local' && targetVal
+        ? (window.location.origin + apiDirectUrl('/api/files/' + encodeURIComponent(targetVal)))
+        : safeHttpUrl(targetVal);
+      if (!linkToCopy) {
+        toast('لا يوجد رابط لنسخه');
+        break;
+      }
+      try {
+        await navigator.clipboard.writeText(linkToCopy);
+        toast('تم نسخ رابط الملف ✓');
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = linkToCopy;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); toast('تم نسخ رابط الملف ✓'); } catch { toast('تعذر نسخ الرابط'); }
+        ta.remove();
+      }
+      break;
+    }
     case 'previewModal': {
       const [tid, aid] = String(v || '').split('|');
       const target = byId(tid);
@@ -5959,6 +6179,13 @@ async function action(a, v) {
 // GLOBAL EVENT DELEGATION
 // =========================================================
 document.addEventListener('click', (e) => {
+  const clickedMore = e.target.closest('.te-more-wrap');
+  $$('.te-more-wrap[open]').forEach((d) => {
+    if (d !== clickedMore) d.removeAttribute('open');
+  });
+  if (clickedMore && e.target.closest('.te-menu-item')) {
+    clickedMore.removeAttribute('open');
+  }
   const b = e.target.closest('[data-act]');
   if (b && !b.disabled) action(b.dataset.act, b.dataset.v).catch((err) => toast(err?.message || 'تعذر تنفيذ الإجراء'));
 });
@@ -6700,6 +6927,14 @@ window.addEventListener('masar:open-courses', () => {
 
 window.addEventListener('masar:copy-firestore-rules', () => {
   void action('copyFirestoreRules');
+});
+
+window.addEventListener('masar:open-autosync', () => {
+  autoSyncDialog();
+});
+
+window.addEventListener('masar:open-onboarding', () => {
+  onboardingDialog();
 });
 
 void boot();

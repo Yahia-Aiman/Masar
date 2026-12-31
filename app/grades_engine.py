@@ -743,6 +743,7 @@ def normalize_grade_sheet(raw, now_iso: str = ""):
 
     seen_dup_ids = set()
     strict_dups = bool(raw.get("rejectDuplicates"))
+    allow_over_max = bool(raw.get("allowOverMax"))
     for k, rec in items:
         if len(records) >= MAX_RECORDS_PER_SHEET:
             break
@@ -773,7 +774,7 @@ def normalize_grade_sheet(raw, now_iso: str = ""):
                 score_val = round(float(score_raw), 2)
                 if not math.isfinite(score_val) or score_val < 0 or score_val > 1000:
                     continue
-                if strict_dups and score_val > max_score:
+                if strict_dups and not allow_over_max and score_val > max_score:
                     raise ValueError(f"الدرجة ({score_val}) تتجاوز الدرجة العظمى ({max_score}) للطالب {sid}")
                 is_absent = False
                 rec_status = "graded"

@@ -471,6 +471,95 @@ def _normalize_schedule_item(rs: dict, now_iso: str):
     return out
 
 
+_PERSONAL_EXAM_SEG_RE = re.compile(
+    r"^(?:رقم\s*المقعد|المقعد|مقعد|القاعة|قاعة|المدرج|مدرج|اللجنة|لجنة|المعمل|معمل|الغرفة|غرفة|الدور|الطابق|"
+    r"seat(?:\s*(?:no\.?|number|#))?|room|hall|lab|committee|floor)\s*(?:[:：\-]|\s+\S|$)",
+    re.IGNORECASE,
+)
+_BUILDING_PREFIX_RE = re.compile(r"^(المبنى|مبنى|building|bldg)\s*[:：]\s*(.+)$", re.IGNORECASE)
+_BUILDING_DETAIL_TAIL_RE = re.compile(
+    r"\s*[-–—,/·]\s*(?:(?:first|second|third|fourth|fifth|ground|\d+(?:st|nd|rd|th)?)\s+floor|"
+    r"floor\s*[-–—:#]?\s*\w*|room\b|hall\b|lab\b|auditorium\b|theat(?:re|er)\b|seat\b|committee\b|"
+    r"الدور\b|الطابق\b|قاعة\b|مدرج\b|معمل\b|لجنة\b|غرفة\b|مقعد\b).*$",
+    re.IGNORECASE,
+)
+_INLINE_SEAT_RE = re.compile(
+    r"(?:\s*[|·\-–—,]?\s*(?:رقم\s*المقعد|المقعد|seat(?:\s*(?:no\.?|number|#))?)\s*[:：#]?\s*[A-Za-z0-9\-]+)",
+    re.IGNORECASE,
+)
+_HAS_PERSONAL_EXAM_MARKER_RE = re.compile(r"رقم\s*المقعد|القاعة\s*[:：]|seatnumber|seat\s*(?:no\.?|number|#)\s*[:：]?", re.IGNORECASE)
+
+
+def _extract_building_only(raw_val: str) -> str:
+    txt = str(raw_val or "").strip()
+    if not txt:
+        return ""
+    kept_parts = []
+    for seg in txt.split("|"):
+        s = seg.strip()
+        if not s:
+            continue
+        if _PERSONAL_EXAM_SEG_RE.match(s):
+            continue
+        m_b = _BUILDING_PREFIX_RE.match(s)
+        if m_b:
+            s = m_b.group(2).strip()
+        s = _INLINE_SEAT_RE.sub("", s).strip()
+        s = _BUILDING_DETAIL_TAIL_RE.sub("", s).strip(" -–—,/·|:")
+        if not s or _PERSONAL_EXAM_SEG_RE.match(s):
+            continue
+        kept_parts.append(s)
+    return " | ".join(kept_parts).strip()[:200]
+
+
+def sanitize_public_schedule_item(item: dict) -> dict:
+    """
+    Returns a student-safe copy of a catalog schedule item with personal exam
+    seat/room/hall/floor details removed, keeping only the Building name, date,
+    time, term, and course code. Never mutates `item`.
+    """
+    if not isinstance(item, dict):
+        return item
+    out = dict(item)
+    had_seat_key = "seatNumber" in out
+    out.pop("seatNumber", None)
+    s_type = str(out.get("type") or "").strip().lower()
+    raw_loc = str(out.get("location") or "")
+    raw_notes = str(out.get("notes") or "")
+    should_strip = (
+        s_type == "exam"
+        or had_seat_key
+        or bool(_HAS_PERSONAL_EXAM_MARKER_RE.search(raw_loc))
+        or bool(_HAS_PERSONAL_EXAM_MARKER_RE.search(raw_notes))
+    )
+    if not should_strip:
+        return out
+
+    out["location"] = _extract_building_only(raw_loc)
+    new_lines = []
+    for line in raw_notes.splitlines():
+        kept_segs = []
+        for seg in line.split("|"):
+            s = seg.strip()
+            if not s:
+                continue
+            if _PERSONAL_EXAM_SEG_RE.match(s):
+                continue
+            m_b = _BUILDING_PREFIX_RE.match(s)
+            if m_b:
+                bldg_only = _extract_building_only(m_b.group(2))
+                if bldg_only:
+                    kept_segs.append(f"{m_b.group(1)}: {bldg_only}")
+                continue
+            cleaned = _INLINE_SEAT_RE.sub("", s).strip()
+            if cleaned:
+                kept_segs.append(cleaned)
+        if kept_segs:
+            new_lines.append(" | ".join(kept_segs))
+    out["notes"] = "\n".join(new_lines).strip()[:2000]
+    return out
+
+
 _SCRAPER_NOISE_NAME_RE = re.compile(r"^the\s+message\s+has\s+(?:an|\d+)\s+attachments?\.", re.IGNORECASE)
 _EXT_TEAMS_HOSTS = ("teams.cloud.microsoft", "teams.microsoft.com", "sharepoint.com", "onedrive.live.com")
 
@@ -939,12 +1028,17 @@ def _merge_schedule_item(
         existing["updatedAt"] = now_iso
         return "updated"
 
+    # MASAR_NOISE_AND_MIDSEM_V1
+    raw_t = str(item.get("title") or "").strip()
+    if not raw_t or len(raw_t) < 3 or raw_t.lower() in ("general", "files", "class materials", "recordings", "ok", "thanks", "done", "test", "untitled", "\u062a\u0645\u0627\u0645", "\u0634\u0643\u0631\u0627", "\u0634\u0643\u0631\u0627\u064b", "\u0627\u0644\u0633\u0644\u0627\u0645 \u0639\u0644\u064a\u0643\u0645", "\u062d\u0627\u0636\u0631"):
+        return "skipped_noise"
     due_raw = str(item.get("dueAt") or "").strip()
+    is_past_due = False
     if due_raw:
         due_ts = _parse_iso_ts(due_raw)
         now_ts = _parse_iso_ts(now_iso)
         if due_ts > 0 and now_ts > 0 and due_ts < now_ts:
-            return "skipped_overdue"
+            is_past_due = True
 
     item_type = item.get("type") or "assignment"
     prio = item.get("priority") or ("high" if item_type in ("exam", "quiz") else "medium")
@@ -956,7 +1050,7 @@ def _merge_schedule_item(
         "title": item.get("title") or "",
         "author": cat_course.get("instructor") or "كتالوج مسار",
         "type": item_type,
-        "status": "todo",
+        "status": "done" if is_past_due else "todo",
         "priority": prio,
         "dueAt": item.get("dueAt") or "",
         "location": item.get("location") or "",
@@ -978,11 +1072,11 @@ def _merge_schedule_item(
         "estimatedMinutes": 240 if item_type == "exam" else 120,
         "snoozedUntil": "",
         "sentReminderKeys": [],
-        "completedAt": "",
+        "completedAt": now_iso if is_past_due else "",
         "createdAt": now_iso,
         "updatedAt": now_iso,
     }
-    if new_task["dueAt"] and callable(generate_blocks_fn):
+    if new_task["dueAt"] and not is_past_due and callable(generate_blocks_fn):
         new_task["studyBlocks"] = generate_blocks_fn(new_task, free_slots)
     tasks.append(new_task)
     return "added"

@@ -123,18 +123,41 @@ nav .island{animation:none;font-variant-numeric:tabular-nums}
 .group-sep.is-late{color:#ff9ba6}
 .overdue-strip{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;margin-bottom:12px;border-radius:13px;background:#ff858e14;border:1px solid #ff858e33;font-size:13px;color:#ffb4bd;flex-wrap:wrap}
 
-/* Settings 5-tab modal */
-.settings-cats{display:flex;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:5px;padding:5px;border-radius:13px;background:#09091088;border:1px solid var(--line);margin-bottom:14px}
-.settings-cats::-webkit-scrollbar{display:none}
-.settings-cat{display:inline-flex;align-items:center;gap:5px;padding:7px 11px;border-radius:9px;font-size:13px;font-weight:600;color:var(--sub);flex:1 0 auto;justify-content:center}
-.settings-cat.active{background:#ae8bff29;color:#cfbcff}
-.settings-pane{display:flex;flex-direction:column;gap:12px}
-.settings-section-head{font-size:14px;font-weight:700;color:var(--text);margin:4px 0 0}
-.setting-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-radius:14px;border:1px solid var(--line);background:var(--shade);flex-wrap:wrap}
+/* Settings 3-tab student modal (non-clipping grid) */
+dialog.settings-dlg{width:min(680px,94vw);max-width:94vw;padding:24px 26px 26px;background:#161620;border:1px solid rgba(255,255,255,.12);border-radius:22px}
+dialog.settings-dlg .dialoghead{margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--thin)}
+dialog.settings-dlg .dialoghead h2{font-size:20px;font-weight:700;letter-spacing:-.01em}
+.settings-cats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;padding:5px;border-radius:14px;background:rgba(9,9,16,.72);border:1px solid var(--line);margin-bottom:18px}
+.settings-cat{display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:40px;padding:8px 10px;border-radius:10px;font-size:13.5px;font-weight:700;color:var(--sub);border:1px solid transparent;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .16s,color .16s,border-color .16s}
+.settings-cat:hover{background:rgba(255,255,255,.05);color:var(--text)}
+.settings-cat.active{background:rgba(187,166,255,.18);color:#e4d9ff;border-color:rgba(187,166,255,.32);box-shadow:inset 0 1px 0 rgba(255,255,255,.08)}
+.settings-pane{display:flex;flex-direction:column;gap:14px}
+dialog.settings-dlg .panel.secondary{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.09);border-radius:16px;padding:16px 18px;gap:11px;box-shadow:none}
+dialog.settings-dlg .panel.secondary.settings-admin-card{background:linear-gradient(135deg,rgba(187,166,255,.11),rgba(255,255,255,.025));border-color:rgba(187,166,255,.28)}
+.settings-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.settings-card-head strong,.settings-section-head{font-size:15px;font-weight:700;color:var(--text);margin:0}
+.settings-card-desc{font-size:13.5px;line-height:1.55;color:var(--sub)}
+.settings-badge{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line);background:rgba(255,255,255,.04);color:var(--sub)}
+.settings-badge.is-good{background:rgba(137,221,205,.12);border-color:rgba(137,221,205,.28);color:var(--good)}
+.settings-badge.is-accent{background:rgba(187,166,255,.14);border-color:rgba(187,166,255,.3);color:#dcd0ff}
+.setting-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border-radius:13px;border:1px solid var(--thin);background:rgba(255,255,255,.025);flex-wrap:wrap}
 .setting-row>div{min-width:0;flex:1 1 200px}
-.setting-row small{display:block;color:var(--sub);font-size:13px;margin-top:2px}
-.pill-toggle{min-height:34px;padding:0 12px;border-radius:9px;font-size:13px;font-weight:600;border:1px solid var(--line);background:var(--shade)}
+.setting-row strong{font-size:14px;font-weight:600}
+.setting-row small{display:block;color:var(--sub);font-size:12.5px;margin-top:2px}
+.pill-toggle{min-height:34px;padding:0 13px;border-radius:9px;font-size:13px;font-weight:600;border:1px solid var(--line);background:var(--shade)}
 .pill-toggle.on{background:#ae8bff29;color:var(--accent);border-color:#bba6ff55}
+@media(max-width:520px){
+  dialog.settings-dlg{padding:18px 16px 20px}
+  .settings-cats{grid-template-columns:1fr;gap:4px}
+}
+html.light dialog.settings-dlg{background:#fff;border-color:#221c3a1a}
+html.light .settings-cats{background:#efedf7;border-color:#221c3a14}
+html.light .settings-cat.active{background:#fff;color:#4a2aa8;border-color:#6244ba33;box-shadow:0 2px 6px #1d173010}
+html.light dialog.settings-dlg .panel.secondary{background:#faf9fe;border-color:#221c3a14}
+html.light dialog.settings-dlg .panel.secondary.settings-admin-card{background:linear-gradient(135deg,#f1ecff,#faf9fe);border-color:#6244ba33}
+html.light .setting-row{background:#fff;border-color:#221c3a12}
+html.light .settings-badge.is-good{background:#e7f8f2;border-color:#78cfb3;color:#116b52}
+html.light .settings-badge.is-accent{background:#efeaff;border-color:#b8a2fa;color:#4a2aa8}
 
 /* Task detail helpers */
 .snooze-bar,.move-section-bar,.quick-filters-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
@@ -350,3 +373,31 @@ html.light .name{color:#1d1730}
 html.light button:hover{color:#1d1730;background:#221c3a0a}
 html.light .exam{color:#fff}
 html.light .exam strong,html.light .exam small,html.light .exam .examdate,html.light .exam em{color:#fff}
+
+/* Study Mode Stopwatch + Clean Material Cards */
+.focus-mode-seg{margin-top:12px;width:100%}
+.focus-mode-seg button{font-size:13px;font-weight:600;padding:5px 10px;min-height:32px}
+.focus-mode-hint{font-size:12px;color:var(--sub);font-weight:500}
+.digits.is-sw{font-size:34px;letter-spacing:-0.8px;font-variant-numeric:tabular-nums}
+.focus-acts{display:flex;align-items:center;gap:8px;margin-top:8px}
+.focus-acts .soft{flex:1;margin-top:0}
+.focus-acts .focus-finish-btn{flex:0 0 auto;height:38px;padding:0 13px;border-radius:11px;font-size:13.5px;font-weight:600;gap:5px;white-space:nowrap}
+.focus-acts .ico{flex:0 0 auto;width:38px;height:38px;border-radius:11px;border:1px solid var(--line)}
+.focus-today-meta{margin-top:12px;padding-top:10px;border-top:1px solid var(--thin);display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;font-size:12.5px;color:var(--sub);font-variant-numeric:tabular-nums}
+.mat-head-clean{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.mat-title-btn{flex:1;min-width:0;text-align:right;font-size:15.5px;font-weight:700;line-height:1.4;color:var(--text);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;padding:0}
+.mat-title-btn:hover{color:var(--accent);background:none}
+.mat-head-acts{display:flex;align-items:center;gap:4px;flex:none}
+.mat-meta-quiet{margin-top:3px}
+.mat-att-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border-radius:10px;background:var(--shade);border:1px solid var(--thin)}
+.mat-att-name{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;text-align:right;font-size:13.5px;font-weight:600;color:var(--text);padding:0;background:none}
+.mat-att-name bdi{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.mat-att-name small{font-size:11.5px;font-weight:500;color:var(--sub)}
+.mat-att-acts{display:flex;align-items:center;gap:4px;flex:none}
+@media(max-width:480px){
+  .digits.is-sw{font-size:30px}
+}
+html.light .focus-mode-hint,html.light .focus-today-meta{color:#5e5b73}
+html.light .mat-att-row{background:#f7f6fc;border-color:#221c3a12}
+html.light .mat-title-btn,html.light .mat-att-name{color:#1d1730}
+
