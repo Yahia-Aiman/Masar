@@ -287,6 +287,10 @@
     return typeof location !== 'undefined' && (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && Boolean(getSessionToken());
   }
 
+  function canEditGradingConfig() {
+    return Boolean(isDesktopServerMode() && !global.MASAR_IS_FRIEND_DIST);
+  }
+
   function isUniversityIdLocked(profile) {
     const uid = String((profile && profile.universityId) || '').trim();
     if (!uid) return false;
@@ -372,14 +376,16 @@
 
   function getEffectiveCourseOverrides(activeData) {
     const serverMap = sanitizeCourseConfigsMap(activeData && activeData.courseGradeConfigs);
+    if (!canEditGradingConfig()) return serverMap;
     const localMap = sanitizeCourseConfigsMap(state.localCourseConfigs);
-    return isDesktopServerMode() ? { ...localMap, ...serverMap } : { ...serverMap, ...localMap };
+    return { ...localMap, ...serverMap };
   }
 
   function getEffectiveAssessmentCategories(activeData) {
     const serverMap = sanitizeAssessmentCategoriesMap(activeData && activeData.assessmentCategories);
+    if (!canEditGradingConfig()) return serverMap;
     const localMap = sanitizeAssessmentCategoriesMap(state.localAssessmentCategories);
-    return isDesktopServerMode() ? { ...localMap, ...serverMap } : { ...serverMap, ...localMap };
+    return { ...localMap, ...serverMap };
   }
 
   function resolveCardAnalytics(card, activeData) {
@@ -716,12 +722,15 @@
     const pct = an.effectivePct;
     const barClr = pctColor(pct);
     const splitLabel = fmtNum(an.cwMax) + ' / ' + fmtNum(an.fnMax);
-    const isEditorOpen = state.openSplitEditorCid === an.cid;
+    const editable = canEditGradingConfig();
+    const isEditorOpen = editable && state.openSplitEditorCid === an.cid;
 
     const splitBadges = '<div class="pg-split-row">' +
-      '<button type="button" class="pg-split-badge' + (isEditorOpen ? ' is-open' : '') + '" data-pg-act="toggleSplitEditor" data-v="' + esc(an.cid) + '" aria-expanded="' + (isEditorOpen ? 'true' : 'false') + '" title="اضغط لتعديل تقسيمة أعمال السنة / الفاينال">' +
-      '<bdi dir="ltr" class="tabular-nums">' + esc(splitLabel) + '</bdi> <span aria-hidden="true">✎</span></button>' +
-      (an.isDefaultSplit ? '<span class="pg-default-split-chip">تقسيمة افتراضية — راجعها</span>' : '') +
+      (editable
+        ? '<button type="button" class="pg-split-badge' + (isEditorOpen ? ' is-open' : '') + '" data-pg-act="toggleSplitEditor" data-v="' + esc(an.cid) + '" aria-expanded="' + (isEditorOpen ? 'true' : 'false') + '" title="اضغط لتعديل تقسيمة أعمال السنة / الفاينال">' +
+          '<bdi dir="ltr" class="tabular-nums">' + esc(splitLabel) + '</bdi> <span aria-hidden="true">✎</span></button>'
+        : '<span class="pg-split-badge is-readonly" title="التقسيمة الرسمية الموحّدة من الإدارة"><bdi dir="ltr" class="tabular-nums">' + esc(splitLabel) + '</bdi></span>') +
+      (editable && an.isDefaultSplit ? '<span class="pg-default-split-chip">تقسيمة افتراضية — راجعها</span>' : '') +
       (an.customTotalNote ? '<span class="pg-custom-total-chip"><bdi dir="ltr" class="tabular-nums">' + esc(an.customTotalNote) + '</bdi></span>' : '') +
       '</div>';
 
@@ -735,7 +744,7 @@
         : '') +
       '</div>';
 
-    const editorHtml = renderSplitEditor(an);
+    const editorHtml = editable ? renderSplitEditor(an) : '';
 
     if (!hasGrades) {
       return '<article class="pg-course-card" style="--cc:' + clr + '">' + headHtml + editorHtml +
@@ -752,32 +761,33 @@
       const shId = String(a.sheetId || '').trim();
       const targetBucket = currentBucket === 'final' ? 'coursework' : 'final';
       const moveLabel = currentBucket === 'final' ? '↑ للميد' : '↓ للفاينال';
-      const moveBtn = shId
+      const moveBtn = (editable && shId)
         ? '<button type="button" class="pg-move-btn" data-pg-act="moveAssessmentBucket" data-v="' + esc(shId) + '|' + esc(an.cid) + '|' + targetBucket + '" title="انقل بين أعمال السنة والفاينال (أو اسحب الصف)">' + moveLabel + '</button>'
         : '';
-      const dragAttrs = shId ? (' draggable="true" data-pg-drag-sheet="' + esc(shId) + '|' + esc(an.cid) + '"') : '';
+      const dragAttrs = (editable && shId) ? (' draggable="true" data-pg-drag-sheet="' + esc(shId) + '|' + esc(an.cid) + '"') : '';
+      const gripHtml = editable ? '<span class="pg-drag-grip" aria-hidden="true">⋮⋮</span> ' : '';
       if (a.absent || a.score == null) {
-        return '<div class="pg-assess-row"' + dragAttrs + '><span class="pg-assess-name"><span class="pg-drag-grip" aria-hidden="true">⋮⋮</span> <bdi>' + esc(a.name) + '</bdi></span>' +
+        return '<div class="pg-assess-row"' + dragAttrs + '><span class="pg-assess-name">' + gripHtml + '<bdi>' + esc(a.name) + '</bdi></span>' +
           '<span class="pg-assess-right"><span class="pg-absent-pill">غائب / لم تُرصد</span>' + moveBtn + '</span></div>';
       }
       const aPct = Number(a.percentage || 0);
       const aClr = pctColor(aPct);
-      return '<div class="pg-assess-row"' + dragAttrs + '><span class="pg-assess-name"><span class="pg-drag-grip" aria-hidden="true">⋮⋮</span> <bdi>' + esc(a.name) + '</bdi></span>' +
+      return '<div class="pg-assess-row"' + dragAttrs + '><span class="pg-assess-name">' + gripHtml + '<bdi>' + esc(a.name) + '</bdi></span>' +
         '<span class="pg-assess-right"><span class="pg-assess-score" style="--bar-clr:' + aClr + '">' +
         '<bdi dir="ltr" class="tabular-nums">' + esc(a.score) + ' / ' + esc(a.maxScore) + '</bdi>' +
         '<span class="pg-pct-pill"><bdi dir="ltr" class="tabular-nums">' + esc(aPct) + '%</bdi></span></span>' + moveBtn + '</span></div>';
     };
 
-    const cwBucketHtml = '<div class="pg-bucket-zone" data-pg-drop-bucket="' + esc(an.cid) + '|coursework">' +
+    const cwBucketHtml = '<div class="pg-bucket-zone"' + (editable ? ' data-pg-drop-bucket="' + esc(an.cid) + '|coursework"' : '') + '>' +
       '<div class="pg-bucket-head"><span>أعمال السنة / الميد</span><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(an.cwEarned)) + ' / ' + esc(fmtNum(an.cwSheetMax)) + '</bdi></div>' +
       '<div class="pg-assess-list">' + (an.cwAssessments.length
         ? an.cwAssessments.map((a) => renderAssessmentRow(a, 'coursework')).join('')
-        : '<div class="pg-bucket-empty">اسحب تقييمات هنا لأعمال السنة</div>') + '</div></div>';
+        : (editable ? '<div class="pg-bucket-empty">اسحب تقييمات هنا لأعمال السنة</div>' : '')) + '</div></div>';
 
     const showFinalBucket = an.fnMax > 0 || an.fnAssessments.length > 0 || isEditorOpen;
     const finalHtml = !showFinalBucket
       ? '<div class="pg-final-row"><span class="pg-no-final-chip">بدون فاينال (تقسيمة <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(an.cwMax)) + ' / 0</bdi>)</span></div>'
-      : '<div class="pg-bucket-zone is-final" data-pg-drop-bucket="' + esc(an.cid) + '|final">' +
+      : '<div class="pg-bucket-zone is-final"' + (editable ? ' data-pg-drop-bucket="' + esc(an.cid) + '|final"' : '') + '>' +
         '<div class="pg-bucket-head"><span>الفاينال</span>' +
         (an.finalScore === null
           ? '<span class="pg-final-pending">قيد الرصد</span>'
@@ -964,6 +974,18 @@
       '<button type="button" class="pg-btn pg-btn-sm pg-btn-primary" data-pg-act="exportScrubbedLeaderboard">تصدير ليدربورد منقّح (JSON)</button>' +
       '</div>' + anonChipsHtml + '</div>';
 
+    const savedCfgsObj = sanitizeCourseConfigsMap((state.data && state.data.courseGradeConfigs) || state.localCourseConfigs);
+    const savedCfgKeys = Object.keys(savedCfgsObj);
+    const gradingPolicyBoxHtml = '<div class="pg-edit-card" aria-label="إعدادات الحسبة الرسمية الموحّدة للجميع">' +
+      '<strong>إعدادات الحسبة الرسمية الموحّدة للجميع (Admin فقط)</strong>' +
+      '<div style="font-size:.76rem;color:var(--sub)">التقسيمة وتصنيف أعمال السنة/الفاينال مقفولان للأدمن فقط وموحّدان لكل الطلاب — لا يمكن لأي طالب تغيير الحسبة أو التلاعب بالسقف. اضغط «عرض درجاتي» ثم علامة القلم (✎) أو اسحب التقييمات لتعديل أي مادة، وبعدها زامن السحابة.</div>' +
+      (savedCfgKeys.length
+        ? '<div class="pg-btn-row" style="margin-top:4px">' + savedCfgKeys.map((cid) => (
+          '<span class="pg-pill-offline"><bdi dir="ltr" class="tabular-nums">' + esc(cid) + ': ' + esc(fmtNum(savedCfgsObj[cid].officialCourseworkMax)) + ' / ' + esc(fmtNum(savedCfgsObj[cid].officialFinalMax)) + '</bdi></span>'
+        )).join('') + '<button type="button" class="pg-btn pg-btn-sm pg-btn-danger" data-pg-act="resetAllSplits">إعادة ضبط الكل</button></div>'
+        : '<div style="font-size:.76rem;color:var(--sub)">جميع المواد تستخدم السقف التلقائي الرسمي حالياً.</div>') +
+      '</div>';
+
     return '<section class="pg-admin-card" aria-label="إدارة ورفع شيتات الدرجات">' +
       '<div class="pg-btn-row" style="justify-content:space-between;margin-top:0">' +
       '<strong>رفع شيت درجات (PDF / Excel .xlsx / CSV)</strong>' +
@@ -972,6 +994,7 @@
       '<button type="button" class="pg-btn pg-btn-danger" data-pg-act="adminLogout">قفل الأدمن</button>' +
       '</div></div>' +
       (state.statusMsg ? '<div class="pg-alert ' + esc(state.statusKind) + '">' + esc(state.statusMsg) + '</div>' : '') +
+      gradingPolicyBoxHtml +
       anonScrubHtml +
       editSheetHtml +
       '<div class="pg-admin-grid">' +
@@ -1014,7 +1037,8 @@
     const initial = (profile.fullName || 'م').trim().charAt(0).toUpperCase();
 
     const idLocked = isUniversityIdLocked(profile);
-    const hasAnyOverrides = Object.keys(getEffectiveCourseOverrides(activeData)).length > 0;
+    const editableGrading = canEditGradingConfig();
+    const hasAnyOverrides = editableGrading && Object.keys(getEffectiveCourseOverrides(activeData)).length > 0;
     const idBar = '<div class="pg-id-bar">' +
       '<div class="pg-id-info">' +
       '<span class="pg-avatar" aria-hidden="true">' + esc(initial) + '</span>' +
@@ -1202,6 +1226,7 @@
       } else if (act === 'cancelEditProfile') {
         state.editingProfile = false; state.statusMsg = ''; triggerRender();
       } else if (act === 'toggleSplitEditor' && v) {
+        if (!canEditGradingConfig()) return;
         if (state.openSplitEditorCid === v) {
           state.openSplitEditorCid = '';
         } else {
@@ -1225,6 +1250,7 @@
         else state.expandedStatsCids.add(v);
         triggerRender();
       } else if (act === 'applySplitPreset' && v) {
+        if (!canEditGradingConfig()) return;
         const parts = String(v).split('|');
         const cid = parts[0];
         const cwVal = Number(parts[1]);
@@ -1234,6 +1260,7 @@
           await saveCourseSplitOverride(cid, cwVal, fnVal, triggerRender);
         }
       } else if (act === 'saveSplitConfig' && v) {
+        if (!canEditGradingConfig()) return;
         const draft = state.splitDrafts[v] || { cw: '', fn: '', err: '' };
         const cwVal = Number(toAsciiDigits(draft.cw).replace(',', '.'));
         const fnVal = Number(toAsciiDigits(draft.fn).replace(',', '.'));
@@ -1253,10 +1280,13 @@
         state.splitDrafts[v] = draft;
         await saveCourseSplitOverride(v, cwVal, fnVal, triggerRender);
       } else if (act === 'resetCourseSplit' && v) {
+        if (!canEditGradingConfig()) return;
         await resetCourseSplitOverride(v, triggerRender);
       } else if (act === 'resetAllSplits') {
+        if (!canEditGradingConfig()) return;
         await resetCourseSplitOverride('', triggerRender);
       } else if (act === 'autoSplitFromSheets' && v) {
+        if (!canEditGradingConfig()) return;
         const activeData = state.data || loadOfflineCache() || {};
         const card = ((activeData && activeData.courses) || []).find((c) => {
           const eng = global.MasarGradingEngine;
@@ -1271,6 +1301,7 @@
           await saveCourseSplitOverride(v, cwAuto, fnAuto, triggerRender);
         }
       } else if (act === 'moveAssessmentBucket' && v) {
+        if (!canEditGradingConfig()) return;
         const parts = String(v).split('|');
         const shId = parts[0];
         const cid = parts[1];
@@ -2065,8 +2096,9 @@
       }
     });
 
-    // HTML5 Drag & Drop between Coursework and Final buckets
+    // HTML5 Drag & Drop between Coursework and Final buckets (Admin/Owner only)
     document.addEventListener('dragstart', (ev) => {
+      if (!canEditGradingConfig()) return;
       const row = ev.target && ev.target.closest ? ev.target.closest('[data-pg-drag-sheet]') : null;
       if (!row) return;
       state.dragSheetPayload = String(row.dataset.pgDragSheet || '');
@@ -2093,6 +2125,7 @@
       if (zone) zone.classList.remove('is-drag-over');
     });
     document.addEventListener('drop', async (ev) => {
+      if (!canEditGradingConfig()) return;
       const zone = ev.target && ev.target.closest ? ev.target.closest('[data-pg-drop-bucket]') : null;
       if (!zone || !state.dragSheetPayload) return;
       const dParts = state.dragSheetPayload.split('|');
@@ -2109,6 +2142,7 @@
   }
 
   async function moveAssessmentToBucket(sheetId, cid, targetCat, onUpdate) {
+    if (!canEditGradingConfig()) return;
     const cleanCat = targetCat === 'final' ? 'final' : 'coursework';
     state.localAssessmentCategories = { ...state.localAssessmentCategories, [sheetId]: cleanCat };
     saveLocalAssessmentCategories(state.localAssessmentCategories);
@@ -2156,6 +2190,7 @@
   }
 
   async function saveCourseSplitOverride(cid, cwVal, fnVal, onUpdate) {
+    if (!canEditGradingConfig()) return;
     const cw = getRound2(cwVal);
     const fn = getRound2(fnVal);
     state.localCourseConfigs = { ...state.localCourseConfigs, [cid]: { officialCourseworkMax: cw, officialFinalMax: fn } };
@@ -2203,6 +2238,7 @@
   }
 
   async function resetCourseSplitOverride(cid, onUpdate) {
+    if (!canEditGradingConfig()) return;
     const nextLocal = { ...state.localCourseConfigs };
     if (cid) delete nextLocal[cid];
     else {

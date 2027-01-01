@@ -269,6 +269,21 @@ class Phase3HttpEndpointTests(unittest.TestCase):
         self.assertEqual(stu_after["officialFinalScore"], 40)
         self.assertEqual(stu_after["totalOfficialCourseScore"], 70)
 
+        # 8. Friend/Student distribution MUST get 403 on both config-mutation routes
+        orig_friend = masar_server.is_friend_distribution
+        try:
+            masar_server.is_friend_distribution = lambda: True
+            c_fc, _ = self._req("/api/grades/course-config", "POST", {
+                "canonicalCourseId": "linear-algebra", "officialCourseworkMax": 90, "officialFinalMax": 10,
+            })
+            c_fa, _ = self._req("/api/grades/assessment-category", "POST", {
+                "sheetId": "gs_la_mid", "category": "coursework",
+            })
+            self.assertEqual(c_fc, 403)
+            self.assertEqual(c_fa, 403)
+        finally:
+            masar_server.is_friend_distribution = orig_friend
+
 
 class Phase3StaticUiAndParityTests(unittest.TestCase):
     def test_script_wiring_and_allowlists(self):
@@ -363,6 +378,58 @@ class Phase3StaticUiAndParityTests(unittest.TestCase):
         )
         self.assertEqual(check.returncode, 0, check.stderr)
         self.assertIn("DUAL_SIG_OK", check.stdout)
+
+    def test_student_mobile_mode_is_readonly_and_ignores_tampered_local_overrides(self):
+        import subprocess
+        js_vm = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const store = {
+  'masar.courseGradeConfigs.v1': JSON.stringify({ 'programming-1': { officialCourseworkMax: 999, officialFinalMax: 0 } }),
+};
+const ctx = {
+  console,
+  location: { hostname: 'masar-c074a.web.app', protocol: 'https:' },
+  localStorage: {
+    getItem: (k) => Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null,
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  },
+  document: { querySelector: () => null, addEventListener: () => {} },
+};
+ctx.window = ctx; ctx.globalThis = ctx;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('D:/gemini/Masar/mobile/masar-grading-engine.js', 'utf8'), ctx);
+vm.runInContext(fs.readFileSync('D:/gemini/Masar/mobile/masar-personal-grades.js', 'utf8'), ctx);
+const html = ctx.MasarPersonalGrades.renderSection({
+  courses: [],
+  studentProfile: { fullName: 'Student A', universityId: '2600001' },
+  myGradesCache: {
+    ok: true,
+    needsOnboarding: false,
+    profile: { fullName: 'Student A', universityId: '2600001' },
+    courseGradeConfigs: { 'programming-1': { officialCourseworkMax: 65, officialFinalMax: 35 } },
+    assessmentCategories: {},
+    courses: [{
+      courseId: 'c1', canonicalCourseId: 'programming-1', courseName: 'Programming I', courseCode: 'CRS100',
+      color: '#6874ee', hasPublishedGrades: true, earnedTotal: 58, gradedMaxTotal: 65, percentage: 89.2,
+      assessments: [{ sheetId: 's1', name: 'Midterm', score: 58, maxScore: 65, absent: false, percentage: 89.2 }],
+    }],
+    summary: { totalEarned: 58, totalGradedMax: 65, percentage: 89.2, assessmentCount: 1, courseCount: 1 },
+  },
+});
+assert.ok(html.includes('65 / 35'), 'Must display Admin official split 65/35');
+assert.ok(!html.includes('999'), 'Must ignore tampered localStorage override');
+assert.ok(!html.includes('toggleSplitEditor'), 'Students must NOT see split editor trigger');
+assert.ok(!html.includes('moveAssessmentBucket'), 'Students must NOT see move buttons');
+assert.ok(!html.includes('draggable="true"'), 'Students must NOT drag assessments');
+assert.ok(!html.includes('resetAllSplits'), 'Students must NOT see reset button');
+console.log('READONLY_UNIFIED_OK');
+"""
+        proc = subprocess.run(["node", "-e", js_vm], capture_output=True, text=True, encoding="utf-8", check=False)
+        self.assertEqual(proc.returncode, 0, f"{proc.stdout}\n{proc.stderr}")
+        self.assertIn("READONLY_UNIFIED_OK", proc.stdout)
 
 
 if __name__ == "__main__":

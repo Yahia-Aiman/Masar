@@ -7049,6 +7049,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
             return
 
         if p == "/api/grades/course-config":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "تعديل تقسيمة الدرجات وتصنيف التقييمات متاح للأدمن فقط لتوحيد الحسبة للجميع."}, 403)
+                return
             reset_req = bool(body.get("reset"))
             raw_cid = str(body.get("canonicalCourseId") or "").strip()
             clean_cid = re.sub(r"[^a-z0-9_-]+", "-", raw_cid.lower()).strip("-")[:80] if raw_cid else ""
@@ -7125,6 +7128,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
             return
 
         if p == "/api/grades/assessment-category":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "تعديل تقسيمة الدرجات وتصنيف التقييمات متاح للأدمن فقط لتوحيد الحسبة للجميع."}, 403)
+                return
             raw_cid = str(body.get("canonicalCourseId") or "").strip()
             clean_cid = re.sub(r"[^a-z0-9_-]+", "-", raw_cid.lower()).strip("-")[:80] if raw_cid else ""
             auto_split = bool(body.get("autoUpdateSplit"))
