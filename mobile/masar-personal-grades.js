@@ -175,14 +175,49 @@
     return m ? String(m.getAttribute('content') || '').trim() : '';
   }
 
+  function getCsrfToken() {
+    if (typeof document === 'undefined') return '';
+    const m = document.querySelector('meta[name="masar-csrf"]');
+    return m ? String(m.getAttribute('content') || '').trim() : '';
+  }
+
+  function sanitizeDisplayName(raw, maxLen) {
+    const cap = Math.max(1, Number(maxLen) || 80);
+    return String(raw || '')
+      .replace(/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, cap);
+  }
+
+  function clearCache() {
+    state.data = null;
+    state.editingProfile = false;
+    state.statusMsg = '';
+    state.statusKind = 'info';
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.removeItem(LS_GRADES_CACHE);
+    } catch {}
+  }
+
   function isDesktopServerMode() {
     return typeof location !== 'undefined' && (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && Boolean(getSessionToken());
+  }
+
+  function isUniversityIdLocked(profile) {
+    const uid = String((profile && profile.universityId) || '').trim();
+    if (!uid) return false;
+    if (global.MASAR_IS_MOBILE_ADMIN) return false;
+    if (!isDesktopServerMode()) return true;
+    return Boolean(global.MASAR_IS_FRIEND_DIST);
   }
 
   function apiHeaders(extra) {
     const h = { 'Content-Type': 'application/json', ...(extra || {}) };
     const tok = getSessionToken();
+    const csrf = getCsrfToken();
     if (tok) h['X-Masar-Session'] = tok;
+    if (csrf) h['X-Masar-CSRF'] = csrf;
     if (state.adminToken) h['X-Masar-Admin-Token'] = state.adminToken;
     return h;
   }
@@ -208,20 +243,30 @@
   function renderOnboardingCard(profile, isEdit) {
     const fullName = String((profile && profile.fullName) || '');
     const uid = String((profile && profile.universityId) || '');
+    const idLocked = Boolean(isEdit && isUniversityIdLocked(profile));
     return '<section class="pg-onboard-card" aria-label="إدخال الرقم الجامعي">' +
       '<span class="pg-onboard-badge">خصوصية تامة — درجاتك أنت فقط</span>' +
-      '<h2>' + (isEdit ? 'تعديل بياناتك الجامعية' : 'اعرض درجاتك تلقائياً') + '</h2>' +
-      '<p>' + (isEdit
-        ? 'يمكنك تصحيح الاسم أو الرقم الجامعي في أي وقت. يتم تحديث درجاتك المطابقة فوراً.'
-        : 'أدخل اسمك بالكامل ورقمك الجامعي مرة واحدة فقط لعرض كل درجاتك في الكويزات والميدتيرم واللابات بشكل خاص وآمن. لن يظهر لك أي بيانات لأي طالب آخر.') + '</p>' +
+      '<h2>' + (idLocked ? 'تعديل الاسم فقط' : (isEdit ? 'تعديل بياناتك الجامعية' : 'اعرض درجاتك تلقائياً')) + '</h2>' +
+      '<p>' + (idLocked
+        ? 'الرقم الجامعي مرتبط بحسابك نهائياً ولا يمكن تغييره لحماية خصوصية الطلاب. يمكنك تعديل الاسم فقط، أو التواصل مع الأدمن إذا أردت فك الربط.'
+        : (isEdit
+          ? 'يمكنك تصحيح الاسم أو الرقم الجامعي في أي وقت. يتم تحديث درجاتك المطابقة فوراً.'
+          : 'أدخل اسمك بالكامل ورقمك الجامعي مرة واحدة فقط لعرض درجاتك بشكل خاص وآمن. تنبيه: سيتم ربط هذا الرقم بحسابك نهائياً ولا يمكن تغييره لاحقاً إلا عبر الأدمن — تأكد من كتابة رقمك الصحيح.')) + '</p>' +
       (state.statusMsg ? '<div class="pg-alert ' + esc(state.statusKind) + '">' + esc(state.statusMsg) + '</div>' : '') +
       '<form class="pg-form-grid" data-pg-form="profile">' +
       '<div class="pg-field"><label for="pgFullNameInput">الاسم بالكامل</label>' +
-      '<input id="pgFullNameInput" name="fullName" type="text" dir="auto" required maxlength="140" value="' + esc(fullName) + '" placeholder="مثال: أحمد محمد علي" /></div>' +
+      '<input id="pgFullNameInput" name="fullName" type="text" dir="auto" required maxlength="80" value="' + esc(fullName) + '" placeholder="مثال: أحمد محمد علي" /></div>' +
       '<div class="pg-field"><label for="pgUnivIdInput">الرقم الجامعي (University ID)</label>' +
-      '<input id="pgUnivIdInput" name="universityId" type="text" dir="ltr" required maxlength="15" value="' + esc(uid) + '" placeholder="مثال: 2505065" /></div>' +
+      '<input id="pgUnivIdInput" name="universityId" type="text" dir="ltr" required maxlength="15" value="' + esc(uid) + '" placeholder="مثال: 2505065"' + (idLocked ? ' readonly disabled aria-readonly="true"' : '') + ' />' +
+      (idLocked ? '<small style="color:var(--sub);font-size:.76rem">الرقم الجامعي مقفول ومرتبط بحسابك نهائياً</small>' : '') +
+      '</div>' +
+      ((!isDesktopServerMode() && !idLocked && !global.MASAR_IS_MOBILE_ADMIN && global.MASAR_REQUIRE_CLAIM_CODE)
+        ? '<div class="pg-field"><label for="pgClaimCodeInput">كود التفعيل السري (Claim Code)</label>' +
+          '<input id="pgClaimCodeInput" name="claimCode" type="text" dir="ltr" required minlength="6" maxlength="12" autocomplete="one-time-code" placeholder="مثال: A7K9M2P4" />' +
+          '<small style="color:var(--sub);font-size:.76rem">احصل على كود التفعيل الخاص بك من الأدمن لحماية رقمك الجامعي</small></div>'
+        : '') +
       '<div class="pg-btn-row">' +
-      '<button type="submit" class="pg-btn pg-btn-primary"' + (state.busy ? ' disabled' : '') + '>' + (state.busy ? 'جاري الحفظ...' : (isEdit ? 'حفظ التعديل وعرض درجاتي' : 'حفظ وعرض درجاتي')) + '</button>' +
+      '<button type="submit" class="pg-btn pg-btn-primary"' + (state.busy ? ' disabled' : '') + '>' + (state.busy ? 'جاري الحفظ...' : (idLocked ? 'حفظ الاسم' : (isEdit ? 'حفظ التعديل وعرض درجاتي' : 'ربط وعرض درجاتي'))) + '</button>' +
       (isEdit ? '<button type="button" class="pg-btn" data-pg-act="cancelEditProfile">إلغاء</button>' : '') +
       (isDesktopServerMode() ? '<button type="button" class="pg-btn" data-pg-act="toggleAdmin">رفع شيت درجات (Admin)</button>' : '') +
       '</div></form></section>';
@@ -275,7 +320,8 @@
         '<p style="margin:0;color:var(--sub);font-size:.84rem">أدخل كلمة مرور الأدمن لرفع ملفات PDF أو Excel أو CSV. لا يُحفظ الملف الكامل للطلاب أبداً.</p>' +
         (state.adminError ? '<div class="pg-alert err">' + esc(state.adminError) + '</div>' : '') +
         '<form class="pg-btn-row" data-pg-form="adminLogin">' +
-        '<input type="password" name="passcode" required placeholder="كلمة مرور الأدمن" style="flex:1;min-width:180px;height:38px;padding:0 12px;border-radius:10px;border:1px solid rgba(255,255,255,.14);background:rgba(11,12,18,.88);color:var(--text);" />' +
+        '<input type="text" name="username" autocomplete="username" placeholder="اسم مستخدم الأدمن (إن وُجد)" style="flex:1;min-width:160px;height:38px;padding:0 12px;border-radius:10px;border:1px solid rgba(255,255,255,.14);background:rgba(11,12,18,.88);color:var(--text);" />' +
+        '<input type="password" name="passcode" required autocomplete="current-password" placeholder="كلمة مرور الأدمن" style="flex:1;min-width:180px;height:38px;padding:0 12px;border-radius:10px;border:1px solid rgba(255,255,255,.14);background:rgba(11,12,18,.88);color:var(--text);" />' +
         '<button type="submit" class="pg-btn pg-btn-primary"' + (state.busy ? ' disabled' : '') + '>فتح لوحة الأدمن</button>' +
         '</form></section>';
     }
@@ -463,15 +509,16 @@
     const summary = (activeData && activeData.summary) || { totalEarned: 0, totalGradedMax: 0, percentage: 0, assessmentCount: 0, courseCount: 0 };
     const initial = (profile.fullName || 'م').trim().charAt(0).toUpperCase();
 
+    const idLocked = isUniversityIdLocked(profile);
     const idBar = '<div class="pg-id-bar">' +
       '<div class="pg-id-info">' +
       '<span class="pg-avatar" aria-hidden="true">' + esc(initial) + '</span>' +
       '<div class="pg-id-meta"><strong><bdi>' + esc(profile.fullName || 'طالب مسار') + '</bdi></strong>' +
       '<span><bdi dir="ltr">ID: ' + esc(profile.universityId) + '</bdi>' +
-      (state.offlineUsed ? '<span class="pg-pill-offline">أوفلاين — آخر نسخة محفوظة</span>' : '<span class="pg-pill-offline">خاص بك فقط</span>') +
+      (state.offlineUsed ? '<span class="pg-pill-offline">أوفلاين — آخر نسخة محفوظة</span>' : (idLocked ? '<span class="pg-pill-offline">مرتبط بحسابك 🔒</span>' : '<span class="pg-pill-offline">خاص بك فقط</span>')) +
       '</span></div></div>' +
       '<div class="pg-btn-row" style="margin-top:0">' +
-      '<button type="button" class="pg-btn" data-pg-act="editProfile">تعديل البيانات</button>' +
+      '<button type="button" class="pg-btn" data-pg-act="editProfile">' + (idLocked ? 'تعديل الاسم' : 'تعديل البيانات') + '</button>' +
       '<button type="button" class="pg-btn" data-pg-act="refresh"' + (state.loading ? ' disabled aria-busy="true"' : '') + '>' +
       (state.loading ? '<span class="pg-spin" aria-hidden="true"></span> جاري التحديث...' : 'تحديث') + '</button>' +
       (isDesktopServerMode() ? '<button type="button" class="pg-btn pg-btn-primary" data-pg-act="toggleAdmin">رفع شيت درجات (Admin)</button>' : '') +
@@ -948,8 +995,13 @@
       const ctx = (getCtx && getCtx()) || {};
 
       if (kind === 'profile') {
-        const fullName = String(form.fullName ? form.fullName.value : '').trim();
-        const universityId = String(form.universityId ? form.universityId.value : '').trim();
+        const activeProfile = (state.data && state.data.profile) || (loadOfflineCache() && loadOfflineCache().profile) || {};
+        const idLocked = isUniversityIdLocked(activeProfile);
+        const fullName = sanitizeDisplayName(form.fullName ? form.fullName.value : '', 80);
+        const universityId = idLocked
+          ? String(activeProfile.universityId || '').trim()
+          : String(form.universityId ? form.universityId.value : '').trim();
+        const claimCode = form.claimCode ? String(form.claimCode.value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12) : '';
         if (!fullName || !universityId) return;
         state.busy = true;
         state.statusMsg = '';
@@ -967,7 +1019,7 @@
               saveOfflineCache(data.personalGrades);
               if (ctx.onProfileSaved) ctx.onProfileSaved(data.profile, data.personalGrades);
               state.editingProfile = false;
-              state.statusMsg = 'تم حفظ بياناتك الجامعية بنجاح ✓';
+              state.statusMsg = idLocked ? 'تم تحديث الاسم بنجاح ✓' : 'تم حفظ بياناتك الجامعية بنجاح ✓';
               state.statusKind = 'ok';
             } else {
               state.statusMsg = data.error || 'بيانات غير صالحة.';
@@ -980,19 +1032,37 @@
               state.statusKind = 'err';
               return;
             }
-            const prof = { fullName, universityId: cleanId, updatedAt: new Date().toISOString() };
-            const prevCached = loadOfflineCache();
-            const sameStudent = Boolean(prevCached && prevCached.profile && normalizeClientUniversityId(prevCached.profile.universityId) === cleanId);
-            const base = sameStudent
-              ? prevCached
-              : { ok: true, courses: [], summary: { totalEarned: 0, totalGradedMax: 0, percentage: 0, assessmentCount: 0, courseCount: 0 } };
-            const next = { ...base, needsOnboarding: false, profile: prof };
-            state.data = next;
-            saveOfflineCache(next);
-            if (ctx.onProfileSaved) ctx.onProfileSaved(prof, next);
-            state.editingProfile = false;
-            state.statusMsg = 'تم حفظ رقمك الجامعي ✓';
-            state.statusKind = 'ok';
+            if (typeof ctx.onClaimProfile === 'function') {
+              const claimRes = await ctx.onClaimProfile(fullName, cleanId, claimCode);
+              if (!claimRes || !claimRes.ok) {
+                if (claimRes && claimRes.lockedUniversityId) {
+                  state.editingProfile = false;
+                  if (claimRes.data) {
+                    state.data = claimRes.data;
+                    saveOfflineCache(claimRes.data);
+                  }
+                }
+                state.statusMsg = (claimRes && claimRes.error) || 'تعذر ربط الرقم الجامعي بحسابك.';
+                state.statusKind = 'err';
+                return;
+              }
+              const prof = claimRes.profile || { fullName, universityId: cleanId, locked: true, updatedAt: new Date().toISOString() };
+              const next = claimRes.data || {
+                ok: true,
+                needsOnboarding: false,
+                profile: prof,
+                courses: [],
+                summary: { totalEarned: 0, totalGradedMax: 0, percentage: 0, assessmentCount: 0, courseCount: 0 },
+              };
+              state.data = next;
+              saveOfflineCache(next);
+              state.editingProfile = false;
+              state.statusMsg = idLocked ? 'تم تحديث الاسم بنجاح ✓' : 'تم ربط رقمك الجامعي بحسابك بنجاح ✓';
+              state.statusKind = 'ok';
+            } else {
+              state.statusMsg = 'تعذر التحقق من ربط الرقم الجامعي — حدّث التطبيق وسجّل الدخول بحساب جوجل.';
+              state.statusKind = 'err';
+            }
           }
         } catch {
           state.statusMsg = 'تعذر حفظ البيانات — حاول مجدداً.';
@@ -1002,6 +1072,7 @@
           triggerRender();
         }
       } else if (kind === 'adminLogin') {
+        const username = String(form.username ? form.username.value : '').trim();
         const passcode = String(form.passcode ? form.passcode.value : '').trim();
         state.busy = true;
         state.adminError = '';
@@ -1010,7 +1081,7 @@
           const resp = await fetch('/api/catalog/admin/login', {
             method: 'POST',
             headers: apiHeaders(),
-            body: JSON.stringify({ passcode }),
+            body: JSON.stringify({ username, passcode }),
           });
           const data = await resp.json().catch(() => ({}));
           if (resp.ok && data.token) {
@@ -1295,6 +1366,9 @@
     saveOfflineCache,
     loadOfflineCache,
     normalizeClientUniversityId,
+    isUniversityIdLocked,
+    sanitizeDisplayName,
+    clearCache,
     toAsciiDigits,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

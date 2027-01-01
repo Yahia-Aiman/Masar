@@ -239,6 +239,20 @@
     };
   }
 
+  async function clearAll() {
+    try {
+      const db = await openDb();
+      const tx = db.transaction(['kv', 'files', 'outbox'], 'readwrite');
+      tx.objectStore('kv').clear();
+      tx.objectStore('files').clear();
+      tx.objectStore('outbox').clear();
+      await txDone(tx);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   window.MasarIDB = {
     getKV,
     setKV,
@@ -250,5 +264,6 @@
     listOutbox,
     flushOutbox,
     getStorageStats,
+    clearAll,
   };
 })();

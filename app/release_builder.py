@@ -73,8 +73,22 @@ ALLOWED_UI_EXTS = {
 }
 
 FORBIDDEN_ARCHIVE_SEGMENTS = {"data", "tests", ".git", "__pycache__"}
-FORBIDDEN_ARCHIVE_TOKENS = ("masar_db.json", "masar_db_corrupt_", "masar.log", "firestore.rules", ".env", ".pem", ".key")
-SENSITIVE_BUNDLED_EXTS = {".env", ".pem", ".key", ".log"}
+FORBIDDEN_ARCHIVE_TOKENS = (
+    "masar_db.json",
+    "masar_db_corrupt_",
+    "masar.log",
+    "firestore.rules",
+    ".env",
+    ".pem",
+    ".key",
+    "serviceaccount",
+    "firebase-adminsdk",
+    "google-services.json",
+    "credentials.json",
+    "grade_sheets",
+    "student_grades",
+)
+SENSITIVE_BUNDLED_EXTS = {".env", ".pem", ".key", ".log", ".p12", ".pfx"}
 
 
 def _safe_source_file(path: Path, base_dir: Path) -> bool:

@@ -138,6 +138,12 @@
     sidebarOpen: false,
     adminToken: '',
     hasPasscode: true,
+    hasUsername: false,
+    adminUsername: '',
+    cloudAdminEmail: '',
+    cloudAdminUid: '',
+    adminUids: [],
+    ownerUid: '',
     unlocked: false,
     desktopAvailable: true,
     studio: { items: [], versions: [], schedules: [], activityLog: [], autosave: {} },
@@ -200,10 +206,18 @@
     return m ? String(m.getAttribute('content') || '').trim() : '';
   }
 
+  function getCsrfToken() {
+    if (typeof document === 'undefined') return '';
+    const m = document.querySelector('meta[name="masar-csrf"]');
+    return m ? String(m.getAttribute('content') || '').trim() : '';
+  }
+
   function apiHeaders(extra) {
     const h = { 'Content-Type': 'application/json', ...(extra || {}) };
     const sess = getSessionToken();
+    const csrf = getCsrfToken();
     if (sess) h['X-Masar-Session'] = sess;
+    if (csrf) h['X-Masar-CSRF'] = csrf;
     if (state.adminToken) h['X-Masar-Admin-Token'] = state.adminToken;
     return h;
   }
@@ -720,7 +734,16 @@
       }
       state.desktopAvailable = true;
       state.hasPasscode = Boolean(st.data.hasPasscode);
+      state.hasUsername = Boolean(st.data.hasUsername);
+      state.requireClaimCode = Boolean(st.data.requireClaimCode);
       state.unlocked = Boolean(st.data.unlocked);
+      if (state.unlocked) {
+        if (st.data.adminUsername !== undefined) state.adminUsername = String(st.data.adminUsername || '');
+        if (st.data.cloudAdminEmail !== undefined) state.cloudAdminEmail = String(st.data.cloudAdminEmail || '');
+        if (st.data.cloudAdminUid !== undefined) state.cloudAdminUid = String(st.data.cloudAdminUid || '');
+        if (Array.isArray(st.data.adminUids)) state.adminUids = st.data.adminUids.map(String);
+        if (st.data.ownerUid !== undefined) state.ownerUid = String(st.data.ownerUid || '');
+      }
       if (state.unlocked) {
         const [res, csRes, gsRes] = await Promise.all([
           apiReq('GET', '/api/admin/studio/state'),
@@ -974,7 +997,10 @@
       '<small class="muted">وضع إداري معزول عن بيانات الطالب</small></div></div>' +
       '<p class="muted" style="margin:0;font-size:13px">' + (mode === 'setup' ? 'عيّن كلمة مرور الأدمن لحماية التعديلات والنشر.' : 'أدخل كلمة مرور الأدمن للمتابعة.') + '</p>' +
       '<form data-mas-form="auth" data-auth-mode="' + mode + '">' +
-      '<label class="field">كلمة مرور الأدمن<input type="password" name="passcode" required minlength="4" autocomplete="current-password" placeholder="••••"></label>' +
+      ((mode === 'setup' || state.hasUsername)
+        ? '<label class="field">' + (mode === 'setup' ? 'اسم المستخدم (اختياري — يُنصح به للدخول بدون جيميل)' : 'اسم المستخدم') + '<input type="text" name="username"' + (mode === 'login' ? ' required' : '') + ' autocomplete="username" dir="ltr" placeholder="admin_user"></label>'
+        : '') +
+      '<label class="field">كلمة مرور الأدمن' + (mode === 'setup' ? ' (12 حرفاً/رقماً على الأقل)' : '') + '<input type="password" name="passcode" required minlength="' + (mode === 'setup' ? '12' : '1') + '" autocomplete="current-password" placeholder="••••••••••••"></label>' +
       (state.error ? '<p style="color:var(--mas-bad);font-size:13px;margin:8px 0 0">' + esc(state.error) + '</p>' : '') +
       '<div class="row wrap" style="margin-top:14px">' +
       '<button type="submit" class="primary grow">' + (mode === 'setup' ? 'حفظ والدخول' : 'دخول الإدارة') + '</button>' +
@@ -1984,7 +2010,15 @@
         '<input class="mas-filter-input" style="flex:1;min-width:220px" dir="ltr" data-mas-claim-id="1" placeholder="اكتب الرقم الجامعي (مثال: 2605560)" value="' + esc(state.claimStudentId) + '" aria-label="الرقم الجامعي">' +
         '<button type="button" class="outline" style="height:36px;padding:0 14px" data-mas="checkGradeClaim"' + (state.claimBusy ? ' disabled' : '') + '>' + (state.claimBusy ? 'جاري التنفيذ...' : 'فحص الربط') + '</button>' +
         '<button type="button" class="primary" style="height:36px;padding:0 14px" data-mas="resetGradeClaim"' + (state.claimBusy ? ' disabled' : '') + '>فك الربط الآن</button>' +
-        '</div>' + claimResultHtml + '</section>';
+        '</div>' + claimResultHtml + '</section>' +
+        '<section class="mas-card-panel" style="max-width:760px;margin-top:14px">' +
+        '<div class="mas-panel-head"><div><h2>أكواد تفعيل الرقم الجامعي (Claim Codes — منع حجز أرقام الآخرين)</h2>' +
+        '<small>عند التفعيل، لا يستطيع أي طالب ربط رقمه الجامعي إلا بعد إدخال كود التفعيل السري الخاص به.</small></div>' +
+        '<span class="mas-pill ' + (state.requireClaimCode ? 'is-ok' : '') + '">' + (state.requireClaimCode ? 'مفعّل' : 'اختياري (متوقف)') + '</span></div>' +
+        '<div class="row tight wrap">' +
+        '<button type="button" class="' + (state.requireClaimCode ? 'outline' : 'primary') + '" data-mas="toggleClaimPolicy">' + (state.requireClaimCode ? 'إيقاف اشتراط كود التفعيل' : 'تفعيل اشتراط كود التفعيل') + '</button>' +
+        '<button type="button" class="outline" data-mas="downloadClaimCodesCsv">تصدير الأكواد (CSV للتوزيع الخاص)</button>' +
+        '</div></section>';
     } else {
       html += renderUsersSubTab();
     }
@@ -2542,11 +2576,43 @@
           : '<small class="muted">النسخ المحلية تُحفظ بأمان عبر خادم مسار ويمكنك تنزيل نسخة JSON كاملة في أي وقت.</small>') +
         '</section>' +
 
-        /* 6. Admin Session & Security */
+        /* 6. Admin Session, Username/Password & Cloud Admin Accounts */
         '<section class="mas-card-panel">' +
-        '<div class="mas-panel-head"><div><h2>الأمان وإدارة جلسة الأدمن</h2><small>سياسة المسودات المعزولة وقفل وضع الإدارة</small></div></div>' +
-        '<small class="muted">كل التعديلات داخل Admin Studio تُحفظ كمسودة أولاً ولا تظهر للطلاب إلا بعد نشر صريح. إعدادات الطالب معزولة تماماً عن أدوات الإدارة.</small>' +
+        '<div class="mas-panel-head"><div><h2>تغيير اسم المستخدم وكلمة مرور الأدمن</h2><small>دخول مستقل عن الجيميل · الحد الأدنى 12 حرفاً/رقماً لضمان الحماية</small></div>' +
+        (state.cloudAdminEmail ? '<span class="mas-pill is-ok" dir="ltr">' + esc(state.cloudAdminEmail) + '</span>' : '') + '</div>' +
+        '<form data-mas-form="adminCredentials" style="display:flex;flex-direction:column;gap:10px">' +
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px">' +
+        '<label class="field">اسم المستخدم (Username)<input type="text" name="newUsername" dir="ltr" value="' + esc(state.adminUsername || '') + '" placeholder="admin_user" autocomplete="username"></label>' +
+        '<label class="field">كلمة المرور الحالية<input type="password" name="currentPasscode" required autocomplete="current-password" placeholder="••••••••••••"></label>' +
+        '<label class="field">كلمة المرور الجديدة (12 خانة فأكثر)<input type="password" name="newPasscode" minlength="12" autocomplete="new-password" placeholder="اتركها فارغة لو لم تغيّرها"></label>' +
+        '<label class="field">تأكيد كلمة المرور الجديدة<input type="password" name="confirmPasscode" minlength="12" autocomplete="new-password" placeholder="أعد كتابة الجديدة"></label>' +
+        '</div>' +
+        '<label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mas-sub)">' +
+        '<input type="checkbox" name="syncCloudAdmin" checked>مزامنة الحساب على السحابة للدخول من الموبايل باسم المستخدم وكلمة المرور (مستقل عن الجيميل)</label>' +
+        (state.adminUsername
+          ? '<label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--mas-warn,#fbbf24)">' +
+            '<input type="checkbox" name="confirmClearUsername">أؤكد إزالة اسم المستخدم وتعطيل حساب السحابة عند ترك الحقل فارغاً</label>'
+          : '') +
         '<div class="row tight wrap">' +
+        '<button type="submit" class="primary">تحديث بيانات دخول الأدمن</button>' +
+        '</div></form></section>' +
+
+        '<section class="mas-card-panel">' +
+        '<div class="mas-panel-head"><div><h2>حسابات الأدمن المصرّح لها على السحابة (config/admins)</h2><small>معزولة تماماً عن القراءة العامة · يتطلب تأكيد كلمة المرور الحالية لأي تعديل</small></div></div>' +
+        '<div class="mas-diff-row"><div><strong>الحساب الأساسي (Owner UID)</strong><br><small class="muted" dir="ltr">' + esc(state.ownerUid || 'غير متصل') + '</small></div><span class="mas-pill is-ok">أساسي</span></div>' +
+        (Array.isArray(state.adminUids) && state.adminUids.length
+          ? state.adminUids.map((u) => (
+              '<div class="mas-diff-row"><div><strong>أدمن إضافي</strong>' + (u === state.cloudAdminUid ? ' <small class="muted">(حساب اليوزر والباسورد)</small>' : '') + '<br><small class="muted" dir="ltr">' + esc(u) + '</small></div>' +
+              '<button type="button" class="danger" style="height:28px;padding:0 10px;font-size:12px" data-mas="removeAdminUid" data-v="' + esc(u) + '">إزالة</button></div>'
+            )).join('')
+          : '<small class="muted">لا توجد حسابات أدمن إضافية بعد — فعّل خيار «مزامنة الحساب على السحابة» بالأعلى لإضافة حسابك المستقل تلقائياً.</small>') +
+        '<div class="row tight wrap" style="margin-top:6px">' +
+        '<input type="password" id="masAdminUidsCurrentPass" autocomplete="current-password" class="mas-filter-input" style="min-width:190px" placeholder="كلمة مرور الأدمن الحالية للتأكيد">' +
+        '<input type="text" id="masNewAdminUid" dir="ltr" class="mas-filter-input" style="flex:1;min-width:200px" placeholder="أضف UID لحساب جوجل آخر (اختياري)">' +
+        '<button type="button" class="outline" data-mas="addAdminUid">إضافة UID أدمن</button>' +
+        '</div>' +
+        '<div class="row tight wrap" style="margin-top:8px">' +
+        '<button type="button" class="outline" data-mas="migrateAdminConfig">ترحيل config/admins من public/catalog</button>' +
         '<button type="button" class="outline" data-mas="refresh">تحديث البيانات من الخادم</button>' +
         '<button type="button" class="outline" data-mas="close">العودة لوضع الطالب</button>' +
         '<button type="button" class="danger" data-mas="lock">قفل وضع الإدارة فوراً</button>' +
@@ -3325,13 +3391,87 @@
       global.dispatchEvent(new CustomEvent('masar:copy-firestore-rules'));
       showToast('تم إرسال أمر نسخ قواعد Firestore المحدثة ✓');
     }
+    else if (act === 'addAdminUid') {
+      const inp = rootEl && rootEl.querySelector('#masNewAdminUid');
+      const pwInp = rootEl && rootEl.querySelector('#masAdminUidsCurrentPass');
+      const uid = inp ? String(inp.value || '').trim() : '';
+      const currentPasscode = pwInp ? String(pwInp.value || '').trim() : '';
+      if (!uid) { showToast('أدخل UID أولاً'); return; }
+      if (!currentPasscode) { showToast('أدخل كلمة مرور الأدمن الحالية للتأكيد'); return; }
+      const r = await apiReq('POST', '/api/admin/studio/admin-uids', { action: 'add', uid, currentPasscode });
+      if (r.ok && r.data && r.data.ok) {
+        state.adminUids = Array.isArray(r.data.adminUids) ? r.data.adminUids : state.adminUids;
+        if (inp) inp.value = '';
+        if (pwInp) pwInp.value = '';
+        showToast(r.data.pushedToCloud ? 'تمت إضافة الأدمن وحفظ config/admins ✓' : 'تمت الإضافة محلياً — تأكد من الاتصال بالسحابة');
+        render();
+      } else {
+        showToast((r.data && r.data.error) || 'تعذرت إضافة الأدمن');
+      }
+    }
+    else if (act === 'removeAdminUid' && v) {
+      const pwInp = rootEl && rootEl.querySelector('#masAdminUidsCurrentPass');
+      const currentPasscode = pwInp ? String(pwInp.value || '').trim() : '';
+      if (!currentPasscode) { showToast('أدخل كلمة مرور الأدمن الحالية للتأكيد قبل الإزالة'); return; }
+      const r = await apiReq('POST', '/api/admin/studio/admin-uids', { action: 'remove', uid: v, currentPasscode });
+      if (r.ok && r.data && r.data.ok) {
+        state.adminUids = Array.isArray(r.data.adminUids) ? r.data.adminUids : [];
+        if (pwInp) pwInp.value = '';
+        const revWarn = r.data.tokensRevocation && !r.data.tokensRevocation.revoked && r.data.tokensRevocation.warning;
+        showToast(revWarn ? ('تمت الإزالة ✓ · ' + r.data.tokensRevocation.warning) : 'تمت إزالة حساب الأدمن ✓');
+        render();
+      } else {
+        showToast((r.data && r.data.error) || 'تعذرت الإزالة');
+      }
+    }
+    else if (act === 'migrateAdminConfig') {
+      const r = await apiReq('POST', '/api/admin/studio/migrate-admin-config', {});
+      if (r.ok && r.data && r.data.ok) {
+        state.adminUids = Array.isArray(r.data.adminUids) ? r.data.adminUids : state.adminUids;
+        showToast('تم ترحيل صلاحيات الأدمن إلى config/admins بأمان ✓');
+        render();
+      } else {
+        showToast((r.data && r.data.error) || 'تعذر الترحيل');
+      }
+    }
+    else if (act === 'toggleClaimPolicy') {
+      const nextFlag = !state.requireClaimCode;
+      const r = await apiReq('POST', '/api/grades/admin/claim-policy', { requireClaimCode: nextFlag });
+      if (r.ok && r.data && r.data.ok) {
+        state.requireClaimCode = Boolean(r.data.requireClaimCode);
+        showToast(state.requireClaimCode ? 'تم تفعيل اشتراط كود التفعيل السري ✓' : 'تم إيقاف اشتراط كود التفعيل ✓');
+        render();
+      } else {
+        showToast((r.data && r.data.error) || 'تعذر تحديث سياسة كود التفعيل');
+      }
+    }
+    else if (act === 'downloadClaimCodesCsv') {
+      try {
+        const resp = await fetch('/api/grades/admin/claim-codes.csv', { headers: apiHeaders() });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const blob = await resp.blob();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'masar-student-claim-codes.csv';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+        showToast('تم تصدير ملف أكواد التفعيل (CSV) — وزّعه بخصوصية ✓');
+      } catch {
+        showToast('تعذر تصدير ملف أكواد التفعيل');
+      }
+    }
     else if (act === 'tab') { state.tab = v; state.pageNo = 0; state.selected.clear(); render(); }
     else if (act === 'toggleLayout') { state.layout = state.layout === 'rows' ? 'cards' : 'rows'; render(); }
     else if (act === 'pgPrev') { state.pageNo = Math.max(0, state.pageNo - 1); render(); }
     else if (act === 'pgNext') { state.pageNo++; render(); }
     else if (act === 'clearSel') { state.selected.clear(); render(); }
     else if (act === 'refresh') refreshState();
-    else if (act === 'lock') { state.unlocked = false; state.adminToken = ''; closeDrawer(); render(); }
+    else if (act === 'lock') {
+      await apiReq('POST', '/api/catalog/admin/logout', {}).catch(() => {});
+      state.unlocked = false; state.adminToken = ''; closeDrawer(); render();
+    }
     else if (act === 'new') openEditDrawer(null, v);
     else if (act === 'edit') openEditDrawer(getItems('', false).find((x) => x.id === v) || null);
     else if (act === 'inlineStart') { state.inlineId = v; render(); }
@@ -3759,17 +3899,56 @@
     const kind = form.dataset.masForm;
     if (kind === 'auth') {
       const mode = form.dataset.authMode || 'login';
+      const username = form.elements.username ? String(form.elements.username.value || '').trim() : '';
       const passcode = String(form.elements.passcode.value || '');
-      const res = await apiReq('POST', '/api/catalog/admin/' + (mode === 'setup' ? 'setup' : 'login'), { passcode });
+      const res = await apiReq('POST', '/api/catalog/admin/' + (mode === 'setup' ? 'setup' : 'login'), { username, passcode });
       if (res.ok && res.data && res.data.token) {
         state.adminToken = String(res.data.token);
         state.unlocked = true;
         state.hasPasscode = true;
+        if (res.data.hasUsername !== undefined) state.hasUsername = Boolean(res.data.hasUsername);
+        if (res.data.adminUsername !== undefined) state.adminUsername = String(res.data.adminUsername || '');
         state.error = '';
         await refreshState();
       } else {
-        state.error = (res.data && res.data.error) || 'كلمة المرور غير صحيحة';
+        state.error = (res.data && res.data.error) || 'بيانات الدخول غير صحيحة';
         render();
+      }
+    } else if (kind === 'adminCredentials') {
+      const newUsername = String(form.elements.newUsername?.value || '').trim().toLowerCase();
+      const currentPasscode = String(form.elements.currentPasscode?.value || '').trim();
+      const newPasscode = String(form.elements.newPasscode?.value || '').trim();
+      const confirmPasscode = String(form.elements.confirmPasscode?.value || '').trim();
+      const syncCloudAdmin = Boolean(form.elements.syncCloudAdmin && form.elements.syncCloudAdmin.checked);
+      const confirmClearUsername = Boolean(form.elements.confirmClearUsername && form.elements.confirmClearUsername.checked);
+      if (newPasscode && newPasscode !== confirmPasscode) {
+        showToast('كلمتا المرور الجديدتان غير متطابقتين');
+        return;
+      }
+      const r = await apiReq('POST', '/api/catalog/admin/credentials', {
+        newUsername,
+        currentPasscode,
+        newPasscode,
+        syncCloudAdmin,
+        confirmClearUsername,
+      });
+      if (r.ok && r.data && r.data.ok) {
+        if (r.data.token) state.adminToken = String(r.data.token);
+        state.adminUsername = String(r.data.adminUsername || '');
+        state.hasUsername = Boolean(r.data.hasUsername);
+        const cs = r.data.cloudSync;
+        if (r.data.cloudWarning) {
+          showToast('⚠️ ' + r.data.cloudWarning);
+        } else if (cs && cs.ok) {
+          showToast('تم تحديث بيانات الأدمن ومزامنتها على السحابة وتدوير الجلسات ✓');
+        } else if (cs && !cs.ok && cs.error) {
+          showToast('تم التحديث محلياً ✓ · تنبيه السحابة: ' + cs.error);
+        } else {
+          showToast('تم تحديث بيانات دخول الأدمن وتدوير الجلسات بنجاح ✓');
+        }
+        await refreshState();
+      } else {
+        showToast((r.data && r.data.error) || 'تعذر تحديث بيانات دخول الأدمن');
       }
     } else if (kind === 'pdfLibrary') {
       const fd = new FormData(form);
@@ -4547,8 +4726,8 @@
         const rej = r.data.rejectedRows || [];
         const pv = drawerBackdrop.querySelector('#masPastePreview');
         if (pv) {
-          pv.innerHTML = '<small style="color:var(--good)">صالح: ' + (r.data.validRows || []).length + '</small> · <small style="color:var(--bad)">مرفوض: ' + rej.length + '</small>' +
-            (rej.length ? '<div style="margin-top:8px;max-height:130px;overflow:auto">' + rej.map((x) => '<div class="mas-diff-row"><small>سطر ' + x.line + ': ' + esc(x.reason) + '</small></div>').join('') + '</div>' : '');
+          pv.innerHTML = '<small style="color:var(--good)">صالح: ' + (Number((r.data.validRows || []).length) || 0) + '</small> · <small style="color:var(--bad)">مرفوض: ' + (Number(rej.length) || 0) + '</small>' +
+            (rej.length ? '<div style="margin-top:8px;max-height:130px;overflow:auto">' + rej.map((x) => '<div class="mas-diff-row"><small>سطر ' + esc(x.line) + ': ' + esc(x.reason) + '</small></div>').join('') + '</div>' : '');
         }
       } else showToast(r.data.error || 'تعذر الفحص');
     } else if (kind === 'schedule') {

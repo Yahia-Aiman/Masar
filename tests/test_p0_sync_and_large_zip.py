@@ -269,11 +269,11 @@ class TestS2PublicCatalogAndPwaV28(unittest.TestCase):
             self.assertIn('data-act="allDue" data-v="undated"', txt, rel)
             self.assertIn("const datedActive = all.filter((t) => !isDone(t) && taskLocalParts(t).hasDate);", txt, rel)
 
-    def test_pwa_v40_and_catalog_parity(self):
-        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2026.12.28.40")
+    def test_pwa_v42_and_catalog_parity(self):
+        self.assertEqual(fhd.LOCAL_VERSION_INFO["build"], "2027.01.01.43")
         ver = json.loads((ROOT / "mobile" / "version.json").read_text(encoding="utf-8"))
-        self.assertEqual(ver["build"], "2026.12.28.40")
-        self.assertIn("masar-pwa-v40", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(ver["build"], "2027.01.01.43")
+        self.assertIn("masar-pwa-v43", (ROOT / "mobile" / "sw.js").read_text(encoding="utf-8"))
         self.assertEqual(
             (ROOT / "app" / "ui" / "masar-catalog.js").read_bytes(),
             (ROOT / "mobile" / "masar-catalog.js").read_bytes(),
@@ -625,7 +625,7 @@ class TestB1ChunkedLargeZipAndResumableDrive(_IsolatedServerMixin, unittest.Test
             return e.code, json.loads(e.read().decode("utf-8"))
 
     def _setup_admin(self):
-        st, d = self._req("POST", "/api/catalog/admin/setup", {"passcode": "admin1234"})
+        st, d = self._req("POST", "/api/catalog/admin/setup", {"passcode": "AdminPass#1234"})
         self.assertEqual(st, 200, d)
         return {"X-Masar-Admin-Token": d["token"]}
 

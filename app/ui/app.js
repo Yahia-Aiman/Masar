@@ -316,6 +316,7 @@ let loadErrorMsg = '';
 let unreadDesktopAlerts = 0;
 
 const MASAR_SESSION_TOKEN = document.querySelector('meta[name="masar-token"]')?.content || '';
+const MASAR_CSRF_TOKEN = document.querySelector('meta[name="masar-csrf"]')?.content || '';
 function apiDirectUrl(path) {
   if (!MASAR_SESSION_TOKEN) return path;
   const hashIdx = path.indexOf('#');
@@ -328,6 +329,7 @@ function apiDirectUrl(path) {
 async function api(path, method = 'GET', body = null) {
   const opts = { method, headers: {} };
   if (MASAR_SESSION_TOKEN) opts.headers['X-Masar-Session'] = MASAR_SESSION_TOKEN;
+  if (MASAR_CSRF_TOKEN) opts.headers['X-Masar-CSRF'] = MASAR_CSRF_TOKEN;
   if (body !== null) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
@@ -4106,7 +4108,7 @@ function settingsDialog(tabOverride) {
       '<p class="settings-card-desc">' + (s.studentProfile?.universityId
         ? ('الاسم: ' + esc(s.studentProfile.fullName || '—') + ' · الرقم الجامعي: <bdi dir="ltr">' + esc(s.studentProfile.universityId) + '</bdi>')
         : 'أدخل اسمك ورقمك الجامعي لتظهر درجاتك الرسمية الخاصة بك فقط بخصوصية تامة.') + '</p>' +
-      '<div class="actions">' + btn('editStudentProfile', s.studentProfile?.universityId ? 'تعديل الاسم / الرقم الجامعي' : 'إدخال الرقم الجامعي', 'grades', 'control') + '</div></div>';
+      '<div class="actions">' + btn('editStudentProfile', s.studentProfile?.universityId ? (window.MASAR_IS_FRIEND_DIST ? 'تعديل الاسم (الرقم مقفول)' : 'تعديل الاسم / الرقم الجامعي') : 'إدخال الرقم الجامعي', 'grades', 'control') + '</div></div>';
 
     const adminShortcutPanel = !isFriend
       ? '<div class="panel secondary settings-admin-card">' +
@@ -4763,6 +4765,7 @@ async function action(a, v) {
       try {
         const jsonHdrs = { 'Content-Type': 'application/json' };
         if (MASAR_SESSION_TOKEN) jsonHdrs['X-Masar-Session'] = MASAR_SESSION_TOKEN;
+        if (MASAR_CSRF_TOKEN) jsonHdrs['X-Masar-CSRF'] = MASAR_CSRF_TOKEN;
         const initResp = await fetch('/api/local/import-general-zip/init', {
           method: 'POST',
           headers: jsonHdrs,
@@ -4784,6 +4787,7 @@ async function action(a, v) {
           for (let attempt = 0; attempt < 3; attempt++) {
             const binHdrs = { 'Content-Type': 'application/octet-stream' };
             if (MASAR_SESSION_TOKEN) binHdrs['X-Masar-Session'] = MASAR_SESSION_TOKEN;
+            if (MASAR_CSRF_TOKEN) binHdrs['X-Masar-CSRF'] = MASAR_CSRF_TOKEN;
             const pct = Math.min(99, Math.round((offset / Math.max(1, file.size)) * 100));
             if (resBox) resBox.textContent = 'جاري رفع ' + pct + '% (' + (offset / (1024 * 1024)).toFixed(1) + ' / ' + totalMb + ' MB)...';
             try {
@@ -5349,7 +5353,10 @@ async function action(a, v) {
       break;
     case 'exportDiagReport':
       try {
-        const resp = await fetch('/api/health/export-report', { headers: { 'X-Masar-Session': (document.querySelector('meta[name="masar-token"]')?.content || '') } });
+        const diagHdrs = { 'X-Masar-Session': (document.querySelector('meta[name="masar-token"]')?.content || '') };
+        const diagCsrf = document.querySelector('meta[name="masar-csrf"]')?.content || '';
+        if (diagCsrf) diagHdrs['X-Masar-CSRF'] = diagCsrf;
+        const resp = await fetch('/api/health/export-report', { headers: diagHdrs });
         if (!resp.ok) throw new Error('تعذر تنزيل التقرير');
         const blob = await resp.blob();
         const a = document.createElement('a');
@@ -5395,143 +5402,18 @@ async function action(a, v) {
       } catch (err) { toast(err.message); }
       break;
     case 'copyFirestoreRules': {
-      const rules = [
-        "rules_version = '2';",
-        "service cloud.firestore {",
-        "  match /databases/{database}/documents {",
-        "    match /users/{userId}/masar/state {",
-        "      allow read: if request.auth != null && request.auth.uid == userId;",
-        "      allow create, update: if request.auth != null",
-        "        && request.auth.uid == userId",
-        "        && request.resource.data.keys().hasOnly(['payloadJson', 'updatedAt', 'deviceName'])",
-        "        && request.resource.data.payloadJson is string",
-        "        && request.resource.data.payloadJson.size() <= 950000",
-        "        && request.resource.data.updatedAt is string",
-        "        && request.resource.data.updatedAt.size() <= 40",
-        "        && request.resource.data.deviceName is string",
-        "        && request.resource.data.deviceName.size() <= 120;",
-        "      allow delete: if request.auth != null && request.auth.uid == userId;",
-        "    }",
-        "    match /users/{userId}/files/{fileId} {",
-        "      allow read: if request.auth != null && request.auth.uid == userId;",
-        "      allow create, update: if request.auth != null",
-        "        && request.auth.uid == userId",
-        "        && fileId.matches('^f_[a-f0-9]{12,24}$')",
-        "        && request.resource.data.keys().hasOnly(['name', 'mimeType', 'base64Data', 'updatedAt'])",
-        "        && request.resource.data.name is string",
-        "        && request.resource.data.name.size() <= 240",
-        "        && request.resource.data.mimeType is string",
-        "        && request.resource.data.mimeType.size() <= 120",
-        "        && request.resource.data.base64Data is string",
-        "        && request.resource.data.base64Data.size() <= 850000",
-        "        && request.resource.data.updatedAt is string",
-        "        && request.resource.data.updatedAt.size() <= 40;",
-        "      allow delete: if request.auth != null && request.auth.uid == userId;",
-        "    }",
-        "    match /public/catalog {",
-        "      allow read: if request.auth != null;",
-        "      allow create: if request.auth != null",
-        "        && request.resource.data.keys().hasOnly(['payloadJson', 'version', 'updatedAt', 'ownerUid'])",
-        "        && request.resource.data.ownerUid == request.auth.uid",
-        "        && request.resource.data.version is int",
-        "        && request.resource.data.updatedAt is string",
-        "        && request.resource.data.updatedAt.size() <= 40",
-        "        && request.resource.data.payloadJson is string",
-        "        && request.resource.data.payloadJson.size() <= 900000;",
-        "      allow update: if request.auth != null",
-        "        && resource.data.ownerUid == request.auth.uid",
-        "        && request.resource.data.ownerUid == request.auth.uid",
-        "        && request.resource.data.keys().hasOnly(['payloadJson', 'version', 'updatedAt', 'ownerUid'])",
-        "        && request.resource.data.version is int",
-        "        && request.resource.data.updatedAt is string",
-        "        && request.resource.data.updatedAt.size() <= 40",
-        "        && request.resource.data.payloadJson is string",
-        "        && request.resource.data.payloadJson.size() <= 900000;",
-        "      allow delete: if request.auth != null && resource.data.ownerUid == request.auth.uid;",
-        "    }",
-        "    match /student_grades/{studentId} {",
-        "      allow list: if false;",
-        "      allow get: if request.auth != null",
-        "        && studentId.matches('^[A-Z0-9]{4,15}$')",
-        "        && (",
-        "          resource == null",
-        "          || resource.data.ownerUid == request.auth.uid",
-        "          || !('claimedUid' in resource.data)",
-        "          || resource.data.claimedUid == ''",
-        "          || resource.data.claimedUid == request.auth.uid",
-        "        );",
-        "      allow create: if request.auth != null",
-        "        && studentId.matches('^[A-Z0-9]{4,15}$')",
-        "        && request.resource.data.keys().hasOnly(['universityId', 'ownerUid', 'claimedUid', 'payloadJson', 'syncedAt'])",
-        "        && request.resource.data.ownerUid == request.auth.uid",
-        "        && request.resource.data.universityId == studentId",
-        "        && request.resource.data.payloadJson is string",
-        "        && request.resource.data.payloadJson.size() <= 200000",
-        "        && request.resource.data.syncedAt is string",
-        "        && request.resource.data.syncedAt.size() <= 40;",
-        "      allow update: if request.auth != null",
-        "        && studentId.matches('^[A-Z0-9]{4,15}$')",
-        "        && (",
-        "          (",
-        "            resource.data.ownerUid == request.auth.uid",
-        "            && request.resource.data.ownerUid == request.auth.uid",
-        "            && request.resource.data.universityId == studentId",
-        "            && request.resource.data.keys().hasOnly(['universityId', 'ownerUid', 'claimedUid', 'payloadJson', 'syncedAt'])",
-        "            && request.resource.data.payloadJson is string",
-        "            && request.resource.data.payloadJson.size() <= 200000",
-        "            && request.resource.data.syncedAt is string",
-        "            && request.resource.data.syncedAt.size() <= 40",
-        "          )",
-        "          || (",
-        "            (!('claimedUid' in resource.data) || resource.data.claimedUid == '')",
-        "            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimedUid'])",
-        "            && request.resource.data.claimedUid == request.auth.uid",
-        "          )",
-        "        );",
-        "      allow delete: if request.auth != null && resource.data.ownerUid == request.auth.uid;",
-        "    }",
-        "    match /user_presence/{userId} {",
-        "      allow get: if request.auth != null",
-        "        && (",
-        "          request.auth.uid == userId",
-        "          || (exists(/databases/$(database)/documents/public/catalog)",
-        "              && get(/databases/$(database)/documents/public/catalog).data.ownerUid == request.auth.uid)",
-        "        );",
-        "      allow list: if request.auth != null",
-        "        && exists(/databases/$(database)/documents/public/catalog)",
-        "        && get(/databases/$(database)/documents/public/catalog).data.ownerUid == request.auth.uid;",
-        "      allow create, update: if request.auth != null",
-        "        && request.auth.uid == userId",
-        "        && request.resource.data.keys().hasOnly([",
-        "          'uid', 'displayName', 'email', 'appBuild', 'deviceType', 'catalogVersion',",
-        "          'enrolledCount', 'enrolledCourseIds', 'enrolledCourseNames',",
-        "          'hasUniversityId', 'lastSeenAt', 'lastSyncAt', 'lastSyncError', 'diagNote'",
-        "        ])",
-        "        && request.resource.data.uid == request.auth.uid",
-        "        && request.resource.data.displayName is string && request.resource.data.displayName.size() <= 120",
-        "        && request.resource.data.email is string && request.resource.data.email.size() <= 160",
-        "        && request.resource.data.appBuild is string && request.resource.data.appBuild.size() <= 40",
-        "        && request.resource.data.deviceType is string && request.resource.data.deviceType.size() <= 40",
-        "        && request.resource.data.catalogVersion is int",
-        "        && request.resource.data.enrolledCount is int",
-        "        && request.resource.data.enrolledCourseIds is list && request.resource.data.enrolledCourseIds.size() <= 60",
-        "        && request.resource.data.enrolledCourseNames is list && request.resource.data.enrolledCourseNames.size() <= 60",
-        "        && request.resource.data.hasUniversityId is bool",
-        "        && request.resource.data.lastSeenAt is string && request.resource.data.lastSeenAt.size() <= 40",
-        "        && request.resource.data.lastSyncAt is string && request.resource.data.lastSyncAt.size() <= 40",
-        "        && request.resource.data.lastSyncError is string && request.resource.data.lastSyncError.size() <= 240",
-        "        && request.resource.data.diagNote is string && request.resource.data.diagNote.size() <= 600;",
-        "      allow delete: if request.auth != null",
-        "        && (",
-        "          request.auth.uid == userId",
-        "          || (exists(/databases/$(database)/documents/public/catalog)",
-        "              && get(/databases/$(database)/documents/public/catalog).data.ownerUid == request.auth.uid)",
-        "        );",
-        "    }",
-        "  }",
-        "}"
-      ].join('\n');
-      try { await navigator.clipboard.writeText(rules); toast('تم نسخ قواعد أمان Firestore المحصّنة ✓'); } catch { toast('ملف القواعد موجود في mobile/firestore.rules'); }
+      try {
+        const hdrs = {};
+        if (MASAR_SESSION_TOKEN) hdrs['X-Masar-Session'] = MASAR_SESSION_TOKEN;
+        if (MASAR_CSRF_TOKEN) hdrs['X-Masar-CSRF'] = MASAR_CSRF_TOKEN;
+        const resp = await fetch('/api/cloud/firestore-rules', { headers: hdrs });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const rulesText = await resp.text();
+        await navigator.clipboard.writeText(rulesText);
+        toast('تم نسخ قواعد أمان Firestore المحصّنة من المصدر الموحّد ✓');
+      } catch {
+        toast('تعذر النسخ التلقائي — ملف القواعد الموحّد موجود في mobile/firestore.rules');
+      }
       break;
     }
     case 'openOnboarding':

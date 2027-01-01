@@ -789,6 +789,31 @@ class TestPersonalGradesApiAndPrivacy(unittest.TestCase, _IsolatedServerMixin):
         self.assertEqual(code, 200)
         self.assertEqual(me_after["summary"]["assessmentCount"], 0)
 
+    def test_friend_distribution_locks_university_id_after_first_bind(self):
+        from unittest import mock
+        with mock.patch.object(srv, "is_friend_distribution", return_value=True):
+            # 1. First bind succeeds
+            code, res1 = self._req("POST", "/api/profile/student", {"fullName": "Student A", "universityId": "2505111"})
+            self.assertEqual(code, 200, res1)
+            self.assertEqual(res1["profile"]["universityId"], "2505111")
+
+            # 2. Updating fullName with the SAME universityId succeeds
+            code, res2 = self._req("POST", "/api/profile/student", {"fullName": "Student A Updated", "universityId": "2505111"})
+            self.assertEqual(code, 200, res2)
+            self.assertEqual(res2["profile"]["fullName"], "Student A Updated")
+
+            # 3. Attempting to switch universityId to a friend's ID is rejected with 403
+            code, res3 = self._req("POST", "/api/profile/student", {"fullName": "Student A Updated", "universityId": "2505999"})
+            self.assertEqual(code, 403, res3)
+            self.assertFalse(res3.get("ok", True))
+
+        # Shared UI locks input & matches byte-for-byte
+        desk_pg = (ROOT / "app" / "ui" / "masar-personal-grades.js").read_text(encoding="utf-8")
+        mob_pg = (ROOT / "mobile" / "masar-personal-grades.js").read_text(encoding="utf-8")
+        self.assertEqual(desk_pg, mob_pg)
+        self.assertIn("function isUniversityIdLocked(", desk_pg)
+        self.assertIn("readonly disabled aria-readonly=\"true\"", desk_pg)
+
 
 class TestFirebaseSyncGradesPrivacy(unittest.TestCase):
     def test_cloud_snapshot_includes_profile_and_my_grades_only(self):

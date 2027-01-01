@@ -174,6 +174,10 @@ def safe_id(prefix: str) -> str:
 
 
 SESSION_TOKEN = secrets.token_hex(24)
+CSRF_TOKEN = secrets.token_hex(24)
+SESSION_COOKIE_NAME = "masar_sid"
+ADMIN_COOKIE_NAME = "masar_adm"
+_DUMMY_PASSCODE_HASH = catalog_engine.hash_admin_passcode("MasarTimingGuard!99887766")
 
 ALLOWED_UPLOAD_EXTS = {
     ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif",
@@ -201,17 +205,41 @@ def is_allowed_host(host_header: str) -> bool:
     return h in (f"{HOST}:{PORT}", f"localhost:{PORT}", f"127.0.0.1:{PORT}")
 
 
+def _parse_cookie_header(cookie_header: str) -> dict:
+    out = {}
+    for chunk in str(cookie_header or "").split(";"):
+        if "=" not in chunk:
+            continue
+        k, v = chunk.split("=", 1)
+        ck = k.strip()
+        if ck:
+            out[ck] = v.strip()
+    return out
+
+
+def _build_strict_cookie(name: str, value: str, max_age: int = None) -> str:
+    parts = [f"{name}={value}", "HttpOnly", "SameSite=Strict", "Path=/"]
+    if max_age is not None:
+        parts.append(f"Max-Age={int(max_age)}")
+    return "; ".join(parts)
+
+
 def is_authorized_api_request(method: str, path: str, headers: dict, query_params: dict) -> bool:
     """
     Enforces localhost API protection:
     - Native Masar.exe tray (no Origin AND no Sec-Fetch-Site) allowed ONLY on 3 minimal routes.
     - Extension Bearer routes validate their own syncToken in handler.
-    - All other /api/* requests require per-process SESSION_TOKEN via X-Masar-Session or ?token=.
+    - Rejects cross-site Sec-Fetch-Site and mismatched Origin/Referer on all other routes.
+    - Requires per-process SESSION_TOKEN via X-Masar-Session or ?token=, OR HttpOnly SameSite=Strict
+      `masar_sid` cookie paired with matching X-Masar-CSRF header on state-changing requests.
     """
     lower_hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
     origin = lower_hdrs.get("origin", "").strip()
-    sfs = lower_hdrs.get("sec-fetch-site", "").strip()
+    referer = lower_hdrs.get("referer", "").strip()
+    sfs = lower_hdrs.get("sec-fetch-site", "").strip().lower()
     is_native_no_browser = (not origin) and (not sfs)
+    is_state_changing = str(method or "GET").upper() in ("POST", "PUT", "DELETE", "PATCH")
+    allowed_local_origins = (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}")
 
     if path == "/api/health" and method == "GET" and is_native_no_browser:
         return True
@@ -234,7 +262,9 @@ def is_authorized_api_request(method: str, path: str, headers: dict, query_param
         "/api/sync/ai-report",
     ):
         return True
-    if origin and origin not in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"):
+    if sfs == "cross-site":
+        return False
+    if origin and origin not in allowed_local_origins:
         if not (
             origin.startswith("chrome-extension://")
             or origin.startswith("edge-extension://")
@@ -242,10 +272,26 @@ def is_authorized_api_request(method: str, path: str, headers: dict, query_param
             or origin.startswith("extension://")
         ):
             return False
+    if is_state_changing and referer and not origin:
+        ref_ok = any(referer.startswith(ao + "/") or referer == ao for ao in allowed_local_origins)
+        if not ref_ok:
+            return False
     hdr_tok = lower_hdrs.get("x-masar-session", "").strip()
     qs_tok = ((query_params or {}).get("token") or [""])[0].strip()
     cand = hdr_tok or qs_tok
-    return bool(cand and secrets.compare_digest(cand, SESSION_TOKEN))
+    if cand and secrets.compare_digest(cand, SESSION_TOKEN):
+        csrf_hdr = lower_hdrs.get("x-masar-csrf", "").strip()
+        if csrf_hdr and not secrets.compare_digest(csrf_hdr, CSRF_TOKEN):
+            return False
+        return True
+    cookies = _parse_cookie_header(lower_hdrs.get("cookie", ""))
+    cookie_sid = cookies.get(SESSION_COOKIE_NAME, "")
+    if cookie_sid and secrets.compare_digest(cookie_sid, SESSION_TOKEN):
+        if is_state_changing:
+            csrf_hdr = lower_hdrs.get("x-masar-csrf", "").strip()
+            return bool(csrf_hdr and secrets.compare_digest(csrf_hdr, CSRF_TOKEN))
+        return True
+    return False
 
 
 def redact_settings_for_client(settings: dict) -> dict:
@@ -258,6 +304,13 @@ def redact_settings_for_client(settings: dict) -> dict:
     s["hasAdminPasscode"] = bool(
         str(s.get("adminPasscodeHash") or "").strip() or _get_env_admin_passcode()
     )
+    s["hasAdminUsername"] = bool(str(s.get("adminUsername") or "").strip())
+    s["requireClaimCode"] = bool(s.get("requireClaimCode", False))
+    s["adminUsername"] = ""
+    s["cloudAdminEmail"] = ""
+    s["cloudAdminUid"] = ""
+    s["adminUids"] = []
+    s["adminTokenEpoch"] = 0
     s["cloudConnected"] = bool(
         s.get("firebaseUid") and rt and (s.get("firebaseConfig") or {}).get("projectId")
     )
@@ -290,25 +343,78 @@ def _verify_submitted_admin_passcode(db: dict, passcode: str) -> bool:
     return catalog_engine.verify_admin_passcode(passcode, stored_hash)
 
 
-def _verify_admin_passcode_rate_limited(client_ip: str, db: dict, passcode: str) -> tuple:
-    """Atomically enforces 10-failure / 10-min lockout for ALL passcode checks.
+def _normalize_admin_username(raw: str) -> str:
+    return catalog_engine.normalize_admin_username(raw)
+
+
+def _get_admin_token_epoch(db: dict) -> int:
+    try:
+        return max(1, int(((db or {}).get("settings") or {}).get("adminTokenEpoch") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _rotate_admin_sessions(db: dict) -> int:
+    """Increments adminTokenEpoch and rotates in-memory signing secret (unless env-managed)."""
+    global ADMIN_SIGNING_SECRET
+    s_adm = db.setdefault("settings", {})
+    next_ep = _get_admin_token_epoch(db) + 1
+    s_adm["adminTokenEpoch"] = next_ep
+    if not str(os.environ.get("MASAR_ADMIN_SIGNING_SECRET") or "").strip():
+        ADMIN_SIGNING_SECRET = secrets.token_hex(32)
+    return next_ep
+
+
+def _verify_admin_passcode_rate_limited(client_ip: str, db: dict, passcode: str, username: str = "") -> tuple:
+    """
+    Atomically enforces per-(IP + username) exponential backoff and 10-failure lockout
+    (prevents global self-DoS). Uses constant-time comparison + dummy scrypt hash
+    verification for nonexistent usernames to prevent timing side channels.
     Returns (ok: bool, rate_limited: bool).
     """
     ip = str(client_ip or "local")
+    norm_u = str(username or "").strip().lower()[:64] or "__default__"
+    bucket_key = f"{ip}|{norm_u}"
     now_ms = time.time() * 1000.0
     with _ADMIN_AUTH_LOCK:
         expired = [k for k, v in _ADMIN_LOGIN_FAILURES.items() if (v or {}).get("resetAt", 0) <= now_ms]
         for k in expired:
             _ADMIN_LOGIN_FAILURES.pop(k, None)
-        rec = _ADMIN_LOGIN_FAILURES.get(ip)
-        if rec and rec["count"] >= 10:
-            return False, True
+        rec = _ADMIN_LOGIN_FAILURES.get(bucket_key)
+        if rec:
+            if rec["count"] >= 10:
+                return False, True
+            if float(rec.get("lockedUntil") or 0) > now_ms:
+                return False, True
         next_count = (rec["count"] + 1) if rec else 1
-        _ADMIN_LOGIN_FAILURES[ip] = {"count": next_count, "resetAt": now_ms + 10 * 60 * 1000.0}
-    ok_pass = bool(passcode and _verify_submitted_admin_passcode(db, passcode))
-    if ok_pass:
+        backoff_ms = 0.0
+        if next_count >= 5:
+            backoff_ms = min(900_000.0, 15_000.0 * (2 ** (next_count - 5)))
+        _ADMIN_LOGIN_FAILURES[bucket_key] = {
+            "count": next_count,
+            "lockedUntil": now_ms + backoff_ms,
+            "resetAt": now_ms + 15 * 60 * 1000.0,
+        }
+
+    stored_user = str(((db or {}).get("settings") or {}).get("adminUsername") or "").strip().lower()
+    user_ok = True
+    if stored_user and not _get_env_admin_passcode():
+        submitted_user = str(username or "").strip().lower()
+        user_ok = bool(submitted_user and catalog_engine.verify_constant_time_secret(submitted_user, stored_user))
+
+    # Always execute scrypt verification even if username is wrong/missing (constant-time defense)
+    env_pass = _get_env_admin_passcode()
+    if env_pass:
+        pass_ok = bool(passcode and catalog_engine.verify_constant_time_secret(passcode, env_pass))
+    else:
+        stored_hash = str(((db or {}).get("settings") or {}).get("adminPasscodeHash") or "").strip()
+        target_hash = stored_hash if (user_ok and stored_hash) else _DUMMY_PASSCODE_HASH
+        verified = catalog_engine.verify_admin_passcode(passcode, target_hash)
+        pass_ok = bool(user_ok and stored_hash and passcode and verified)
+
+    if pass_ok:
         with _ADMIN_AUTH_LOCK:
-            _ADMIN_LOGIN_FAILURES.pop(ip, None)
+            _ADMIN_LOGIN_FAILURES.pop(bucket_key, None)
         return True, False
     return False, False
 
@@ -316,12 +422,16 @@ def _verify_admin_passcode_rate_limited(client_ip: str, db: dict, passcode: str)
 def _is_request_admin_authenticated(headers, db: dict, client_ip: str = "local") -> tuple:
     """Returns (authenticated: bool, rate_limited: bool)."""
     lower = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    expected_ep = _get_admin_token_epoch(db)
     tok = lower.get("x-masar-admin-token", "").strip()
     if not tok:
         auth = lower.get("authorization", "")
         if auth.lower().startswith("bearer adm_"):
             tok = auth[7:].strip()
-    if tok and catalog_engine.verify_admin_token(tok, ADMIN_SIGNING_SECRET):
+    if not tok:
+        cookies = _parse_cookie_header(lower.get("cookie", ""))
+        tok = cookies.get(ADMIN_COOKIE_NAME, "").strip()
+    if tok and catalog_engine.verify_admin_token(tok, ADMIN_SIGNING_SECRET, expected_epoch=expected_ep):
         return True, False
     header_pass = lower.get("x-masar-admin-passcode", "").strip()
     if header_pass and _is_admin_passcode_configured(db):
@@ -661,6 +771,12 @@ def default_db() -> dict:
             "reviewInboxThreshold": "medium",
             "focusDuration": 25,
             "adminPasscodeHash": "",
+            "adminUsername": "",
+            "adminTokenEpoch": 1,
+            "requireClaimCode": False,
+            "adminUids": [],
+            "cloudAdminEmail": "",
+            "cloudAdminUid": "",
             "driveShareMode": "anyone_with_link",
             "driveCatalogHashMap": {},
             "uiPrefs": default_ui_prefs(),
@@ -685,6 +801,7 @@ def default_db() -> dict:
         "tasks": [],
         "courseGrades": [],
         "gradeSheets": [],
+        "studentClaimCodes": {},
         "myGradesCache": None,
         "reviewInbox": [],
         "whatsappChats": {},
@@ -907,6 +1024,11 @@ def normalize_db(data: dict) -> dict:
             gs for gs in (grades_engine.normalize_grade_sheet(x) for x in (data.get("gradeSheets") or []))
             if gs is not None
         ] if isinstance(data.get("gradeSheets"), list) else [],
+        "studentClaimCodes": {
+            str(k).strip().upper(): str(v).strip().upper()[:16]
+            for k, v in (data.get("studentClaimCodes") or {}).items()
+            if str(k).strip() and str(v).strip()
+        } if isinstance(data.get("studentClaimCodes"), dict) else {},
         "myGradesCache": grades_engine.sanitize_personal_grades_cache(data.get("myGradesCache")),
         "reviewInbox": data.get("reviewInbox") if isinstance(data.get("reviewInbox"), list) else [],
         "whatsappChats": normalize_whatsapp_chats(data.get("whatsappChats")),
@@ -4484,7 +4606,7 @@ class MasarHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
             self.send_header(
                 "Access-Control-Allow-Headers",
-                "Content-Type, Authorization, X-Masar-Session, X-Masar-Admin-Token, X-Masar-Admin-Passcode",
+                "Content-Type, Authorization, X-Masar-Session, X-Masar-CSRF, X-Masar-Admin-Token, X-Masar-Admin-Passcode",
             )
 
     def do_OPTIONS(self):
@@ -4496,7 +4618,7 @@ class MasarHandler(BaseHTTPRequestHandler):
         self._set_cors()
         self.end_headers()
 
-    def _send_json(self, payload, status=200):
+    def _send_json(self, payload, status=200, extra_headers=None, cookies=None):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self._set_cors()
@@ -4504,6 +4626,12 @@ class MasarHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        if cookies:
+            for ck in cookies:
+                self.send_header("Set-Cookie", ck)
         self.end_headers()
         self.wfile.write(body)
 
@@ -5253,7 +5381,65 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 self._send_json({
                     "ok": True,
                     "sheets": [grades_engine.summarize_grade_sheet_meta(s) for s in sheets],
+                    "requireClaimCode": bool((DB.get("settings") or {}).get("requireClaimCode", False)),
+                    "claimCodeCount": len(DB.get("studentClaimCodes") or {}),
                 })
+            return
+
+        if p == "/api/cloud/firestore-rules":
+            if is_friend_distribution():
+                self._send_json({"error": "متاح لمالك النسخة فقط"}, 403)
+                return
+            rules_file = MOBILE_DIR / "firestore.rules"
+            if not rules_file.exists():
+                self._send_json({"error": "ملف القواعد غير موجود"}, 404)
+                return
+            self._send_bytes(
+                rules_file.read_bytes(),
+                "text/plain; charset=utf-8",
+                extra_headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+            return
+
+        if p == "/api/grades/admin/claim-codes.csv":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            if is_friend_distribution():
+                self._send_json({"error": "متاح لمالك النسخة فقط"}, 403)
+                return
+            import csv as _csv
+            with DB_LOCK:
+                all_sids = set()
+                for sh in (DB.get("gradeSheets") or []):
+                    if isinstance(sh, dict) and isinstance(sh.get("records"), dict):
+                        all_sids.update(sh["records"].keys())
+                res_codes = firebase_sync.ensure_student_claim_codes(DB, sorted(all_sids))
+                if res_codes.get("created"):
+                    save_db(DB, trigger_cloud=False)
+                codes_map = dict(res_codes.get("codes") or {})
+            buf = io.StringIO()
+            writer = _csv.writer(buf)
+            writer.writerow(["universityId", "claimCode"])
+            for sid in sorted(codes_map.keys()):
+                writer.writerow([
+                    grades_engine.csv_safe_cell(sid),
+                    grades_engine.csv_safe_cell(codes_map[sid]),
+                ])
+            csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+            self._send_bytes(
+                csv_bytes,
+                "text/csv; charset=utf-8",
+                extra_headers={
+                    "Content-Disposition": 'attachment; filename="masar-student-claim-codes.csv"',
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
             return
 
         if p == "/api/catalog/meta":
@@ -5483,13 +5669,27 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 db_snap = dict(DB)
             unlocked, _rl = _is_request_admin_authenticated(self.headers, db_snap, client_ip)
             with DB_LOCK:
-                self._send_json({
+                s_adm = DB.get("settings") or {}
+                admin_user = str(s_adm.get("adminUsername") or "").strip()
+                payload = {
                     "ok": True,
                     "hasPasscode": _is_admin_passcode_configured(DB),
+                    "hasUsername": bool(admin_user),
+                    "requireClaimCode": bool(s_adm.get("requireClaimCode", False)),
                     "envManaged": bool(_get_env_admin_passcode()),
                     "unlocked": unlocked,
                     "isFriendDistribution": is_friend_distribution(),
-                })
+                }
+                if unlocked:
+                    payload["adminUsername"] = admin_user
+                    payload["cloudAdminEmail"] = str(s_adm.get("cloudAdminEmail") or "").strip()
+                    payload["cloudAdminUid"] = str(s_adm.get("cloudAdminUid") or "").strip()
+                    payload["adminUids"] = firebase_sync._normalize_admin_uids(
+                        s_adm.get("adminUids") or [],
+                        str(s_adm.get("firebaseUid") or "").strip(),
+                    )
+                    payload["ownerUid"] = str(s_adm.get("firebaseUid") or "").strip()
+                self._send_json(payload)
             return
 
         if p == "/api/catalog/onedrive/detect":
@@ -5830,13 +6030,17 @@ if (!cfg.apiKey || !cfg.projectId) {{
         index_file = (UI_DIR / "legacy" / "index.html") if use_legacy else (UI_DIR / "index.html")
         if index_file.exists():
             html_txt = index_file.read_text(encoding="utf-8")
-            meta_tag = f'<meta name="masar-token" content="{SESSION_TOKEN}">'
+            meta_tag = (
+                f'<meta name="masar-token" content="{SESSION_TOKEN}">\n'
+                f'<meta name="masar-csrf" content="{CSRF_TOKEN}">'
+            )
             if "</head>" in html_txt:
                 html_txt = html_txt.replace("</head>", f"{meta_tag}\n</head>", 1)
             self._send_bytes(
                 html_txt.encode("utf-8"),
                 "text/html; charset=utf-8",
                 extra_headers={
+                    "Set-Cookie": _build_strict_cookie(SESSION_COOKIE_NAME, SESSION_TOKEN),
                     "X-Content-Type-Options": "nosniff",
                     "X-Frame-Options": "SAMEORIGIN",
                     "Referrer-Policy": "same-origin",
@@ -6543,20 +6747,32 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 if _is_admin_passcode_configured(DB):
                     self._send_json({"error": "تم تعيين كلمة مرور الأدمن مسبقاً — سجّل الدخول بها."}, 409)
                     return
+                try:
+                    username = _normalize_admin_username(body.get("username") or "")
+                except ValueError as ve:
+                    self._send_json({"error": str(ve)}, 400)
+                    return
                 passcode = str(body.get("passcode") or "").strip()
-                if len(passcode) < 8 or len(passcode) > 64:
-                    self._send_json({"error": "يجب أن تكون كلمة المرور بين 8 و 64 حرفاً/رقماً"}, 400)
+                pw_ok, pw_err = catalog_engine.validate_admin_password(passcode, username)
+                if not pw_ok:
+                    self._send_json({"error": pw_err}, 400)
                     return
                 DB["settings"]["adminPasscodeHash"] = catalog_engine.hash_admin_passcode(passcode)
+                DB["settings"]["adminUsername"] = username
+                ep = _get_admin_token_epoch(DB)
+                DB["settings"]["adminTokenEpoch"] = ep
                 DB["settings"]["updatedAt"] = iso_now()
                 save_db(DB)
-            tok = catalog_engine.sign_admin_token(ADMIN_SIGNING_SECRET)
-            self._send_json({"ok": True, "token": tok, "hasPasscode": True, "unlocked": True})
+            tok = catalog_engine.sign_admin_token(ADMIN_SIGNING_SECRET, epoch=ep)
+            self._send_json(
+                {"ok": True, "token": tok, "hasPasscode": True, "hasUsername": bool(username), "adminUsername": username, "unlocked": True},
+                cookies=[_build_strict_cookie(ADMIN_COOKIE_NAME, tok, max_age=12 * 3600)],
+            )
             return
 
         if p == "/api/profile/student":
             client_ip = str(self.client_address[0] if self.client_address else "local")
-            full_name = grades_engine.normalize_student_name(body.get("fullName") or "")
+            full_name = grades_engine.sanitize_display_name(body.get("fullName") or "", max_len=80)
             raw_uid = str(body.get("universityId") or "").strip()
             uid = grades_engine.normalize_university_id(raw_uid)
             if not uid:
@@ -6567,6 +6783,12 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 return
             with DB_LOCK:
                 prev_uid = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))["universityId"]
+            if is_friend_distribution() and prev_uid and prev_uid != uid:
+                self._send_json({
+                    "ok": False,
+                    "error": "الرقم الجامعي مرتبط بحسابك نهائياً ولا يمكن تغييره — تواصل مع الأدمن لفك الربط.",
+                }, 403)
+                return
             if prev_uid != uid:
                 now_ts = time.time()
                 with _PROFILE_RL_LOCK:
@@ -6846,7 +7068,10 @@ if (!cfg.apiKey || !cfg.projectId) {{
             self._send_json({"ok": True, "sheet": meta})
             return
 
-        if p.startswith("/api/admin/studio/"):
+        if p.startswith("/api/admin/studio/") and p not in (
+            "/api/admin/studio/admin-uids",
+            "/api/admin/studio/migrate-admin-config",
+        ):
             if not isinstance(body, dict):
                 self._send_json({"error": "JSON object expected"}, 400)
                 return
@@ -7018,17 +7243,260 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     self._send_json({"error": "لم يتم إعداد كلمة مرور الأدمن بعد", "needsAdminSetup": True}, 400)
                     return
                 db_snap = dict(DB)
+                stored_user = str((DB.get("settings") or {}).get("adminUsername") or "").strip()
+                ep = _get_admin_token_epoch(DB)
             client_ip = str(self.client_address[0] if self.client_address else "local")
             passcode = str(body.get("passcode") or "").strip()
-            ok_pass, rate_limited = _verify_admin_passcode_rate_limited(client_ip, db_snap, passcode)
+            username = str(body.get("username") or "").strip().lower()
+            ok_pass, rate_limited = _verify_admin_passcode_rate_limited(client_ip, db_snap, passcode, username=username)
             if rate_limited:
                 self._send_json({"error": "محاولات كثيرة خاطئة — حاول مرة أخرى بعد دقائق."}, 429)
                 return
             if not ok_pass:
-                self._send_json({"error": "كلمة مرور الأدمن غير صحيحة"}, 401)
+                self._send_json({"error": "بيانات دخول الأدمن غير صحيحة"}, 401)
                 return
-            tok = catalog_engine.sign_admin_token(ADMIN_SIGNING_SECRET)
-            self._send_json({"ok": True, "token": tok, "unlocked": True})
+            tok = catalog_engine.sign_admin_token(ADMIN_SIGNING_SECRET, epoch=ep)
+            self._send_json(
+                {"ok": True, "token": tok, "unlocked": True, "adminUsername": stored_user, "hasUsername": bool(stored_user)},
+                cookies=[_build_strict_cookie(ADMIN_COOKIE_NAME, tok, max_age=12 * 3600)],
+            )
+            return
+
+        if p == "/api/catalog/admin/logout":
+            self._send_json(
+                {"ok": True, "unlocked": False},
+                cookies=[_build_strict_cookie(ADMIN_COOKIE_NAME, "", max_age=0)],
+            )
+            return
+
+        if p == "/api/catalog/admin/credentials":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            if _get_env_admin_passcode():
+                self._send_json({"ok": False, "error": "كلمة مرور الأدمن تُدار عبر متغير البيئة MASAR_ADMIN_PASSCODE."}, 400)
+                return
+            current_pass = str(body.get("currentPasscode") or "").strip()
+            new_pass = str(body.get("newPasscode") or "").strip()
+            prev_user = str(db_snap["settings"].get("adminUsername") or "").strip().lower()
+            prev_cloud_uid = str(db_snap["settings"].get("cloudAdminUid") or "").strip()
+            has_new_user_field = "newUsername" in body
+            raw_new_user = body.get("newUsername") if has_new_user_field else prev_user
+            try:
+                new_user = _normalize_admin_username(raw_new_user)
+            except ValueError as ve:
+                self._send_json({"ok": False, "error": str(ve)}, 400)
+                return
+            clearing_username = bool(prev_user and has_new_user_field and not new_user)
+            if clearing_username and not bool(body.get("confirmClearUsername")):
+                self._send_json({
+                    "ok": False,
+                    "needsConfirmClear": True,
+                    "error": "أكد إزالة اسم المستخدم لتعطيل حساب السحابة والعودة للدخول بكلمة المرور فقط.",
+                }, 400)
+                return
+            if not current_pass or not _verify_submitted_admin_passcode(db_snap, current_pass):
+                self._send_json({"ok": False, "error": "كلمة المرور الحالية غير صحيحة."}, 401)
+                return
+            if new_pass:
+                pw_ok, pw_err = catalog_engine.validate_admin_password(new_pass, new_user or prev_user)
+                if not pw_ok:
+                    self._send_json({"ok": False, "error": pw_err}, 400)
+                    return
+            sync_cloud = bool(body.get("syncCloudAdmin"))
+            if not new_pass and new_user == prev_user and not sync_cloud and not clearing_username:
+                self._send_json({"ok": False, "error": "اكتب اسم مستخدم جديد أو كلمة مرور جديدة."}, 400)
+                return
+
+            cloud_res = None
+            cloud_warning = ""
+            if not is_friend_distribution():
+                if clearing_username and prev_cloud_uid:
+                    cloud_res = firebase_sync.sync_cloud_admin_account(
+                        db_snap,
+                        "",
+                        "",
+                        current_password=current_pass,
+                        previous_username=prev_user,
+                        previous_cloud_uid=prev_cloud_uid,
+                        clear_username=True,
+                    )
+                elif sync_cloud and new_user:
+                    cloud_res = firebase_sync.sync_cloud_admin_account(
+                        db_snap,
+                        new_user,
+                        new_pass or current_pass,
+                        current_password=current_pass,
+                        previous_username=prev_user,
+                        previous_cloud_uid=prev_cloud_uid,
+                    )
+                elif new_pass and not sync_cloud and (prev_cloud_uid or db_snap["settings"].get("cloudAdminEmail")):
+                    cloud_warning = "تم تغيير كلمة المرور محلياً فقط — كلمة مرور الأدمن القديمة على السحابة ما زالت فعالة حتى تفعّل «مزامنة الحساب على السحابة»."
+
+            with DB_LOCK:
+                s_adm = DB.setdefault("settings", {})
+                owner_uid = str(s_adm.get("firebaseUid") or "").strip()
+                s_adm["adminUsername"] = new_user
+                if new_pass:
+                    s_adm["adminPasscodeHash"] = catalog_engine.hash_admin_passcode(new_pass)
+                if isinstance(cloud_res, dict) and cloud_res.get("ok"):
+                    removed_uid = str(cloud_res.get("removedUid") or "").strip()
+                    cur_uids = [u for u in (s_adm.get("adminUids") or []) if u and u != removed_uid]
+                    if clearing_username:
+                        s_adm["cloudAdminUid"] = ""
+                        s_adm["cloudAdminEmail"] = ""
+                        s_adm["adminUids"] = firebase_sync._normalize_admin_uids(cur_uids, owner_uid)
+                    else:
+                        c_uid = str(cloud_res.get("cloudAdminUid") or "").strip()
+                        c_email = str(cloud_res.get("cloudAdminEmail") or "").strip()
+                        s_adm["cloudAdminUid"] = c_uid
+                        s_adm["cloudAdminEmail"] = c_email
+                        if c_uid:
+                            s_adm["adminUids"] = firebase_sync._normalize_admin_uids(cur_uids + [c_uid], owner_uid)
+                new_epoch = _rotate_admin_sessions(DB)
+                s_adm["updatedAt"] = iso_now()
+                db_push_snap = {"settings": dict(s_adm), "catalog": dict(DB.get("catalog") or {})}
+                save_db(DB, trigger_cloud=False)
+
+            if isinstance(cloud_res, dict) and cloud_res.get("ok") and (cloud_res.get("cloudAdminUid") or cloud_res.get("removedUid")):
+                cfg_res = firebase_sync.sync_admin_config_doc(db_push_snap)
+                cloud_res["adminConfigSynced"] = bool(cfg_res.get("ok"))
+
+            tok = catalog_engine.sign_admin_token(ADMIN_SIGNING_SECRET, epoch=new_epoch)
+            self._send_json(
+                {
+                    "ok": True,
+                    "token": tok,
+                    "adminUsername": new_user,
+                    "hasUsername": bool(new_user),
+                    "cloudSync": cloud_res,
+                    "cloudWarning": cloud_warning,
+                    "sessionsRotated": True,
+                },
+                cookies=[_build_strict_cookie(ADMIN_COOKIE_NAME, tok, max_age=12 * 3600)],
+            )
+            return
+
+        if p == "/api/admin/studio/admin-uids":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "هذه الميزة متاحة لمالك النسخة (الأدمن) فقط."}, 403)
+                return
+            if not _get_env_admin_passcode():
+                confirm_pass = str(body.get("currentPasscode") or "").strip()
+                ok_pw, rl_pw = _verify_admin_passcode_rate_limited(
+                    client_ip,
+                    db_snap,
+                    confirm_pass,
+                    username=str(db_snap["settings"].get("adminUsername") or ""),
+                )
+                if rl_pw:
+                    self._send_json({"ok": False, "error": "محاولات كثيرة خاطئة — حاول مرة أخرى بعد دقائق."}, 429)
+                    return
+                if not ok_pw:
+                    self._send_json({"ok": False, "error": "تأكيد كلمة مرور الأدمن الحالية مطلوب لتعديل حسابات الأدمن."}, 401)
+                    return
+            act_u = str(body.get("action") or "add").strip().lower()
+            target_uid = str(body.get("uid") or "").strip()
+            if not target_uid or len(target_uid) > 128 or not re.match(r"^[A-Za-z0-9_\-]{6,128}$", target_uid):
+                self._send_json({"ok": False, "error": "معرّف UID غير صالح."}, 400)
+                return
+            owner_uid = str(db_snap["settings"].get("firebaseUid") or "").strip()
+            if act_u == "remove" and owner_uid and target_uid == owner_uid:
+                self._send_json({"ok": False, "error": "لا يمكن إزالة حساب المالك الأساسي (ownerUid)."}, 400)
+                return
+            revoke_res = None
+            with DB_LOCK:
+                s_adm = DB.setdefault("settings", {})
+                owner_uid = str(s_adm.get("firebaseUid") or "").strip()
+                cur_uids = list(s_adm.get("adminUids") or [])
+                if act_u == "remove":
+                    next_uids = [u for u in cur_uids if u != target_uid]
+                else:
+                    if len(firebase_sync._normalize_admin_uids(cur_uids + [target_uid], owner_uid)) > 5:
+                        self._send_json({"ok": False, "error": "الحد الأقصى 5 حسابات أدمن إضافية."}, 400)
+                        return
+                    next_uids = firebase_sync._normalize_admin_uids(cur_uids + [target_uid], owner_uid)
+                s_adm["adminUids"] = next_uids
+                s_adm["updatedAt"] = iso_now()
+                db_push_snap = {"settings": dict(s_adm), "catalog": dict(DB.get("catalog") or {})}
+                save_db(DB, trigger_cloud=False)
+            if act_u == "remove":
+                revoke_res = firebase_sync.revoke_refresh_tokens(db_push_snap, target_uid)
+            cfg_res = firebase_sync.sync_admin_config_doc(db_push_snap)
+            self._send_json({
+                "ok": True,
+                "adminUids": next_uids,
+                "pushedToCloud": bool(cfg_res.get("ok")),
+                "pushError": "" if cfg_res.get("ok") else str(cfg_res.get("error") or ""),
+                "tokensRevocation": revoke_res,
+            })
+            return
+
+        if p == "/api/admin/studio/migrate-admin-config":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "متاح لمالك النسخة فقط."}, 403)
+                return
+            mig = firebase_sync.migrate_admin_config_doc(db_snap)
+            if mig.get("ok"):
+                with DB_LOCK:
+                    DB.setdefault("settings", {})["adminUids"] = mig.get("adminUids") or []
+                    save_db(DB, trigger_cloud=False)
+            self._send_json(mig, 200 if mig.get("ok") else 400)
+            return
+
+        if p == "/api/grades/admin/claim-policy":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            adm_ok, adm_status, adm_err = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not adm_ok:
+                self._send_json(adm_err, adm_status)
+                return
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "متاح لمالك النسخة فقط."}, 403)
+                return
+            req_flag = bool(body.get("requireClaimCode"))
+            with DB_LOCK:
+                DB.setdefault("settings", {})["requireClaimCode"] = req_flag
+                DB["settings"]["updatedAt"] = iso_now()
+                all_sids = set()
+                for sh in (DB.get("gradeSheets") or []):
+                    if isinstance(sh, dict) and isinstance(sh.get("records"), dict):
+                        all_sids.update(sh["records"].keys())
+                if req_flag and all_sids:
+                    firebase_sync.ensure_student_claim_codes(DB, sorted(all_sids))
+                snap = {
+                    "settings": dict(DB["settings"]),
+                    "studentClaimCodes": dict(DB.get("studentClaimCodes") or {}),
+                }
+                save_db(DB, trigger_cloud=False)
+            pol_res = firebase_sync.push_claim_policy(snap)
+            if req_flag and snap["studentClaimCodes"]:
+                firebase_sync.push_student_claim_secrets(snap, list(snap["studentClaimCodes"].keys()))
+            self._send_json({
+                "ok": True,
+                "requireClaimCode": req_flag,
+                "pushedToCloud": bool(pol_res.get("ok")),
+                "pushError": "" if pol_res.get("ok") else str(pol_res.get("error") or ""),
+            })
             return
 
         if p == "/api/catalog/import-from-extension":
@@ -9537,8 +10005,11 @@ def _trigger_student_grades_push_async(target_ids=None) -> None:
                 "firebaseConfig": dict(s.get("firebaseConfig") or {}),
                 "firebaseUid": str(s.get("firebaseUid") or ""),
                 "firebaseRefreshToken": str(s.get("firebaseRefreshToken") or ""),
+                "adminUids": list(s.get("adminUids") or []),
+                "requireClaimCode": bool(s.get("requireClaimCode", False)),
             },
             "gradeSheets": list(DB.get("gradeSheets") or []),
+            "studentClaimCodes": dict(DB.get("studentClaimCodes") or {}),
             "courses": list(DB.get("courses") or []),
         }
         t_ids = list(target_ids) if target_ids is not None else None
@@ -9546,6 +10017,13 @@ def _trigger_student_grades_push_async(target_ids=None) -> None:
     def _run():
         try:
             res = firebase_sync.push_student_grades_to_cloud(snap, t_ids)
+            if snap.get("studentClaimCodes"):
+                with DB_LOCK:
+                    cur = DB.setdefault("studentClaimCodes", {})
+                    before = len(cur)
+                    cur.update(snap["studentClaimCodes"])
+                    if len(cur) != before:
+                        save_db(DB, trigger_cloud=False)
             if not res.get("ok") and not res.get("skipped"):
                 LOGGER.warning("student_grades push partial/failed: %s", res.get("error"))
         except Exception:

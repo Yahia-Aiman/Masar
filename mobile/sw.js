@@ -1,5 +1,5 @@
 // Masar Mobile PWA Service Worker — Offline App Shell, Catalog & PDF Cache + Android Notifications
-const CACHE_NAME = 'masar-pwa-v40';
+const CACHE_NAME = 'masar-pwa-v43';
 const PDF_CACHE_NAME = 'masar-pdfs-v1';
 const ALERTS_CACHE_NAME = 'masar-alerts-v1';
 const ALERTS_STATE_KEY = '/__masar_alerts_state.json';
@@ -75,9 +75,12 @@ self.addEventListener('fetch', (event) => {
   if (
     url.pathname.startsWith('/__masar_alerts_') ||
     url.pathname.endsWith('/version.json') ||
+    url.hostname.includes('firestore.googleapis.com') ||
     url.hostname.includes('googleapis.com') ||
     url.hostname.includes('firebaseio.com') ||
+    url.hostname.includes('identitytoolkit.googleapis.com') ||
     url.hostname.includes('identitytoolkit') ||
+    url.hostname.includes('securetoken.googleapis.com') ||
     url.hostname.includes('securetoken')
   ) {
     return;

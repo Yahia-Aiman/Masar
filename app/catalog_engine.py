@@ -67,6 +67,15 @@ ALLOWED_SCHEDULE_TYPES = frozenset(("exam", "quiz", "assignment", "project", "an
 ALLOWED_PRIORITIES = frozenset(("low", "medium", "high"))
 
 ADMIN_TOKEN_TTL_MS = 12 * 3600 * 1000
+ADMIN_MIN_PASSWORD_LEN = 12
+ADMIN_MAX_PASSWORD_LEN = 64
+ADMIN_USERNAME_RE = re.compile(r"^[a-z0-9._\-]{3,32}$")
+COMMON_WEAK_PASSWORDS = frozenset((
+    "password1234", "password12345", "123456789012", "1234567890123",
+    "qwerty123456", "qwertyuiop12", "admin1234567", "adminpassword",
+    "masar1234567", "masaradmin12", "letmein12345", "welcome12345",
+    "abc123456789", "000000000000", "111111111111", "iloveyou1234",
+))
 SCRYPT_N = 16384
 SCRYPT_R = 8
 SCRYPT_P = 1
@@ -2461,6 +2470,38 @@ def import_general_files_to_personal_workspace(
 # ADMIN PASSCODE SECURITY (SCRYPT + HMAC BEARER TOKENS)
 # =========================================================
 
+def normalize_admin_username(raw: str) -> str:
+    """Normalizes admin username via strip().lower() and enforces ^[a-z0-9._-]{3,32}$."""
+    s = str(raw or "").strip().lower()
+    if not s:
+        return ""
+    if not ADMIN_USERNAME_RE.match(s):
+        raise ValueError("اسم المستخدم يجب أن يكون من 3 إلى 32 حرفاً إنجليزياً صغيراً أو أرقاماً (._-).")
+    return s
+
+
+def validate_admin_password(password: str, username: str = "") -> tuple:
+    """
+    Validates admin password strength (12..64 chars, rejects common weak passwords,
+    repeated/sequential chars, and passwords matching or containing the username).
+    Returns (ok: bool, error_message: str).
+    """
+    pwd = str(password or "").strip()
+    if len(pwd) < ADMIN_MIN_PASSWORD_LEN or len(pwd) > ADMIN_MAX_PASSWORD_LEN:
+        return False, f"كلمة المرور يجب أن تكون بين {ADMIN_MIN_PASSWORD_LEN} و {ADMIN_MAX_PASSWORD_LEN} حرفاً/رقماً."
+    low = pwd.lower()
+    if low in COMMON_WEAK_PASSWORDS:
+        return False, "كلمة المرور شائعة وضعيفة — اختر كلمة مرور أقوى."
+    if len(set(low)) <= 2:
+        return False, "كلمة المرور ضعيفة جداً (أحرف متكررة) — اختر كلمة مرور أكثر تنوعاً."
+    if low.isdigit() and (low in "01234567890123456789" or low in "98765432109876543210"):
+        return False, "كلمة المرور لا يمكن أن تكون أرقاماً متسلسلة فقط."
+    uname = str(username or "").strip().lower()
+    if uname and len(uname) >= 3 and uname in low:
+        return False, "كلمة المرور لا يمكن أن تحتوي على اسم المستخدم."
+    return True, ""
+
+
 def hash_admin_passcode(passcode: str, salt_hex: str = None) -> str:
     clean = str(passcode or "")
     salt = salt_hex if salt_hex else secrets.token_hex(16)
@@ -2501,19 +2542,20 @@ def verify_constant_time_secret(candidate: str, expected: str) -> bool:
     return hmac.compare_digest(a, b)
 
 
-def sign_admin_token(secret: str, ttl_ms: int = ADMIN_TOKEN_TTL_MS, now_ms: int = None) -> str:
+def sign_admin_token(secret: str, ttl_ms: int = ADMIN_TOKEN_TTL_MS, now_ms: int = None, epoch: int = 1) -> str:
     sec = str(secret or "")
     if not sec:
         raise ValueError("Admin signing secret must not be empty")
     now = int(now_ms if now_ms is not None else time.time() * 1000)
     exp = now + int(ttl_ms)
+    ep = max(1, int(epoch or 1))
     nonce = secrets.token_hex(12)
-    payload = f"{exp}.{nonce}"
+    payload = f"{exp}.{nonce}.{ep}"
     sig = hmac.new(sec.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"adm_{payload}.{sig}"
 
 
-def verify_admin_token(token: str, secret: str, now_ms: int = None) -> bool:
+def verify_admin_token(token: str, secret: str, now_ms: int = None, expected_epoch: int = None) -> bool:
     sec = str(secret or "")
     if not sec:
         return False
@@ -2521,9 +2563,22 @@ def verify_admin_token(token: str, secret: str, now_ms: int = None) -> bool:
     if not raw.startswith("adm_"):
         return False
     parts = raw[4:].split(".")
-    if len(parts) != 3:
+    if len(parts) == 4:
+        exp_str, nonce, epoch_str, sig_hex = parts
+        try:
+            tok_epoch = int(epoch_str)
+        except ValueError:
+            return False
+        if expected_epoch is not None and tok_epoch != int(expected_epoch):
+            return False
+        payload = f"{exp_str}.{nonce}.{epoch_str}"
+    elif len(parts) == 3:
+        if expected_epoch is not None and int(expected_epoch) != 1:
+            return False
+        exp_str, nonce, sig_hex = parts
+        payload = f"{exp_str}.{nonce}"
+    else:
         return False
-    exp_str, nonce, sig_hex = parts
     if not nonce or len(sig_hex) != 64:
         return False
     try:
@@ -2536,7 +2591,7 @@ def verify_admin_token(token: str, secret: str, now_ms: int = None) -> bool:
     try:
         expected_hex = hmac.new(
             str(secret).encode("utf-8"),
-            f"{exp_str}.{nonce}".encode("utf-8"),
+            payload.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
         return hmac.compare_digest(bytes.fromhex(sig_hex), bytes.fromhex(expected_hex))

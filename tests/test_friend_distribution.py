@@ -322,11 +322,12 @@ class TestFrontendLauncherAndGitignore(unittest.TestCase):
         ):
             self.assertIn(token, js, f"Missing UI token: {token}")
 
-        # copyFirestoreRules must use exact-path rules, NOT wildcard {document=**}
-        self.assertNotIn("{document=**}", js)
-        self.assertIn("users/{userId}/masar/state", js)
-        self.assertIn("950000", js)
-        self.assertIn("850000", js)
+        # copyFirestoreRules fetches from single source of truth (/api/cloud/firestore-rules -> mobile/firestore.rules)
+        self.assertIn("/api/cloud/firestore-rules", js)
+        rules_txt = (ROOT / "mobile" / "firestore.rules").read_text(encoding="utf-8")
+        self.assertIn("users/{userId}/masar/state", rules_txt)
+        self.assertIn("950000", rules_txt)
+        self.assertIn("850000", rules_txt)
 
     def test_launcher_checks_bundled_portable_python(self):
         cs = (ROOT / "app" / "MasarLauncher.cs").read_text(encoding="utf-8")

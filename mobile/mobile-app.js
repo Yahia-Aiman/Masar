@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2026.12.28.40';
+const APP_BUILD = '2027.01.01.43';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -953,6 +953,283 @@ async function reportUserPresence({ force = false, diagNote = '' } = {}) {
   }
 }
 
+let cachedCatalogOwnerUid = '';
+let cachedCatalogAdminUids = [];
+let adminCheckState = { uid: '', resolved: false, isAdmin: false, isOwner: false, promise: null };
+let lastSignedInUid = '';
+window.MASAR_REQUIRE_CLAIM_CODE = false;
+
+function sanitizeStudentDisplayName(raw, maxLen = 80) {
+  return String(raw || '')
+    .replace(/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function resetAdminState() {
+  cachedCatalogOwnerUid = '';
+  cachedCatalogAdminUids = [];
+  adminCheckState = { uid: '', resolved: false, isAdmin: false, isOwner: false, promise: null };
+  window.MASAR_IS_MOBILE_ADMIN = false;
+}
+
+function _syncMobileAdminFlag() {
+  const uid = currentUser && currentUser.uid ? String(currentUser.uid) : '';
+  const isAdm = Boolean(uid && (uid === cachedCatalogOwnerUid || cachedCatalogAdminUids.includes(uid)));
+  window.MASAR_IS_MOBILE_ADMIN = isAdm;
+  return isAdm;
+}
+
+async function clearUserSessionCaches() {
+  resetAdminState();
+  window.MASAR_REQUIRE_CLAIM_CODE = false;
+  try { localStorage.removeItem(LS_STATE); } catch {}
+  try { localStorage.removeItem(LS_PENDING); } catch {}
+  try { localStorage.removeItem(LS_SENT_NTF); } catch {}
+  try { localStorage.removeItem('masar.personalGrades.cache.v1'); } catch {}
+  try { window.MasarPersonalGrades?.clearCache?.(); } catch {}
+  try { await window.MasarIDB?.clearAll?.(); } catch {}
+  try { if ('caches' in window) await caches.delete(ALERTS_CACHE_NAME); } catch {}
+  dbState = defaultState();
+  knownTaskIds = new Set();
+  firstSnapshotDone = false;
+}
+
+async function pullClaimPolicyFromCloud() {
+  if (!navigator.onLine || !currentUser || !fbDb || !fbModules) return false;
+  try {
+    const polRef = fbModules.doc(fbDb, 'config', 'claim_policy');
+    const polSnap = (typeof fbModules.getDocFromServer === 'function')
+      ? await fbModules.getDocFromServer(polRef)
+      : await fbModules.getDoc(polRef);
+    const reqFlag = Boolean(polSnap && polSnap.exists && polSnap.exists() && polSnap.data()?.requireClaimCode === true);
+    window.MASAR_REQUIRE_CLAIM_CODE = reqFlag;
+    return reqFlag;
+  } catch {
+    return Boolean(window.MASAR_REQUIRE_CLAIM_CODE);
+  }
+}
+
+async function resolveMobileAdminStatus({ forceServer = false } = {}) {
+  if (!currentUser || !fbDb || !fbModules) {
+    resetAdminState();
+    return { resolved: true, isAdmin: false, isOwner: false };
+  }
+  const uid = String(currentUser.uid || '');
+  if (!forceServer && adminCheckState.uid === uid && adminCheckState.resolved) {
+    window.MASAR_IS_MOBILE_ADMIN = adminCheckState.isAdmin;
+    return { resolved: true, isAdmin: adminCheckState.isAdmin, isOwner: adminCheckState.isOwner };
+  }
+  if (adminCheckState.uid === uid && adminCheckState.promise) {
+    return adminCheckState.promise;
+  }
+  const p = (async () => {
+    try {
+      const cfgRef = fbModules.doc(fbDb, 'config', 'admins');
+      const cfgSnap = (forceServer && typeof fbModules.getDocFromServer === 'function')
+        ? await fbModules.getDocFromServer(cfgRef)
+        : await fbModules.getDoc(cfgRef);
+      const cData = (cfgSnap && cfgSnap.exists && cfgSnap.exists() ? cfgSnap.data() : null) || {};
+      const ownerUid = String(cData.ownerUid || '').trim();
+      const adminUids = Array.isArray(cData.adminUids) ? cData.adminUids.map((x) => String(x || '').trim()).filter(Boolean) : [];
+      cachedCatalogOwnerUid = ownerUid;
+      cachedCatalogAdminUids = adminUids;
+      const isOwner = Boolean(ownerUid && uid === ownerUid);
+      const isAdm = Boolean(isOwner || adminUids.includes(uid));
+      adminCheckState = { uid, resolved: true, isAdmin: isAdm, isOwner, promise: null };
+      window.MASAR_IS_MOBILE_ADMIN = isAdm;
+      return { resolved: true, isAdmin: isAdm, isOwner };
+    } catch (err) {
+      const code = String(err?.code || err?.message || '').toLowerCase();
+      // In Firestore rules, config/admins returns permission-denied to all non-admin users.
+      if (code.includes('permission-denied') || code.includes('permission')) {
+        cachedCatalogOwnerUid = '';
+        cachedCatalogAdminUids = [];
+        adminCheckState = { uid, resolved: true, isAdmin: false, isOwner: false, promise: null };
+        window.MASAR_IS_MOBILE_ADMIN = false;
+        return { resolved: true, isAdmin: false, isOwner: false };
+      }
+      // Network/transient error: mark unresolved so claim flow refuses to race!
+      adminCheckState = { uid, resolved: false, isAdmin: false, isOwner: false, promise: null };
+      window.MASAR_IS_MOBILE_ADMIN = false;
+      return { resolved: false, isAdmin: false, isOwner: false };
+    }
+  })();
+  adminCheckState = { uid, resolved: false, isAdmin: false, isOwner: false, promise: p };
+  return p;
+}
+
+async function isCurrentUserCatalogOwner() {
+  const res = await resolveMobileAdminStatus({ forceServer: false });
+  return Boolean(res.resolved && res.isAdmin);
+}
+
+async function signInAdminWithPassword(username, password) {
+  if (!fbAuth || !fbModules || typeof fbModules.signInWithEmailAndPassword !== 'function') {
+    toast('سجّل الاتصال بـ Firebase أولاً ثم أعد المحاولة.');
+    return { ok: false };
+  }
+  const rawUser = String(username || '').trim().toLowerCase();
+  const rawPass = String(password || '').trim();
+  if (!rawUser || rawPass.length < 12) {
+    toast('بيانات دخول الأدمن غير صحيحة.');
+    return { ok: false };
+  }
+  const authDom = String((fbConfig && fbConfig.authDomain) || '').trim().toLowerCase();
+  const email = rawUser.includes('@') ? rawUser : (authDom ? (rawUser + '@' + authDom) : (rawUser + '@masar-admin.invalid'));
+  try {
+    await fbModules.signInWithEmailAndPassword(fbAuth, email, rawPass);
+    resetAdminState();
+    const admRes = await resolveMobileAdminStatus({ forceServer: true });
+    await pullPublicCatalogFromCloud({ forceServer: true });
+    await pullClaimPolicyFromCloud();
+    if (admRes.isAdmin) {
+      toast('تم دخول الأدمن ✓ — يمكنك الآن تعديل الرقم الجامعي ومعاينة أي طالب بحرية');
+    } else {
+      toast('بيانات دخول الأدمن غير صحيحة أو الحساب غير مفعّل في config/admins.');
+    }
+    if (lastDialogKind === 'cloud') cloudDialog();
+    render();
+    return { ok: true, isAdmin: admRes.isAdmin };
+  } catch (err) {
+    const code = String(err?.code || err?.message || '').toLowerCase();
+    if (code.includes('operation-not-allowed')) {
+      toast('فعّل Email/Password مرة واحدة من Firebase Console ← Authentication ← Sign-in method');
+    } else {
+      toast('بيانات دخول الأدمن غير صحيحة.');
+    }
+    return { ok: false };
+  }
+}
+
+async function claimAndPullStudentGradesFromCloud(universityId, fullName, { forceServer = true, allowClaim = true, claimCode = '' } = {}) {
+  if (!navigator.onLine) {
+    return { ok: false, error: 'أنت أوفلاين حالياً — يلزم اتصال بالإنترنت لربط رقمك الجامعي وعرض درجاتك.' };
+  }
+  if (!currentUser || !fbDb || !fbModules) {
+    return { ok: false, error: 'سجّل الدخول بحساب جوجل أولاً لربط رقمك الجامعي وعرض درجاتك.' };
+  }
+  const sid = String(universityId || '')
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toUpperCase();
+  if (!/^[A-Z0-9]{4,15}$/.test(sid)) {
+    return { ok: false, error: 'أدخل رقم جامعي صحيح (4 إلى 15 خانة، أرقام أساسية).' };
+  }
+  const cleanName = sanitizeStudentDisplayName(fullName || dbState.settings?.studentProfile?.fullName || '', 80);
+  const cleanCode = String(claimCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+  try {
+    // Wait for definitive admin status BEFORE allowing any student writeBatch claim (prevents race!)
+    const admRes = await resolveMobileAdminStatus({ forceServer });
+    if (!admRes.resolved) {
+      return { ok: false, error: 'تعذر التحقق من صلاحيات الحساب الآن — تحقق من الإنترنت وحاول مجدداً.' };
+    }
+    const isOwner = Boolean(admRes.isAdmin);
+    const readDoc = async (ref) => (
+      forceServer && typeof fbModules.getDocFromServer === 'function'
+        ? fbModules.getDocFromServer(ref)
+        : fbModules.getDoc(ref)
+    );
+    if (!isOwner) {
+      const linkRef = fbModules.doc(fbDb, 'student_grade_links', currentUser.uid);
+      const linkSnap = await readDoc(linkRef);
+      if (linkSnap && linkSnap.exists && linkSnap.exists()) {
+        const linkedSid = String(linkSnap.data()?.universityId || '')
+          .replace(/[^A-Za-z0-9]/g, '')
+          .toUpperCase();
+        if (linkedSid && linkedSid !== sid) {
+          dbState.settings = {
+            ...(dbState.settings || {}),
+            studentProfile: {
+              fullName: cleanName,
+              universityId: linkedSid,
+              locked: true,
+              updatedAt: isoNow(),
+            },
+            updatedAt: isoNow(),
+          };
+          saveLocalState(false);
+          const lockedRes = await claimAndPullStudentGradesFromCloud(linkedSid, cleanName, { forceServer, allowClaim: false });
+          if (lockedRes && lockedRes.ok && lockedRes.data) {
+            window.MasarPersonalGrades?.setSyncedData?.(lockedRes.data, false);
+          }
+          return {
+            ok: false,
+            lockedUniversityId: linkedSid,
+            data: (lockedRes && lockedRes.data) || dbState.myGradesCache || null,
+            error: 'حسابك مرتبط نهائياً بالرقم الجامعي ' + linkedSid + ' ولا يمكن تغييره — تواصل مع الأدمن إذا كان هناك خطأ.',
+          };
+        }
+      } else {
+        if (!allowClaim) {
+          return { ok: false, needsBinding: true };
+        }
+        const needCode = await pullClaimPolicyFromCloud();
+        if (needCode && cleanCode.length < 6) {
+          return { ok: false, error: 'أدخل كود التفعيل السري الخاص بك (من الأدمن) لربط رقمك الجامعي.' };
+        }
+        if (typeof fbModules.writeBatch !== 'function' || typeof fbModules.serverTimestamp !== 'function') {
+          return { ok: false, error: 'تعذر تنفيذ الربط الذري الآمن — حدّث التطبيق ثم حاول مجدداً.' };
+        }
+        const gRefForClaim = fbModules.doc(fbDb, 'student_grades', sid);
+        const tsVal = fbModules.serverTimestamp();
+        const linkPayload = { uid: currentUser.uid, universityId: sid, claimedAt: tsVal };
+        try {
+          const batch = fbModules.writeBatch(fbDb);
+          batch.set(linkRef, linkPayload);
+          batch.update(gRefForClaim, { claimedUid: currentUser.uid, claimedAt: tsVal });
+          if (needCode) {
+            const secRef = fbModules.doc(fbDb, 'student_claim_secrets', sid);
+            batch.update(secRef, { verifiedCode: cleanCode, claimedByUid: currentUser.uid, claimedAt: tsVal });
+          }
+          await batch.commit();
+        } catch {
+          return {
+            ok: false,
+            error: needCode
+              ? 'تعذر ربط هذا الرقم — تحقق من صحة كود التفعيل أو تأكد أن الرقم غير مرتبط بحساب جوجل آخر.'
+              : 'تعذر ربط هذا الرقم الجامعي — إما أنه غير مسجّل في كشوف الدرجات بعد أو مرتبط بالفعل بحساب جوجل آخر.',
+          };
+        }
+      }
+    }
+
+    const gRef = fbModules.doc(fbDb, 'student_grades', sid);
+    const gSnap = await readDoc(gRef);
+    const profile = { fullName: cleanName, universityId: sid, locked: !isOwner, updatedAt: isoNow() };
+    if (!gSnap || !gSnap.exists || !gSnap.exists()) {
+      return { ok: true, profile, data: dbState.myGradesCache || null, missing: true };
+    }
+    const rawDoc = gSnap.data() || {};
+    if (!rawDoc.payloadJson) {
+      return { ok: true, profile, data: dbState.myGradesCache || null };
+    }
+    const parsed = JSON.parse(rawDoc.payloadJson);
+    if (parsed && typeof parsed === 'object') {
+      const merged = {
+        ok: true,
+        needsOnboarding: false,
+        profile,
+        courses: Array.isArray(parsed.courses) ? parsed.courses : [],
+        summary: parsed.summary || { totalEarned: 0, totalGradedMax: 0, percentage: 0, assessmentCount: 0, courseCount: 0 },
+        syncedAt: parsed.syncedAt || isoNow()
+      };
+      dbState.settings = { ...(dbState.settings || {}), studentProfile: profile, updatedAt: isoNow() };
+      dbState.myGradesCache = merged;
+      saveLocalState(false);
+      window.MasarPersonalGrades?.setSyncedData?.(merged, false);
+      return { ok: true, profile, data: merged };
+    }
+    return { ok: true, profile, data: dbState.myGradesCache || null };
+  } catch (err) {
+    const code = String(err?.code || err?.message || '').toLowerCase();
+    if (code.includes('permission-denied') || code.includes('permission')) {
+      return { ok: false, error: 'هذا الرقم الجامعي مرتبط بحساب جوجل آخر أو غير متاح لحسابك — تواصل مع الأدمن إذا كان هناك خطأ.' };
+    }
+    return { ok: false, error: 'تعذر تحديث الدرجات من السحابة حالياً.' };
+  }
+}
+
 async function pullPublicCatalogFromCloud({ forceServer = true } = {}) {
   if (!navigator.onLine || !currentUser || !fbDb || !fbModules) {
     return { ok: false, pulled: false };
@@ -997,8 +1274,8 @@ async function pullPublicCatalogFromCloud({ forceServer = true } = {}) {
       dbState.settings = { ...(dbState.settings || {}), lastCatalogSyncAt: isoNow() };
       saveLocalState(false);
     }
-    const pubOwnerUid = String(pubSnap.data()?.ownerUid || '').trim();
-    const isCatalogOwner = Boolean(pubOwnerUid && currentUser && pubOwnerUid === currentUser.uid);
+    const admResCat = await resolveMobileAdminStatus({ forceServer: false });
+    const isCatalogOwner = Boolean(admResCat.isAdmin);
     const hasStaleExamSeat = !isCatalogOwner && Array.isArray(dbState.tasks) && dbState.tasks.some((t) =>
       t && t.catalogCourseId && (t.type === 'exam' || t.seatNumber) && (
         String(t.seatNumber || '').trim() !== '' ||
@@ -1025,46 +1302,48 @@ async function pullStudentGradesFromCloud(universityId, { forceServer = true } =
   if (!navigator.onLine || !currentUser || !fbDb || !fbModules) {
     return { ok: false, skipped: true };
   }
-  const sid = String(universityId || dbState.settings?.studentProfile?.universityId || '')
+  const existingName = String(dbState.settings?.studentProfile?.fullName || '').trim();
+  let effectiveSid = String(universityId || dbState.settings?.studentProfile?.universityId || '')
     .replace(/[^A-Za-z0-9]/g, '')
     .toUpperCase();
-  if (!/^[A-Z0-9]{4,15}$/.test(sid)) {
-    return { ok: false, skipped: true };
-  }
   try {
-    const gRef = fbModules.doc(fbDb, 'student_grades', sid);
-    const gSnap = (forceServer && typeof fbModules.getDocFromServer === 'function')
-      ? await fbModules.getDocFromServer(gRef)
-      : await fbModules.getDoc(gRef);
-    if (!gSnap || !gSnap.exists || !gSnap.exists()) {
-      return { ok: true, data: dbState.myGradesCache || null, missing: true };
+    const isOwner = await isCurrentUserCatalogOwner();
+    if (!isOwner) {
+      const linkRef = fbModules.doc(fbDb, 'student_grade_links', currentUser.uid);
+      const linkSnap = (forceServer && typeof fbModules.getDocFromServer === 'function')
+        ? await fbModules.getDocFromServer(linkRef)
+        : await fbModules.getDoc(linkRef);
+      if (linkSnap && linkSnap.exists && linkSnap.exists()) {
+        const linkedSid = String(linkSnap.data()?.universityId || '')
+          .replace(/[^A-Za-z0-9]/g, '')
+          .toUpperCase();
+        if (/^[A-Z0-9]{4,15}$/.test(linkedSid)) {
+          effectiveSid = linkedSid;
+          dbState.settings = {
+            ...(dbState.settings || {}),
+            studentProfile: {
+              fullName: existingName,
+              universityId: linkedSid,
+              locked: true,
+              updatedAt: isoNow(),
+            },
+            updatedAt: isoNow(),
+          };
+          saveLocalState(false);
+        }
+      } else if (!/^[A-Z0-9]{4,15}$/.test(effectiveSid)) {
+        return { ok: true, data: null, missing: true };
+      }
     }
-    const rawDoc = gSnap.data() || {};
-    if (!rawDoc.claimedUid && rawDoc.ownerUid && rawDoc.ownerUid !== currentUser.uid && typeof fbModules.updateDoc === 'function') {
-      fbModules.updateDoc(gRef, { claimedUid: currentUser.uid }).catch(() => {});
+    if (!/^[A-Z0-9]{4,15}$/.test(effectiveSid)) {
+      return { ok: false, skipped: true };
     }
-    if (!rawDoc.payloadJson) {
-      return { ok: true, data: dbState.myGradesCache || null };
-    }
-    const parsed = JSON.parse(rawDoc.payloadJson);
-    if (parsed && typeof parsed === 'object') {
-      const profile = dbState.settings?.studentProfile && dbState.settings.studentProfile.universityId
-        ? dbState.settings.studentProfile
-        : { fullName: '', universityId: sid };
-      const merged = {
-        ok: true,
-        needsOnboarding: false,
-        profile,
-        courses: Array.isArray(parsed.courses) ? parsed.courses : [],
-        summary: parsed.summary || { totalEarned: 0, totalGradedMax: 0, percentage: 0, assessmentCount: 0, courseCount: 0 },
-        syncedAt: parsed.syncedAt || isoNow()
-      };
-      dbState.myGradesCache = merged;
+    const res = await claimAndPullStudentGradesFromCloud(effectiveSid, existingName, { forceServer, allowClaim: true });
+    if (res && !res.ok && !res.lockedUniversityId) {
+      dbState.myGradesCache = null;
       saveLocalState(false);
-      window.MasarPersonalGrades?.setSyncedData?.(merged, false);
-      return { ok: true, data: merged };
     }
-    return { ok: true, data: dbState.myGradesCache || null };
+    return res;
   } catch (err) {
     const code = String(err?.code || err?.message || '').toLowerCase();
     if (code.includes('permission-denied') || code.includes('permission')) {
@@ -1195,14 +1474,25 @@ async function initFirebase() {
     });
 
     authMod.onAuthStateChanged(fbAuth, (user) => {
+      const nextUid = user && user.uid ? String(user.uid) : '';
+      const switchedAccount = Boolean(lastSignedInUid && nextUid && lastSignedInUid !== nextUid);
       currentUser = user || null;
+      resetAdminState();
       if (unsubSnapshot) { unsubSnapshot(); unsubSnapshot = null; }
       if (!user) {
+        lastSignedInUid = '';
         initialCloudExtrasUid = '';
-        updateSyncPill('offline', 'سجّل بجوجل');
-        render();
+        void clearUserSessionCaches().then(() => {
+          updateSyncPill('offline', 'سجّل بجوجل');
+          render();
+        });
         return;
       }
+      if (switchedAccount) {
+        initialCloudExtrasUid = '';
+        void clearUserSessionCaches();
+      }
+      lastSignedInUid = nextUid;
       const ref = fsMod.doc(fbDb, 'users', user.uid, 'masar', 'state');
       unsubSnapshot = fsMod.onSnapshot(ref, (snap) => {
         let parseFailed = false;
@@ -1238,10 +1528,10 @@ async function initFirebase() {
         if (navigator.onLine && initialCloudExtrasUid !== user.uid) {
           initialCloudExtrasUid = user.uid;
           void (async () => {
+            await resolveMobileAdminStatus({ forceServer: true });
+            await pullClaimPolicyFromCloud();
             const pc = await pullPublicCatalogFromCloud({ forceServer: true });
-            const pg = dbState.settings?.studentProfile?.universityId
-              ? await pullStudentGradesFromCloud(dbState.settings.studentProfile.universityId, { forceServer: true })
-              : null;
+            const pg = await pullStudentGradesFromCloud(dbState.settings?.studentProfile?.universityId || '', { forceServer: true });
             if ((pc && pc.pulled) || (pg && pg.ok && pg.data)) render();
             void reportUserPresence({ force: true });
           })();
@@ -3362,7 +3652,10 @@ function cloudDialog() {
     'المزامنة السحابية وحساب جوجل',
     '<div class="panel secondary">' +
     '<div class="between"><strong>الحالة: ' + esc(syncStatus.label) + '</strong>' +
-    (currentUser ? '<span class="good" style="font-size:.82rem">' + esc(currentUser.email || 'متصل') + '</span>' : '<span class="quiet" style="font-size:.82rem">غير مسجّل</span>') + '</div>' +
+    (currentUser
+      ? '<span class="good" style="font-size:.82rem">' + esc(currentUser.email || 'متصل') + (window.MASAR_IS_MOBILE_ADMIN ? ' · وضع الأدمن ✓' : '') + '</span>'
+      : '<span class="quiet" style="font-size:.82rem">غير مسجّل</span>') + '</div>' +
+    (window.MASAR_IS_MOBILE_ADMIN ? '<p class="good" style="font-size:.8rem">وضع الأدمن مفعّل: يمكنك تعديل الرقم الجامعي ومعاينة أي درجات بحرية تامة.</p>' : '') +
     (syncStatus.lastAt ? '<p class="quiet" style="font-size:.82rem">آخر مزامنة: ' + new Date(syncStatus.lastAt).toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' }) + '</p>' : '') +
     (syncStatus.error ? '<p class="warn" style="font-size:.82rem">' + esc(syncStatus.error) + '</p>' : '') +
     '<div class="actions">' +
@@ -3377,6 +3670,13 @@ function cloudDialog() {
     btn('enableNotifs', ntfPerm === 'granted' ? 'التنبيهات مفعّلة ✓ (اختبار)' : 'تفعيل تنبيهات الموبايل', 'bell', ntfPerm === 'granted' ? 'control' : 'primary') +
     (deferredInstallPrompt ? btn('installPwa', 'تثبيت على الشاشة الرئيسية', 'download', 'primary') : '') +
     '</div></div>' +
+
+    '<details class="panel"><summary style="cursor:pointer;font-weight:650">دخول الأدمن (اسم مستخدم وكلمة مرور — بدون جيميل)</summary>' +
+    '<form id="adminCredLoginForm" class="secondary" style="margin-top:12px">' +
+    '<p class="quiet" style="font-size:.82rem">يتيح لك دخول الأدمن بحرية كاملة لتغيير الرقم الجامعي ومعاينة الدرجات حتى لو غيّرت حساب جوجل.</p>' +
+    '<input type="text" name="username" required autocomplete="username" dir="ltr" placeholder="admin_user" />' +
+    '<input type="password" name="password" required minlength="12" autocomplete="current-password" placeholder="كلمة المرور (12+ خانة)" />' +
+    '<button type="submit" class="primary">دخول الأدمن</button></form></details>' +
 
     '<details class="panel"' + (!fbConfig ? ' open' : '') + '><summary style="cursor:pointer;font-weight:650">إعدادات Firebase Project (مرة واحدة)</summary>' +
     '<form id="fbCfgForm" class="secondary" style="margin-top:12px">' +
@@ -4046,16 +4346,14 @@ async function action(a, v) {
     case 'cloudSync': cloudDialog(); break;
     case 'googleLogin': await signInWithGoogle(); break;
     case 'googleLogout':
-      if (fbAuth && fbModules) await fbModules.signOut(fbAuth);
+      if (fbAuth && fbModules) await fbModules.signOut(fbAuth).catch(() => {});
       currentUser = null;
-      localStorage.removeItem(LS_STATE);
-      localStorage.removeItem(LS_PENDING);
-      localStorage.removeItem(LS_SENT_NTF);
+      lastSignedInUid = '';
+      if (unsubSnapshot) { unsubSnapshot(); unsubSnapshot = null; }
+      await clearUserSessionCaches();
       if (fbDb && fbModules?.terminate) { await fbModules.terminate(fbDb).catch(() => {}); }
       if (fbDb && fbModules?.clearIndexedDbPersistence) { await fbModules.clearIndexedDbPersistence(fbDb).catch(() => {}); }
-      if ('caches' in window) { caches.delete(ALERTS_CACHE_NAME).catch(() => {}); }
-      dbState = defaultState();
-      updateSyncPill('offline', 'سجّل بجوجل'); close(); render(); toast('تم تسجيل الخروج ومسح البيانات المحلية');
+      updateSyncPill('offline', 'سجّل بجوجل'); close(); render(); toast('تم تسجيل الخروج ومسح البيانات المحلية والكاش بالكامل');
       break;
     case 'syncNow': {
       toast('جاري سحب أحدث التحديثات...');
@@ -4443,6 +4741,8 @@ document.addEventListener('submit', async (e) => {
     waAutoScrollPending = true;
     render();
     $('#waChatComposerForm input[name="text"]')?.focus();
+  } else if (f.id === 'adminCredLoginForm') {
+    await signInAdminWithPassword(fd.get('username'), fd.get('password'));
   } else if (f.id === 'fbCfgForm') {
     const parsed = parseFirebaseConfigInput(fd.get('cfgText'));
     if (!parsed) { toast('تأكد من لصق apiKey و projectId بشكل صحيح'); return; }
@@ -4719,6 +5019,14 @@ window.MasarPersonalGrades?.bindEvents(() => ({
   render: () => render(),
   onToast: (msg) => toast(msg),
   onMobileRefresh: () => pullStateFromCloudServer({ forceServer: true, skipRender: true }),
+  onClaimProfile: async (fullName, universityId, claimCode = '') => {
+    const res = await claimAndPullStudentGradesFromCloud(universityId, fullName, { forceServer: true, allowClaim: true, claimCode });
+    if (res && res.ok) {
+      scheduleCloudPush();
+      void reportUserPresence({ force: true });
+    }
+    return res;
+  },
   onProfileSaved: (prof, pg) => {
     dbState.settings = dbState.settings || {};
     dbState.settings.studentProfile = prof;

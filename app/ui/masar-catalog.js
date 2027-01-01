@@ -59,10 +59,18 @@
     return m ? String(m.getAttribute('content') || '').trim() : '';
   }
 
+  function getCsrfToken() {
+    if (typeof document === 'undefined') return '';
+    const m = document.querySelector('meta[name="masar-csrf"]');
+    return m ? String(m.getAttribute('content') || '').trim() : '';
+  }
+
   function apiHeaders(extra) {
     const h = { 'Content-Type': 'application/json', ...(extra || {}) };
     const tok = getSessionToken();
+    const csrf = getCsrfToken();
     if (tok) h['X-Masar-Session'] = tok;
+    if (csrf) h['X-Masar-CSRF'] = csrf;
     if (state.adminToken) h['X-Masar-Admin-Token'] = state.adminToken;
     return h;
   }
@@ -1770,6 +1778,7 @@
         state.adminStatus = {
           checked: true,
           hasPasscode: Boolean(data.hasPasscode),
+          hasUsername: Boolean(data.hasUsername),
           envManaged: Boolean(data.envManaged),
           unlocked: Boolean(data.unlocked),
         };
@@ -1868,11 +1877,12 @@
   }
 
   async function handleAdminAuthSubmit(form, mode) {
+    const username = String(form.querySelector('[name="username"]')?.value || '').trim();
     const passcode = String(form.querySelector('[name="passcode"]')?.value || '').trim();
-    const minLen = mode === 'setup' ? 8 : 4;
+    const minLen = mode === 'setup' ? 6 : 4;
     if (passcode.length < minLen) {
       state.adminError = mode === 'setup'
-        ? 'كلمة مرور الأدمن الجديدة يجب أن تكون 8 أحرف/أرقام على الأقل.'
+        ? 'كلمة مرور الأدمن الجديدة يجب أن تكون 6 أحرف/أرقام على الأقل.'
         : 'كلمة المرور يجب أن تكون 4 أحرف/أرقام على الأقل.';
       renderDialog();
       return;
@@ -1885,17 +1895,18 @@
       const resp = await fetch(endpoint, {
         method: 'POST',
         headers: apiHeaders(),
-        body: JSON.stringify({ passcode }),
+        body: JSON.stringify({ username, passcode }),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        state.adminError = data.error || 'تعذر التحقق من كلمة المرور';
+        state.adminError = data.error || 'تعذر التحقق من بيانات الدخول';
         return;
       }
       state.adminToken = String(data.token || '');
       state.adminStatus = {
         checked: true,
         hasPasscode: true,
+        hasUsername: Boolean(data.hasUsername),
         envManaged: state.adminStatus.envManaged,
         unlocked: true,
       };
@@ -2302,9 +2313,14 @@
             }
           </p>
           ${state.adminError ? `<div class="mc-err-msg">${esc(state.adminError)}</div>` : ''}
+          ${(isSetup || state.adminStatus.hasUsername) ? `
           <div class="mc-field">
-            <label for="mcAdminPassInput">${isSetup ? 'اختر كلمة مرور الأدمن (8 أحرف على الأقل)' : 'كلمة مرور الأدمن'}</label>
-            <input id="mcAdminPassInput" class="mc-input" type="password" name="passcode" required minlength="${isSetup ? 8 : 4}" autocomplete="current-password" placeholder="••••••••">
+            <label for="mcAdminUserInput">${isSetup ? 'اسم المستخدم (اختياري)' : 'اسم المستخدم'}</label>
+            <input id="mcAdminUserInput" class="mc-input" type="text" name="username" ${isSetup ? '' : 'required'} autocomplete="username" dir="ltr" placeholder="admin_user">
+          </div>` : ''}
+          <div class="mc-field">
+            <label for="mcAdminPassInput">${isSetup ? 'اختر كلمة مرور الأدمن (12 حرفاً/رقماً على الأقل)' : 'كلمة مرور الأدمن'}</label>
+            <input id="mcAdminPassInput" class="mc-input" type="password" name="passcode" required minlength="${isSetup ? 12 : 1}" autocomplete="current-password" placeholder="••••••••••••">
           </div>
           <button type="submit" class="mc-btn primary" ${state.busyAction ? 'disabled' : ''}>
             ${state.busyAction ? 'جارٍ التحقق...' : (isSetup ? 'حفظ كلمة المرور وتفعيل الإدارة' : 'فتح وضع الأدمن')}

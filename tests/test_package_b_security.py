@@ -156,11 +156,14 @@ class TestPackageBExternalAndClientSecurity(unittest.TestCase):
 
     def test_firestore_rules_restricts_exact_paths(self):
         rules = (ROOT / "mobile" / "firestore.rules").read_text(encoding="utf-8")
-        self.assertNotIn("{document=**}", rules)
+        # Wildcard match is allowed ONLY as the explicit default-deny fallback
+        self.assertEqual(rules.count("{document=**}"), 1)
+        self.assertIn("match /{document=**} {\n      allow read, write: if false;\n    }", rules)
         self.assertIn("/users/{userId}/masar/state", rules)
         self.assertIn("/users/{userId}/files/{fileId}", rules)
         self.assertIn("/catalog_courses/{courseId}", rules)
         self.assertIn("/catalog_meta/{docId}", rules)
+        self.assertIn("/config/admins", rules)
 
     def test_mobile_pwa_security_hardening(self):
         js = (ROOT / "mobile" / "mobile-app.js").read_text(encoding="utf-8")

@@ -1,10 +1,122 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isStudentAuth() {
+      return isSignedIn()
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function adminConfigExists() {
+      return exists(/databases/$(database)/documents/config/admins);
+    }
+
+    function adminConfig() {
+      return get(/databases/$(database)/documents/config/admins).data;
+    }
+
+    function isOwner() {
+      return isSignedIn()
+        && adminConfigExists()
+        && adminConfig().ownerUid == request.auth.uid;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && adminConfigExists()
+        && (
+          adminConfig().ownerUid == request.auth.uid
+          || (
+            'adminUids' in adminConfig()
+            && adminConfig().adminUids is list
+            && request.auth.uid in adminConfig().adminUids
+          )
+        );
+    }
+
+    function isClaimCodeRequired() {
+      return exists(/databases/$(database)/documents/config/claim_policy)
+        && get(/databases/$(database)/documents/config/claim_policy).data.requireClaimCode == true;
+    }
+
+    function claimCodeSatisfied(studentId) {
+      return !isClaimCodeRequired()
+        || (
+          exists(/databases/$(database)/documents/student_claim_secrets/$(studentId))
+          && getAfter(/databases/$(database)/documents/student_claim_secrets/$(studentId)).data.claimedByUid == request.auth.uid
+          && getAfter(/databases/$(database)/documents/student_claim_secrets/$(studentId)).data.verifiedCode is string
+          && getAfter(/databases/$(database)/documents/student_claim_secrets/$(studentId)).data.verifiedCode == get(/databases/$(database)/documents/student_claim_secrets/$(studentId)).data.claimCode
+        );
+    }
+
+    // Isolated admin metadata (never exposed inside public/catalog)
+    match /config/admins {
+      allow get: if isSignedIn()
+        && resource != null
+        && (
+          resource.data.ownerUid == request.auth.uid
+          || (
+            'adminUids' in resource.data
+            && resource.data.adminUids is list
+            && request.auth.uid in resource.data.adminUids
+          )
+        );
+      allow list, create, delete: if false;
+      allow update: if isOwner()
+        && request.resource.data.keys().hasAll(['ownerUid', 'adminUids', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['ownerUid', 'adminUids', 'updatedAt'])
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.adminUids is list
+        && request.resource.data.adminUids.size() <= 5
+        && (
+          (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 40)
+          || request.resource.data.updatedAt is timestamp
+        );
+    }
+
+    // Public-readable claim policy flag (admin-writable only)
+    match /config/claim_policy {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && request.resource.data.keys().hasAll(['requireClaimCode', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['requireClaimCode', 'updatedAt'])
+        && request.resource.data.requireClaimCode is bool
+        && (
+          (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 40)
+          || request.resource.data.updatedAt is timestamp
+        );
+      allow delete: if isAdmin();
+    }
+
+    // Per-student claim secret codes (admin-only reads; one-time atomic verification during student claim)
+    match /student_claim_secrets/{studentId} {
+      allow get, list, create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (
+          isStudentAuth()
+          && !isAdmin()
+          && studentId.matches('^[A-Z0-9]{4,15}$')
+          && (!('claimedByUid' in resource.data) || resource.data.claimedByUid == '')
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['verifiedCode', 'claimedByUid', 'claimedAt'])
+          && request.resource.data.verifiedCode is string
+          && request.resource.data.verifiedCode == resource.data.claimCode
+          && request.resource.data.claimedByUid == request.auth.uid
+          && request.resource.data.claimedAt == request.time
+          && existsAfter(/databases/$(database)/documents/student_grade_links/$(request.auth.uid))
+          && getAfter(/databases/$(database)/documents/student_grade_links/$(request.auth.uid)).data.universityId == studentId
+          && getAfter(/databases/$(database)/documents/student_grade_links/$(request.auth.uid)).data.uid == request.auth.uid
+        );
+    }
+
     // Strict per-user, exact-path isolation with basic size bounds
     match /users/{userId}/masar/state {
-      allow read: if request.auth != null && request.auth.uid == userId;
-      allow create, update: if request.auth != null
+      allow read: if isSignedIn() && request.auth.uid == userId;
+      allow create, update: if isSignedIn()
         && request.auth.uid == userId
         && request.resource.data.keys().hasOnly(['payloadJson', 'updatedAt', 'deviceName'])
         && request.resource.data.payloadJson is string
@@ -13,11 +125,11 @@ service cloud.firestore {
         && request.resource.data.updatedAt.size() <= 40
         && request.resource.data.deviceName is string
         && request.resource.data.deviceName.size() <= 120;
-      allow delete: if request.auth != null && request.auth.uid == userId;
+      allow delete: if isSignedIn() && request.auth.uid == userId;
     }
     match /users/{userId}/masar/drive_manifest {
-      allow read: if request.auth != null && request.auth.uid == userId;
-      allow create, update: if request.auth != null
+      allow read: if isSignedIn() && request.auth.uid == userId;
+      allow create, update: if isSignedIn()
         && request.auth.uid == userId
         && request.resource.data.keys().hasOnly(['payloadJson', 'manifestVersion', 'updatedAt', 'fileCount'])
         && request.resource.data.payloadJson is string
@@ -26,11 +138,11 @@ service cloud.firestore {
         && request.resource.data.updatedAt is string
         && request.resource.data.updatedAt.size() <= 40
         && request.resource.data.fileCount is int;
-      allow delete: if request.auth != null && request.auth.uid == userId;
+      allow delete: if isSignedIn() && request.auth.uid == userId;
     }
     match /users/{userId}/files/{fileId} {
-      allow read: if request.auth != null && request.auth.uid == userId;
-      allow create, update: if request.auth != null
+      allow read: if isSignedIn() && request.auth.uid == userId;
+      allow create, update: if isSignedIn()
         && request.auth.uid == userId
         && fileId.matches('^f_[a-f0-9]{12,24}$')
         && request.resource.data.keys().hasOnly(['name', 'mimeType', 'base64Data', 'updatedAt'])
@@ -42,26 +154,24 @@ service cloud.firestore {
         && request.resource.data.base64Data.size() <= 850000
         && request.resource.data.updatedAt is string
         && request.resource.data.updatedAt.size() <= 40;
-      allow delete: if request.auth != null && request.auth.uid == userId;
+      allow delete: if isSignedIn() && request.auth.uid == userId;
     }
 
     // Admin-Curated Course Catalog (Centralized Sync)
-    // All students can read the lightweight version index & their enrolled courses;
-    // only the Admin (custom claim `admin == true`) can publish/edit/delete catalog data.
     match /catalog_meta/{docId} {
       allow read: if true;
-      allow create, update: if request.auth != null
+      allow create, update: if isSignedIn()
         && request.auth.token.admin == true
         && docId.matches('^[a-zA-Z0-9_-]{1,48}$')
         && request.resource.data.keys().hasOnly(['version', 'updatedAt', 'courseCount', 'courseVersions'])
         && request.resource.data.version is int
         && request.resource.data.updatedAt is string
         && request.resource.data.updatedAt.size() <= 40;
-      allow delete: if request.auth != null && request.auth.token.admin == true;
+      allow delete: if isSignedIn() && request.auth.token.admin == true;
     }
     match /catalog_courses/{courseId} {
       allow read: if true;
-      allow create, update: if request.auth != null
+      allow create, update: if isSignedIn()
         && request.auth.token.admin == true
         && courseId.matches('^cat_[a-zA-Z0-9_-]{2,48}$')
         && request.resource.data.keys().hasOnly([
@@ -75,87 +185,106 @@ service cloud.firestore {
         && (!('updatedAt' in request.resource.data) || (request.resource.data.updatedAt is string && request.resource.data.updatedAt.size() <= 40))
         && (!('lectures' in request.resource.data) || (request.resource.data.lectures is list && request.resource.data.lectures.size() <= 80))
         && (!('schedule' in request.resource.data) || (request.resource.data.schedule is list && request.resource.data.schedule.size() <= 60));
-      allow delete: if request.auth != null && request.auth.token.admin == true;
+      allow delete: if isSignedIn() && request.auth.token.admin == true;
     }
 
-    // Shared Course Catalog (Owner-writable, readable by all signed-in students)
+    // Shared Course Catalog (ONLY non-sensitive public data — zero ownerUid/adminUids)
     match /public/catalog {
-      allow read: if request.auth != null;
-      allow create: if request.auth != null
-        && request.resource.data.keys().hasOnly(['payloadJson', 'version', 'updatedAt', 'ownerUid'])
-        && request.resource.data.ownerUid == request.auth.uid
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && request.resource.data.keys().hasAll(['payloadJson', 'version', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['payloadJson', 'version', 'updatedAt'])
         && request.resource.data.version is int
         && request.resource.data.updatedAt is string
         && request.resource.data.updatedAt.size() <= 40
         && request.resource.data.payloadJson is string
         && request.resource.data.payloadJson.size() <= 900000;
-      allow update: if request.auth != null
-        && resource.data.ownerUid == request.auth.uid
-        && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.keys().hasOnly(['payloadJson', 'version', 'updatedAt', 'ownerUid'])
-        && request.resource.data.version is int
-        && request.resource.data.updatedAt is string
-        && request.resource.data.updatedAt.size() <= 40
-        && request.resource.data.payloadJson is string
-        && request.resource.data.payloadJson.size() <= 900000;
-      allow delete: if request.auth != null && resource.data.ownerUid == request.auth.uid;
+      allow delete: if isAdmin();
     }
 
-    // Personal Grades (Privacy-First: owner-written, zero listing, one-time Google account claim per ID)
-    match /student_grades/{studentId} {
-      allow list: if false;
-      allow get: if request.auth != null
-        && studentId.matches('^[A-Z0-9]{4,15}$')
+    // Permanent 1-to-1 Google Account <-> University ID binding (immutable by student, admin-deletable only)
+    match /student_grade_links/{userId} {
+      allow get: if isAdmin() || (isSignedIn() && request.auth.uid == userId);
+      allow list: if isAdmin();
+      allow create: if isStudentAuth()
+        && !isAdmin()
+        && request.auth.uid == userId
+        && request.resource.data.keys().hasAll(['uid', 'universityId', 'claimedAt'])
+        && request.resource.data.keys().hasOnly(['uid', 'universityId', 'claimedAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.universityId is string
+        && request.resource.data.universityId.matches('^[A-Z0-9]{4,15}$')
+        && request.resource.data.claimedAt == request.time
+        && exists(/databases/$(database)/documents/student_grades/$(request.resource.data.universityId))
         && (
-          resource == null
-          || resource.data.ownerUid == request.auth.uid
-          || !('claimedUid' in resource.data)
-          || resource.data.claimedUid == ''
-          || resource.data.claimedUid == request.auth.uid
+          !('claimedUid' in get(/databases/$(database)/documents/student_grades/$(request.resource.data.universityId)).data)
+          || get(/databases/$(database)/documents/student_grades/$(request.resource.data.universityId)).data.claimedUid == ''
+        )
+        && getAfter(/databases/$(database)/documents/student_grades/$(request.resource.data.universityId)).data.claimedUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/student_grades/$(request.resource.data.universityId)).data.claimedAt == request.time
+        && claimCodeSatisfied(request.resource.data.universityId);
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // Personal Grades (Privacy-First: admin-written, no student list/scraping, atomic 1-to-1 Google claim)
+    match /student_grades/{studentId} {
+      allow list: if isAdmin();
+      allow get: if studentId.matches('^[A-Z0-9]{4,15}$')
+        && (
+          isAdmin()
+          || (
+            isStudentAuth()
+            && resource != null
+            && resource.data.claimedUid == request.auth.uid
+            && exists(/databases/$(database)/documents/student_grade_links/$(request.auth.uid))
+            && get(/databases/$(database)/documents/student_grade_links/$(request.auth.uid)).data.universityId == studentId
+          )
         );
-      allow create: if request.auth != null
+      allow create: if isAdmin()
         && studentId.matches('^[A-Z0-9]{4,15}$')
-        && request.resource.data.keys().hasOnly(['universityId', 'ownerUid', 'claimedUid', 'payloadJson', 'syncedAt'])
-        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.keys().hasAll(['universityId', 'ownerUid', 'payloadJson', 'syncedAt'])
+        && request.resource.data.keys().hasOnly(['universityId', 'ownerUid', 'claimedUid', 'claimedAt', 'payloadJson', 'syncedAt'])
         && request.resource.data.universityId == studentId
         && request.resource.data.payloadJson is string
         && request.resource.data.payloadJson.size() <= 200000
         && request.resource.data.syncedAt is string
         && request.resource.data.syncedAt.size() <= 40;
-      allow update: if request.auth != null
-        && studentId.matches('^[A-Z0-9]{4,15}$')
+      allow update: if studentId.matches('^[A-Z0-9]{4,15}$')
         && (
           (
-            resource.data.ownerUid == request.auth.uid
-            && request.resource.data.ownerUid == request.auth.uid
+            isAdmin()
             && request.resource.data.universityId == studentId
-            && request.resource.data.keys().hasOnly(['universityId', 'ownerUid', 'claimedUid', 'payloadJson', 'syncedAt'])
+            && request.resource.data.keys().hasOnly(['universityId', 'ownerUid', 'claimedUid', 'claimedAt', 'payloadJson', 'syncedAt'])
             && request.resource.data.payloadJson is string
             && request.resource.data.payloadJson.size() <= 200000
             && request.resource.data.syncedAt is string
             && request.resource.data.syncedAt.size() <= 40
           )
           || (
-            (!('claimedUid' in resource.data) || resource.data.claimedUid == '')
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimedUid'])
+            isStudentAuth()
+            && !isAdmin()
+            && (!('claimedUid' in resource.data) || resource.data.claimedUid == '')
+            && !exists(/databases/$(database)/documents/student_grade_links/$(request.auth.uid))
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['claimedUid', 'claimedAt'])
             && request.resource.data.claimedUid == request.auth.uid
+            && request.resource.data.claimedAt == request.time
+            && existsAfter(/databases/$(database)/documents/student_grade_links/$(request.auth.uid))
+            && getAfter(/databases/$(database)/documents/student_grade_links/$(request.auth.uid)).data.universityId == studentId
+            && getAfter(/databases/$(database)/documents/student_grade_links/$(request.auth.uid)).data.uid == request.auth.uid
+            && claimCodeSatisfied(studentId)
           )
         );
-      allow delete: if request.auth != null && resource.data.ownerUid == request.auth.uid;
+      allow delete: if isAdmin();
     }
 
-    // Lightweight per-user presence & sync diagnostics (readable only by ownerUid/admin)
+    // Lightweight per-user presence & sync diagnostics (readable only by self or admin)
     match /user_presence/{userId} {
-      allow get: if request.auth != null
-        && (
-          request.auth.uid == userId
-          || (exists(/databases/$(database)/documents/public/catalog)
-              && get(/databases/$(database)/documents/public/catalog).data.ownerUid == request.auth.uid)
-        );
-      allow list: if request.auth != null
-        && exists(/databases/$(database)/documents/public/catalog)
-        && get(/databases/$(database)/documents/public/catalog).data.ownerUid == request.auth.uid;
-      allow create, update: if request.auth != null
+      allow get: if isSignedIn()
+        && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isSignedIn()
         && request.auth.uid == userId
         && request.resource.data.keys().hasOnly([
           'uid', 'displayName', 'email', 'appBuild', 'deviceType', 'catalogVersion',
@@ -176,12 +305,13 @@ service cloud.firestore {
         && request.resource.data.lastSyncAt is string && request.resource.data.lastSyncAt.size() <= 40
         && request.resource.data.lastSyncError is string && request.resource.data.lastSyncError.size() <= 240
         && request.resource.data.diagNote is string && request.resource.data.diagNote.size() <= 600;
-      allow delete: if request.auth != null
-        && (
-          request.auth.uid == userId
-          || (exists(/databases/$(database)/documents/public/catalog)
-              && get(/databases/$(database)/documents/public/catalog).data.ownerUid == request.auth.uid)
-        );
+      allow delete: if isSignedIn()
+        && (request.auth.uid == userId || isAdmin());
+    }
+
+    // Explicit default-deny fallback for every other path
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

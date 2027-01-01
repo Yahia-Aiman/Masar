@@ -74,6 +74,31 @@ def _safe_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(6)}"
 
 
+CLAIM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def generate_claim_code(length: int = 8) -> str:
+    """Generates a high-entropy unambiguous per-student claim PIN (default 8 chars, ~40 bits)."""
+    n = max(6, min(12, int(length or 8)))
+    return "".join(secrets.choice(CLAIM_CODE_ALPHABET) for _ in range(n))
+
+
+def sanitize_display_name(raw, max_len: int = 80) -> str:
+    """Strips control & bidi characters, normalizes Unicode, collapses whitespace, and caps length."""
+    s = _clean_text(raw)
+    if not s:
+        return ""
+    return re.sub(r"\s+", " ", s).strip()[: max(1, int(max_len or 80))]
+
+
+def csv_safe_cell(val) -> str:
+    """Mitigates CSV formula injection by prefixing risky leading characters with a single quote."""
+    s = str(val if val is not None else "")
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
 def _clean_text(raw) -> str:
     s = unicodedata.normalize("NFKC", str(raw if raw is not None else ""))
     s = BIDI_CTRL_RE.sub("", s)

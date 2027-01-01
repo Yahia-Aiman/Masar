@@ -331,14 +331,14 @@ class TestCatalogHttpApi(unittest.TestCase, _IsolatedServerMixin):
         self.assertEqual(st, 403)
         self.assertTrue(body.get("needsAdminSetup"))
 
-        # Setup admin passcode
-        st, setup = self._req("POST", "/api/catalog/admin/setup", {"passcode": "admin2026"})
+        # Setup admin passcode (12+ chars required in v43)
+        st, setup = self._req("POST", "/api/catalog/admin/setup", {"passcode": "AdminPass#2026"})
         self.assertEqual(st, 200)
         adm_tok = setup["token"]
         self.assertTrue(adm_tok.startswith("adm_"))
 
         # Duplicate setup rejected
-        st, _ = self._req("POST", "/api/catalog/admin/setup", {"passcode": "other9999"})
+        st, _ = self._req("POST", "/api/catalog/admin/setup", {"passcode": "OtherPass#9999"})
         self.assertEqual(st, 409)
 
         # /api/state never leaks adminPasscodeHash
@@ -350,7 +350,7 @@ class TestCatalogHttpApi(unittest.TestCase, _IsolatedServerMixin):
         # Wrong login -> 401; valid login -> 200
         st, _ = self._req("POST", "/api/catalog/admin/login", {"passcode": "nope"})
         self.assertEqual(st, 401)
-        st, login = self._req("POST", "/api/catalog/admin/login", {"passcode": "admin2026"})
+        st, login = self._req("POST", "/api/catalog/admin/login", {"passcode": "AdminPass#2026"})
         self.assertEqual(st, 200)
         self.assertTrue(login["unlocked"])
 
@@ -395,7 +395,7 @@ class TestCatalogHttpApi(unittest.TestCase, _IsolatedServerMixin):
             "POST",
             "/api/catalog/import-from-extension",
             {"courses": [{"name": "AI101"}]},
-            headers={"Authorization": "Bearer wrong_token", "X-Masar-Admin-Passcode": "admin2026"},
+            headers={"Authorization": "Bearer wrong_token", "X-Masar-Admin-Passcode": "AdminPass#2026"},
         )
         self.assertEqual(st, 401)
         st, _ = self._req(
@@ -409,7 +409,7 @@ class TestCatalogHttpApi(unittest.TestCase, _IsolatedServerMixin):
             "POST",
             "/api/catalog/import-from-extension",
             {"courses": [{"name": "AI101 - Intro", "lectures": [{"title": "L1", "files": [{"name": "l1.pdf", "url": "https://example.com/l1.pdf"}]}]}]},
-            headers={"Authorization": f"Bearer {sync_tok}", "X-Masar-Admin-Passcode": "admin2026"},
+            headers={"Authorization": f"Bearer {sync_tok}", "X-Masar-Admin-Passcode": "AdminPass#2026"},
         )
         self.assertEqual(st, 200)
         self.assertEqual(imp["stats"]["coursesCreated"], 1)
@@ -430,18 +430,18 @@ class TestCatalogHttpApi(unittest.TestCase, _IsolatedServerMixin):
         self.assertEqual(st, 404)
 
     def test_admin_login_rate_limiting_returns_429(self):
-        st, _ = self._req("POST", "/api/catalog/admin/setup", {"passcode": "limit2026"})
+        st, _ = self._req("POST", "/api/catalog/admin/setup", {"passcode": "LimitPass#2026"})
         self.assertEqual(st, 200)
         for _ in range(10):
             st, _ = self._req("POST", "/api/catalog/admin/login", {"passcode": "wrong"})
-            self.assertEqual(st, 401)
-        st, _ = self._req("POST", "/api/catalog/admin/login", {"passcode": "limit2026"})
+            self.assertIn(st, (401, 429))
+        st, _ = self._req("POST", "/api/catalog/admin/login", {"passcode": "LimitPass#2026"})
         self.assertEqual(st, 429)
 
     def test_header_passcode_rate_limiting_and_backup_preserves_admin_hash(self):
         st, _ = self._req("POST", "/api/catalog/admin/setup", {"passcode": "short"})
         self.assertEqual(st, 400)
-        st, _ = self._req("POST", "/api/catalog/admin/setup", {"passcode": "StrongPass99"})
+        st, _ = self._req("POST", "/api/catalog/admin/setup", {"passcode": "StrongPass#99"})
         self.assertEqual(st, 200)
         orig_hash = srv.DB["settings"]["adminPasscodeHash"]
         self.assertTrue(orig_hash.startswith("scrypt$"))
@@ -456,7 +456,7 @@ class TestCatalogHttpApi(unittest.TestCase, _IsolatedServerMixin):
         self.assertEqual(st, 200)
         self.assertEqual(srv.DB["settings"]["adminPasscodeHash"], orig_hash)
 
-        # Header passcode brute-force must be rate-limited (429 after 10 failures)
+        # Header passcode brute-force must be rate-limited (429 after backoff/limit)
         for _ in range(10):
             st, _ = self._req(
                 "POST",
@@ -464,18 +464,72 @@ class TestCatalogHttpApi(unittest.TestCase, _IsolatedServerMixin):
                 {"name": "Blocked"},
                 headers={"X-Masar-Session": srv.SESSION_TOKEN, "X-Masar-Admin-Passcode": "wrongpass1"},
             )
-            self.assertEqual(st, 401)
+            self.assertIn(st, (401, 429))
         st, _ = self._req(
             "POST",
             "/api/catalog/courses",
             {"name": "Blocked"},
-            headers={"X-Masar-Session": srv.SESSION_TOKEN, "X-Masar-Admin-Passcode": "StrongPass99"},
+            headers={"X-Masar-Session": srv.SESSION_TOKEN, "X-Masar-Admin-Passcode": "StrongPass#99"},
         )
         self.assertEqual(st, 429)
 
+    def test_admin_credentials_username_and_strong_password_change(self):
+        st, setup = self._req("POST", "/api/catalog/admin/setup", {"passcode": "VeryLongInitialPass#2027"})
+        self.assertEqual(st, 200, setup)
+        tok = setup["token"]
+        adm_hdr = {"X-Masar-Session": srv.SESSION_TOKEN, "X-Masar-Admin-Token": tok}
+
+        # Wrong current password rejected
+        st, _ = self._req(
+            "POST",
+            "/api/catalog/admin/credentials",
+            {"currentPasscode": "WrongPass", "newUsername": "admin1", "newPasscode": "NewStrong#9876"},
+            headers=adm_hdr,
+        )
+        self.assertEqual(st, 401)
+
+        # Too-short (< 12 chars) new password rejected
+        st, _ = self._req(
+            "POST",
+            "/api/catalog/admin/credentials",
+            {"currentPasscode": "VeryLongInitialPass#2027", "newUsername": "admin1", "newPasscode": "Short#12345"},
+            headers=adm_hdr,
+        )
+        self.assertEqual(st, 400)
+
+        # Update username + strong 12+ char password succeeds and rotates old token
+        st, upd = self._req(
+            "POST",
+            "/api/catalog/admin/credentials",
+            {"currentPasscode": "VeryLongInitialPass#2027", "newUsername": "admin_user", "newPasscode": "RotatedPass#2027!", "syncCloudAdmin": False},
+            headers=adm_hdr,
+        )
+        self.assertEqual(st, 200, upd)
+        self.assertEqual(upd["adminUsername"], "admin_user")
+        self.assertTrue(upd["hasUsername"])
+        self.assertTrue(upd.get("sessionsRotated"))
+
+        # Old token must be rejected after rotation
+        st, _ = self._req("GET", "/api/catalog/admin/status", headers=adm_hdr)
+        self.assertEqual(st, 200)
+        # Check unlocked flag is False with old token
+        self.assertFalse(_["unlocked"])
+
+        # Login without username or with wrong username fails with identical error message
+        st, err1 = self._req("POST", "/api/catalog/admin/login", {"passcode": "RotatedPass#2027!"})
+        self.assertEqual(st, 401)
+        st, err2 = self._req("POST", "/api/catalog/admin/login", {"username": "other_user", "passcode": "RotatedPass#2027!"})
+        self.assertEqual(st, 401)
+        self.assertEqual(err1["error"], err2["error"])
+
+        # Login with correct username (case-insensitive) + new 12+ char password succeeds
+        st, ok_log = self._req("POST", "/api/catalog/admin/login", {"username": "Admin_User", "passcode": "RotatedPass#2027!"})
+        self.assertEqual(st, 200, ok_log)
+        self.assertTrue(ok_log["unlocked"])
+
     def test_extension_import_dedups_identical_base64_pdf_and_reports_rejects(self):
         import base64
-        st, _ = self._req("POST", "/api/catalog/admin/setup", {"passcode": "DedupPass99"})
+        st, _ = self._req("POST", "/api/catalog/admin/setup", {"passcode": "DedupPass#999"})
         self.assertEqual(st, 200)
         sync_tok = srv.DB["settings"]["syncToken"]
         pdf_b64 = base64.b64encode(b"%PDF-1.4\n%dedup\n%%EOF\n").decode("ascii")
@@ -496,7 +550,7 @@ class TestCatalogHttpApi(unittest.TestCase, _IsolatedServerMixin):
                 }
             ]
         }
-        hdrs = {"Authorization": f"Bearer {sync_tok}", "X-Masar-Admin-Passcode": "DedupPass99"}
+        hdrs = {"Authorization": f"Bearer {sync_tok}", "X-Masar-Admin-Passcode": "DedupPass#999"}
         st, r1 = self._req("POST", "/api/catalog/import-from-extension", payload, headers=hdrs)
         self.assertEqual(st, 200)
         self.assertEqual(r1["stats"]["pdfsAdded"], 1)
@@ -511,7 +565,7 @@ class TestCatalogHttpApi(unittest.TestCase, _IsolatedServerMixin):
         self.assertEqual(len(srv.DB["filesMeta"]), files_count_1)
 
     def test_local_sources_publish_from_local_and_visibility_api(self):
-        st, setup = self._req("POST", "/api/catalog/admin/setup", {"passcode": "VisPass2026"})
+        st, setup = self._req("POST", "/api/catalog/admin/setup", {"passcode": "VisPass#2026!"})
         self.assertEqual(st, 200)
         adm_tok = setup["token"]
         adm_hdr = {"X-Masar-Session": srv.SESSION_TOKEN, "X-Masar-Admin-Token": adm_tok}
@@ -561,7 +615,7 @@ class TestCatalogHttpApi(unittest.TestCase, _IsolatedServerMixin):
             "POST",
             "/api/catalog/import-from-extension",
             {"defaultPublished": False, "courses": [{"name": "CS999 - Extra", "lectures": [{"title": "Intro", "files": []}]}]},
-            headers={"Authorization": f"Bearer {sync_tok}", "X-Masar-Admin-Passcode": "VisPass2026"},
+            headers={"Authorization": f"Bearer {sync_tok}", "X-Masar-Admin-Passcode": "VisPass#2026!"},
         )
         self.assertEqual(st, 200)
         extra = next(c for c in srv.DB["catalog"]["courses"] if c["code"] == "CS999")

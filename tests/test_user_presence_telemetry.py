@@ -164,12 +164,14 @@ class TestUserPresenceTelemetry(unittest.TestCase):
 
     def test_rules_ui_and_mobile_wiring(self):
         app_js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
-        self.assertIn("match /user_presence/{userId}", app_js)
-        self.assertIn("allow list: if request.auth != null", app_js)
-        self.assertIn("get(/databases/$(database)/documents/public/catalog).data.ownerUid == request.auth.uid", app_js)
-        self.assertIn("request.resource.data.uid == request.auth.uid", app_js)
-        self.assertIn("'diagNote'", app_js)
+        rules_txt = (ROOT / "mobile" / "firestore.rules").read_text(encoding="utf-8")
+        self.assertIn("/api/cloud/firestore-rules", app_js)
         self.assertIn("window.addEventListener('masar:copy-firestore-rules'", app_js)
+        self.assertIn("match /user_presence/{userId}", rules_txt)
+        self.assertIn("allow list: if isAdmin();", rules_txt)
+        self.assertIn("adminConfig().ownerUid == request.auth.uid", rules_txt)
+        self.assertIn("request.resource.data.uid == request.auth.uid", rules_txt)
+        self.assertIn("'diagNote'", rules_txt)
 
         studio_js = (ROOT / "app" / "ui" / "masar-admin-studio.js").read_text(encoding="utf-8")
         self.assertIn("users: { page: 'grades', subTab: 'users' }", studio_js)
@@ -183,9 +185,6 @@ class TestUserPresenceTelemetry(unittest.TestCase):
         self.assertIn("fbModules.doc(fbDb, 'user_presence', currentUser.uid)", mob_js)
         self.assertIn("case 'sendAdminDiag':", mob_js)
         self.assertIn("btn('sendAdminDiag',", mob_js)
-
-        rules_txt = (ROOT / "mobile" / "firestore.rules").read_text(encoding="utf-8")
-        self.assertIn("match /user_presence/{userId}", rules_txt)
 
     def test_grade_push_supports_950_students_and_batches_commit(self):
         records = {f"260{i:04d}": {"score": 9.0, "name": f"Student {i}"} for i in range(950)}
@@ -561,7 +560,8 @@ class TestAdminStudioUsersEndpoint(_IsolatedServerMixin, unittest.TestCase):
 
         with mock.patch.object(firebase_sync, "exchange_refresh_token", return_value="tok"), \
              mock.patch.object(firebase_sync, "firestore_get_doc", side_effect=_fake_get), \
-             mock.patch.object(firebase_sync, "firestore_patch_doc", return_value={}) as m_patch:
+             mock.patch.object(firebase_sync, "firestore_run_query", return_value=[{"name": "projects/p_test/databases/(default)/documents/student_grade_links/orphan_uid"}]), \
+             mock.patch.object(firebase_sync, "firestore_commit_writes", return_value={}) as m_commit:
             info = firebase_sync.inspect_student_grade_claim(fake_db, "٢٦٠٥٥٦٠")
             self.assertTrue(info["ok"])
             self.assertTrue(info["claimed"])
@@ -575,9 +575,14 @@ class TestAdminStudioUsersEndpoint(_IsolatedServerMixin, unittest.TestCase):
             self.assertTrue(rst["wasClaimed"])
             self.assertEqual(rst["previousClaimedUid"], "friend_test_uid")
             self.assertFalse(rst["claimed"])
-            m_patch.assert_called_once()
-            _, kwargs = m_patch.call_args
-            self.assertEqual(kwargs.get("update_mask"), ["claimedUid"])
+            self.assertTrue(rst["linkDeleted"])
+            self.assertEqual(set(rst["deletedLinkUids"]), {"friend_test_uid", "orphan_uid"})
+            m_commit.assert_called_once()
+            writes = m_commit.call_args.args[2]
+            self.assertEqual(writes[0]["updateMask"]["fieldPaths"], ["claimedUid", "claimedAt"])
+            del_paths = {w["delete"] for w in writes if "delete" in w}
+            self.assertTrue(any(p.endswith("student_grade_links/friend_test_uid") for p in del_paths))
+            self.assertTrue(any(p.endswith("student_grade_links/orphan_uid") for p in del_paths))
 
         # Non-owner doc rejected
         other_doc = {"fields": {"ownerUid": {"stringValue": "other_owner"}, "claimedUid": {"stringValue": "u2"}}}
@@ -590,6 +595,85 @@ class TestAdminStudioUsersEndpoint(_IsolatedServerMixin, unittest.TestCase):
         studio_js = (ROOT / "app" / "ui" / "masar-admin-studio.js").read_text(encoding="utf-8")
         for token in ('data-mas-claim-id="1"', 'data-mas="checkGradeClaim"', 'data-mas="resetGradeClaim"'):
             self.assertIn(token, studio_js)
+
+    def test_firestore_rules_enforce_permanent_1to1_grade_binding(self):
+        rules_txt = (ROOT / "mobile" / "firestore.rules").read_text(encoding="utf-8")
+        app_js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("/api/cloud/firestore-rules", app_js)
+        self.assertIn("function isAdmin()", rules_txt)
+        self.assertIn("function isStudentAuth()", rules_txt)
+        self.assertIn("match /config/admins", rules_txt)
+        self.assertIn("adminUids", rules_txt)
+        self.assertIn("match /student_grade_links/{userId}", rules_txt)
+        self.assertIn("allow update: if false;", rules_txt)
+        self.assertIn("existsAfter(/databases/$(database)/documents/student_grade_links/$(request.auth.uid))", rules_txt)
+        self.assertIn("get(/databases/$(database)/documents/student_grade_links/$(request.auth.uid)).data.universityId == studentId", rules_txt)
+        sg_start = rules_txt.index("match /student_grades/{studentId}")
+        sg_get_end = rules_txt.index("allow create:", sg_start)
+        sg_get_block = rules_txt[sg_start:sg_get_end]
+        self.assertNotIn("!('claimedUid' in resource.data)", sg_get_block)
+
+    def test_cloud_admin_uids_push_and_identity_toolkit_sync(self):
+        # 1. push_public_catalog writes ONLY public fields to public/catalog & syncs config/admins separately
+        fake_db = {
+            "settings": {
+                "firebaseConfig": {"apiKey": "TEST_KEY", "projectId": "masar-test", "authDomain": "masar-test.firebaseapp.com"},
+                "firebaseUid": "owner_1",
+                "firebaseRefreshToken": "rt_1",
+                "adminUids": ["cloud_admin_uid_1", "owner_1", "bad uid!"],
+            },
+            "catalog": {"version": 2, "courses": []},
+        }
+        with mock.patch.object(firebase_sync, "exchange_refresh_token", return_value="tok"), \
+             mock.patch.object(firebase_sync, "firestore_patch_doc", return_value={}) as m_patch:
+            res = firebase_sync.push_public_catalog(fake_db)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["adminUids"], ["cloud_admin_uid_1"])
+        # public/catalog must NOT contain ownerUid or adminUids
+        pub_fields = m_patch.call_args_list[0].args[3]
+        self.assertNotIn("ownerUid", pub_fields)
+        self.assertNotIn("adminUids", pub_fields)
+        # config/admins gets ownerUid & adminUids
+        cfg_path = m_patch.call_args_list[1].args[1]
+        cfg_fields = m_patch.call_args_list[1].args[3]
+        self.assertEqual(cfg_path, "config/admins")
+        self.assertEqual(cfg_fields["adminUids"]["arrayValue"]["values"], [{"stringValue": "cloud_admin_uid_1"}])
+
+        # 2. format_admin_cloud_email uses authDomain instead of hardcoded @masar.admin
+        self.assertEqual(
+            firebase_sync.format_admin_cloud_email("Admin_User", "masar-test.firebaseapp.com"),
+            "admin_user@masar-test.firebaseapp.com",
+        )
+        self.assertEqual(firebase_sync.format_admin_cloud_email("boss@example.com"), "boss@example.com")
+        self.assertEqual(firebase_sync.format_admin_cloud_email("x"), "")
+
+        # 3. sync_cloud_admin_account creates/updates via mocked Identity Toolkit REST API (12+ char password)
+        with mock.patch.object(
+            firebase_sync,
+            "_identity_toolkit_post",
+            side_effect=[
+                {"localId": "cloud_admin_1", "idToken": "idt_1"},
+                {"localId": "cloud_admin_1"},
+            ],
+        ) as m_id:
+            s_res = firebase_sync.sync_cloud_admin_account(fake_db, "admin_user", "StrongPass#9876", current_password="OldStrongPass#1")
+        self.assertTrue(s_res["ok"])
+        self.assertEqual(s_res["cloudAdminUid"], "cloud_admin_1")
+        self.assertEqual(s_res["cloudAdminEmail"], "admin_user@masar-test.firebaseapp.com")
+        self.assertEqual(m_id.call_count, 2)
+
+        # 4. OPERATION_NOT_ALLOWED returns actionable Arabic message
+        import io as _io
+        import urllib.error as _ue
+        http_err = _ue.HTTPError("https://example.com", 400, "Bad Request", {}, _io.BytesIO(b'{"error":{"message":"OPERATION_NOT_ALLOWED"}}'))
+        with mock.patch.object(firebase_sync, "_identity_toolkit_post", side_effect=http_err):
+            s_dis = firebase_sync.sync_cloud_admin_account(fake_db, "admin_user", "StrongPass#9876")
+        self.assertFalse(s_dis["ok"])
+        self.assertTrue(s_dis.get("needsEnableEmailAuth"))
+
+        # 5. Mobile Admin unlocks University ID editing in shared masar-personal-grades.js
+        pg_js = (ROOT / "mobile" / "masar-personal-grades.js").read_text(encoding="utf-8")
+        self.assertIn("if (global.MASAR_IS_MOBILE_ADMIN) return false;", pg_js)
 
 
 if __name__ == "__main__":

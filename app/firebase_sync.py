@@ -27,10 +27,14 @@ import sync_engine
 SECURE_TOKEN_URL = "https://securetoken.googleapis.com/v1/token"
 FIRESTORE_BASE = "https://firestore.googleapis.com/v1"
 PUBLIC_CATALOG_DOC_PATH = "public/catalog"
+ADMIN_CONFIG_DOC_PATH = "config/admins"
+CLAIM_POLICY_DOC_PATH = "config/claim_policy"
 PRIVATE_CLOUD_MANIFEST_SUBPATH = "masar/drive_manifest"
 MAX_PUBLIC_CATALOG_BYTES = 900_000
 MAX_PRIVATE_MANIFEST_BYTES = 850_000
 STUDENT_GRADES_COLLECTION = "student_grades"
+STUDENT_GRADE_LINKS_COLLECTION = "student_grade_links"
+STUDENT_CLAIM_SECRETS_COLLECTION = "student_claim_secrets"
 USER_PRESENCE_COLLECTION = "user_presence"
 MAX_STUDENT_GRADES_BYTES = 180_000
 MAX_GRADE_PUSH_STUDENTS = 5000
@@ -315,6 +319,59 @@ def firestore_patch_doc(
         except Exception:
             pass
         raise RuntimeError(f"Firestore PATCH {e.code}: {detail}")
+
+
+def firestore_delete_doc(project_id: str, doc_path: str, id_token: str) -> bool:
+    """Deletes a Firestore document via HTTP DELETE. Returns False if 404, True on success."""
+    url = _firestore_doc_url(project_id, doc_path)
+    req = urllib.request.Request(
+        url,
+        headers={"Authorization": f"Bearer {id_token}"},
+        method="DELETE",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15):
+            return True
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", errors="ignore")[:300]
+        except Exception:
+            pass
+        raise RuntimeError(f"Firestore DELETE {e.code}: {detail}")
+
+
+def firestore_run_query(project_id: str, structured_query: dict, id_token: str) -> list:
+    """Runs a Firestore structuredQuery via :runQuery and returns matched document dicts."""
+    url = f"{FIRESTORE_BASE}/projects/{urllib.parse.quote(project_id.strip())}/databases/(default)/documents:runQuery"
+    body = json.dumps({"structuredQuery": structured_query}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {id_token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            rows = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", errors="ignore")[:300]
+        except Exception:
+            pass
+        raise RuntimeError(f"Firestore QUERY {e.code}: {detail}")
+    out = []
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("document"), dict):
+                out.append(row["document"])
+    return out
 
 
 def firestore_list_docs(
@@ -648,8 +705,9 @@ def inspect_student_grade_claim(db: dict, student_id: str) -> dict:
 
 def reset_student_grade_claim(db: dict, student_id: str) -> dict:
     """
-    Admin-only unbind: clears `claimedUid` on `student_grades/{studentId}` so the
-    real student can sign in and claim their University ID again.
+    Admin-only unbind: atomically clears `claimedUid`/`claimedAt` on `student_grades/{studentId}`,
+    queries `student_grade_links` where `universityId == sid` (plus `prev_claimed_uid` if any),
+    deletes ALL matching link documents, and resets `student_claim_secrets/{sid}` claim status.
     """
     sid = grades_engine.normalize_university_id(student_id)
     if not sid or not STUDENT_ID_DOC_RE.match(sid):
@@ -657,6 +715,10 @@ def reset_student_grade_claim(db: dict, student_id: str) -> dict:
     api_key, project_id, uid, refresh_token = _extract_admin_firebase_creds(db)
     if not (api_key and project_id and uid and refresh_token):
         return {"ok": False, "error": "الحساب السحابي غير متصل حالياً."}
+
+    settings = (db or {}).get("settings") or {}
+    allowed_admins = set(_normalize_admin_uids(settings.get("adminUids") or [], uid))
+    allowed_admins.add(uid)
 
     try:
         id_token = exchange_refresh_token(api_key, refresh_token, force=False)
@@ -677,30 +739,77 @@ def reset_student_grade_claim(db: dict, student_id: str) -> dict:
         fields = doc.get("fields") if isinstance(doc.get("fields"), dict) else {}
         prev_claimed_uid = str(_decode_firestore_value(fields.get("claimedUid")) or "").strip()
         doc_owner_uid = str(_decode_firestore_value(fields.get("ownerUid")) or "").strip()
-        if doc_owner_uid and doc_owner_uid != uid:
+        if doc_owner_uid and doc_owner_uid != uid and uid not in allowed_admins:
             return {"ok": False, "error": "هذا السجل مملوك لحساب أدمن آخر."}
 
-        patch_fields = {"claimedUid": {"stringValue": ""}}
+        # Query ALL orphaned links pointing to this studentId (plus prev_claimed_uid if different)
+        link_uids = set()
+        if prev_claimed_uid and re.match(r"^[A-Za-z0-9_\-]{1,128}$", prev_claimed_uid):
+            link_uids.add(prev_claimed_uid)
         try:
-            firestore_patch_doc(
+            q_docs = firestore_run_query(
                 project_id,
-                f"{STUDENT_GRADES_COLLECTION}/{sid}",
+                {
+                    "from": [{"collectionId": STUDENT_GRADE_LINKS_COLLECTION}],
+                    "where": {
+                        "fieldFilter": {
+                            "field": {"fieldPath": "universityId"},
+                            "op": "EQUAL",
+                            "value": {"stringValue": sid},
+                        }
+                    },
+                    "limit": 50,
+                },
                 id_token,
-                patch_fields,
-                update_mask=["claimedUid"],
             )
+            for qd in q_docs:
+                dname = str(qd.get("name") or "")
+                l_id = dname.rsplit("/", 1)[-1].strip() if "/" in dname else ""
+                if l_id and re.match(r"^[A-Za-z0-9_\-]{1,128}$", l_id):
+                    link_uids.add(l_id)
+        except Exception:
+            # Keep prev_claimed_uid deletion even if query index/mock isn't populated
+            pass
+
+        doc_base = f"projects/{project_id.strip()}/databases/(default)/documents"
+        writes = [
+            {
+                "update": {
+                    "name": f"{doc_base}/{STUDENT_GRADES_COLLECTION}/{sid}",
+                    "fields": {"claimedUid": {"stringValue": ""}},
+                },
+                "updateMask": {"fieldPaths": ["claimedUid", "claimedAt"]},
+            }
+        ]
+        for l_uid in sorted(link_uids):
+            writes.append({"delete": f"{doc_base}/{STUDENT_GRADE_LINKS_COLLECTION}/{l_uid}"})
+
+        # Reset claim secret claim status if present so legitimate student can re-claim
+        try:
+            sec_doc = firestore_get_doc(project_id, f"{STUDENT_CLAIM_SECRETS_COLLECTION}/{sid}", id_token)
+            if sec_doc:
+                writes.append({
+                    "update": {
+                        "name": f"{doc_base}/{STUDENT_CLAIM_SECRETS_COLLECTION}/{sid}",
+                        "fields": {
+                            "claimedByUid": {"stringValue": ""},
+                            "verifiedCode": {"stringValue": ""},
+                        },
+                    },
+                    "updateMask": {"fieldPaths": ["claimedByUid", "verifiedCode", "claimedAt"]},
+                })
+        except Exception:
+            pass
+
+        try:
+            firestore_commit_writes(project_id, id_token, writes)
         except Exception as exc:
             if "401" in str(exc) or "UNAUTHENTICATED" in str(exc).upper():
                 id_token = exchange_refresh_token(api_key, refresh_token, force=True)
-                firestore_patch_doc(
-                    project_id,
-                    f"{STUDENT_GRADES_COLLECTION}/{sid}",
-                    id_token,
-                    patch_fields,
-                    update_mask=["claimedUid"],
-                )
+                firestore_commit_writes(project_id, id_token, writes)
             else:
                 raise
+        deleted_links = sorted(link_uids)
     except Exception as exc:
         return {"ok": False, "error": f"تعذر فك ربط الرقم الجامعي: {str(exc)[:200]}"}
 
@@ -710,7 +819,9 @@ def reset_student_grade_claim(db: dict, student_id: str) -> dict:
         "previousClaimedUid": prev_claimed_uid,
         "claimed": False,
         "claimedUid": "",
-        "wasClaimed": bool(prev_claimed_uid),
+        "wasClaimed": bool(prev_claimed_uid or deleted_links),
+        "linkDeleted": bool(deleted_links),
+        "deletedLinkUids": deleted_links,
     }
 
 
@@ -1411,15 +1522,23 @@ def merge_public_catalog_into_local(local_cat, public_cat) -> tuple:
 
 
 def pull_public_catalog(project_id: str, id_token: str) -> tuple:
-    """Reads public/catalog safely. Returns (catalog_dict_or_None, owner_uid)."""
+    """Reads public/catalog safely (no admin metadata). Returns (catalog_dict_or_None, owner_uid_from_config)."""
     if not (project_id and id_token):
         return None, ""
+    owner_uid = ""
+    try:
+        adm_doc = firestore_get_doc(project_id, ADMIN_CONFIG_DOC_PATH, id_token)
+        if isinstance(adm_doc, dict) and isinstance(adm_doc.get("fields"), dict):
+            owner_uid = str((adm_doc["fields"].get("ownerUid") or {}).get("stringValue") or "").strip()
+    except Exception:
+        pass
     try:
         doc = firestore_get_doc(project_id, PUBLIC_CATALOG_DOC_PATH, id_token)
         if not doc or not isinstance(doc.get("fields"), dict):
-            return None, ""
+            return None, owner_uid
         fields = doc["fields"]
-        owner_uid = str((fields.get("ownerUid") or {}).get("stringValue") or "").strip()
+        if not owner_uid:
+            owner_uid = str((fields.get("ownerUid") or {}).get("stringValue") or "").strip()
         pj = str((fields.get("payloadJson") or {}).get("stringValue") or "")
         if not pj:
             return None, owner_uid
@@ -1428,11 +1547,379 @@ def pull_public_catalog(project_id: str, id_token: str) -> tuple:
             return None, owner_uid
         return catalog_engine.normalize_catalog(parsed), owner_uid
     except Exception:
-        return None, ""
+        return None, owner_uid
+
+
+def _normalize_admin_uids(raw_list, owner_uid: str = "") -> list:
+    out = []
+    seen = set()
+    owner_s = str(owner_uid or "").strip()
+    if owner_s:
+        seen.add(owner_s)
+    if isinstance(raw_list, (list, tuple, set)):
+        for item in raw_list:
+            val = str(item or "").strip()
+            if not val or len(val) > 128 or not re.match(r"^[A-Za-z0-9_\-]+$", val):
+                continue
+            if val in seen:
+                continue
+            seen.add(val)
+            out.append(val)
+            if len(out) >= 5:
+                break
+    return out
+
+
+def sync_admin_config_doc(db: dict, id_token: str = "") -> dict:
+    """Writes isolated admin metadata (`ownerUid`, `adminUids`, `updatedAt`) to `config/admins`."""
+    api_key, project_id, uid, refresh_token = _extract_admin_firebase_creds(db)
+    if not (project_id and uid):
+        return {"ok": False, "skipped": True, "error": "Cloud sync not signed in"}
+    tok = str(id_token or "").strip()
+    if not tok:
+        if not (api_key and refresh_token):
+            return {"ok": False, "skipped": True, "error": "Cloud sync not signed in"}
+        tok = exchange_refresh_token(api_key, refresh_token)
+    settings = (db or {}).get("settings") or {}
+    admin_uids = _normalize_admin_uids(settings.get("adminUids") or [], uid)
+    fields = {
+        "ownerUid": {"stringValue": uid},
+        "adminUids": {"arrayValue": {"values": [{"stringValue": u} for u in admin_uids]}},
+        "updatedAt": {"stringValue": utc_now_iso()[:40]},
+    }
+    try:
+        firestore_patch_doc(project_id, ADMIN_CONFIG_DOC_PATH, tok, fields)
+        return {"ok": True, "ownerUid": uid, "adminUids": admin_uids}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+
+
+def migrate_admin_config_doc(db: dict, id_token: str = "") -> dict:
+    """
+    Safely migrates `ownerUid` and `adminUids` out of `public/catalog` into `config/admins`:
+    1) Reads existing `config/admins` and `public/catalog` to preserve `ownerUid` & `adminUids`.
+    2) Writes `config/admins` and verifies via GET that it exists with matching `ownerUid`.
+    3) Only AFTER verification, re-patches `public/catalog` with ONLY (`payloadJson`, `version`, `updatedAt`).
+    """
+    api_key, project_id, uid, refresh_token = _extract_admin_firebase_creds(db)
+    if not (project_id and uid):
+        return {"ok": False, "skipped": True, "error": "Cloud sync not signed in"}
+    tok = str(id_token or "").strip()
+    if not tok:
+        if not (api_key and refresh_token):
+            return {"ok": False, "skipped": True, "error": "Cloud sync not signed in"}
+        tok = exchange_refresh_token(api_key, refresh_token)
+    try:
+        existing_cfg = firestore_get_doc(project_id, ADMIN_CONFIG_DOC_PATH, tok)
+        pub_doc = firestore_get_doc(project_id, PUBLIC_CATALOG_DOC_PATH, tok)
+        cfg_fields = (existing_cfg or {}).get("fields") or {}
+        pub_fields = (pub_doc or {}).get("fields") or {}
+
+        owner_uid = str(
+            _decode_firestore_value(cfg_fields.get("ownerUid"))
+            or _decode_firestore_value(pub_fields.get("ownerUid"))
+            or uid
+        ).strip()
+        if owner_uid != uid:
+            return {"ok": False, "error": "فقط المالك الأساسي (ownerUid) يمكنه تنفيذ الترحيل."}
+
+        settings = (db or {}).get("settings") or {}
+        combined_uids = []
+        for src in (
+            _decode_firestore_value(cfg_fields.get("adminUids")),
+            _decode_firestore_value(pub_fields.get("adminUids")),
+            settings.get("adminUids"),
+        ):
+            if isinstance(src, list):
+                combined_uids.extend(src)
+        admin_uids = _normalize_admin_uids(combined_uids, owner_uid)
+
+        now_s = utc_now_iso()[:40]
+        firestore_patch_doc(
+            project_id,
+            ADMIN_CONFIG_DOC_PATH,
+            tok,
+            {
+                "ownerUid": {"stringValue": owner_uid},
+                "adminUids": {"arrayValue": {"values": [{"stringValue": u} for u in admin_uids]}},
+                "updatedAt": {"stringValue": now_s},
+            },
+        )
+        # Verify config/admins exists and matches ownerUid before stripping public/catalog
+        verify_doc = firestore_get_doc(project_id, ADMIN_CONFIG_DOC_PATH, tok)
+        v_owner = str(_decode_firestore_value(((verify_doc or {}).get("fields") or {}).get("ownerUid")) or "").strip()
+        if not verify_doc or v_owner != owner_uid:
+            return {"ok": False, "error": "تعذر التحقق من إنشاء config/admins — لم تُحذف الحقول من public/catalog."}
+
+        stripped_public = False
+        if pub_doc and ("ownerUid" in pub_fields or "adminUids" in pub_fields):
+            pj = str(_decode_firestore_value(pub_fields.get("payloadJson")) or "")
+            ver = int(_decode_firestore_value(pub_fields.get("version")) or 1)
+            upd = str(_decode_firestore_value(pub_fields.get("updatedAt")) or now_s)[:40]
+            if pj:
+                firestore_patch_doc(
+                    project_id,
+                    PUBLIC_CATALOG_DOC_PATH,
+                    tok,
+                    {
+                        "payloadJson": {"stringValue": pj},
+                        "version": {"integerValue": str(ver)},
+                        "updatedAt": {"stringValue": upd},
+                    },
+                )
+                stripped_public = True
+        return {
+            "ok": True,
+            "ownerUid": owner_uid,
+            "adminUids": admin_uids,
+            "strippedPublicCatalog": stripped_public,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:220]}
+
+
+def format_admin_cloud_email(username: str, auth_domain: str = "") -> str:
+    raw = str(username or "").strip().lower()
+    if not raw:
+        return ""
+    if "@" in raw:
+        return raw if re.match(r"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$", raw) else ""
+    if not catalog_engine.ADMIN_USERNAME_RE.match(raw):
+        return ""
+    dom = str(auth_domain or "").strip().lower()
+    dom = re.sub(r"^https?://", "", dom).split("/", 1)[0].strip()
+    if dom and re.match(r"^[a-z0-9.\-]+\.[a-z]{2,}$", dom):
+        return f"{raw}@{dom}"
+    return f"{raw}@masar-admin.invalid"
+
+
+def revoke_refresh_tokens(db: dict, target_uid: str) -> dict:
+    """
+    Revokes Firebase Auth refresh tokens for `target_uid` when Firebase Admin SDK is initialized.
+    Without Admin SDK / Service Account credentials, returns an explicit advisory status so
+    the caller can inform the admin (never fails silently or pretends revocation happened).
+    """
+    uid = str(target_uid or "").strip()
+    if not uid:
+        return {"ok": False, "revoked": False, "method": "none", "warning": ""}
+    try:
+        import firebase_admin  # type: ignore
+        from firebase_admin import auth as fb_admin_auth  # type: ignore
+
+        if getattr(firebase_admin, "_apps", None):
+            fb_admin_auth.revoke_refresh_tokens(uid)
+            return {"ok": True, "revoked": True, "method": "firebase_admin", "uid": uid}
+    except Exception as exc:
+        if "ImportError" not in type(exc).__name__ and "ModuleNotFoundError" not in type(exc).__name__:
+            return {
+                "ok": False,
+                "revoked": False,
+                "method": "firebase_admin_error",
+                "uid": uid,
+                "warning": f"تعذر إبطال جلسات Firebase تلقائياً: {str(exc)[:160]}",
+            }
+    return {
+        "ok": False,
+        "revoked": False,
+        "method": "manual_required",
+        "uid": uid,
+        "warning": "إبطال الجلسات السحابية عبر UID يتطلب Firebase Admin SDK على خادم موثوق أو تعطيل/حذف الحساب من Firebase Console.",
+    }
+
+
+def _identity_toolkit_post(api_key: str, endpoint: str, payload: dict) -> dict:
+    url = f"https://identitytoolkit.googleapis.com/v1/accounts:{endpoint}?key={urllib.parse.quote(api_key, safe='')}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def sync_cloud_admin_account(
+    db: dict,
+    username: str,
+    new_password: str,
+    current_password: str = "",
+    previous_username: str = "",
+    previous_cloud_uid: str = "",
+    clear_username: bool = False,
+) -> dict:
+    """
+    Manages the Firebase Email/Password admin account lifecycle:
+    - Uses project authDomain (no hardcoded @masar.admin) when username has no '@'.
+    - Enforces 12+ character password policy via catalog_engine.validate_admin_password.
+    - On username change: creates/updates new account, deletes old Firebase Auth account
+      (using old idToken), invokes revoke_refresh_tokens(old_uid), and reports removed UID.
+    - On password change: rotates Firebase password (invalidates refresh tokens) + invokes revoke_refresh_tokens.
+    - On clear_username: deletes old cloud username account & invokes revoke_refresh_tokens.
+    """
+    settings = (db or {}).get("settings") or {}
+    cfg = settings.get("firebaseConfig") or {}
+    api_key = str(cfg.get("apiKey") or "").strip()
+    auth_domain = str(cfg.get("authDomain") or "").strip()
+    owner_uid = str(settings.get("firebaseUid") or "").strip()
+    if not api_key:
+        return {"ok": False, "skipped": True, "error": "إعدادات Firebase غير متصلة بعد."}
+
+    def _err_msg(exc: urllib.error.HTTPError) -> str:
+        try:
+            body = json.loads(exc.read().decode("utf-8", errors="ignore"))
+            return str(((body.get("error") or {}).get("message")) or "")
+        except Exception:
+            return ""
+
+    def _cleanup_old_account(old_uname: str, old_pwd: str, old_uid_hint: str) -> dict:
+        old_email = format_admin_cloud_email(old_uname, auth_domain) if old_uname else ""
+        old_uid = str(old_uid_hint or "").strip()
+        deleted = False
+        revoked = None
+        if old_email and old_pwd:
+            try:
+                old_auth = _identity_toolkit_post(
+                    api_key,
+                    "signInWithPassword",
+                    {"email": old_email, "password": old_pwd, "returnSecureToken": True},
+                )
+                old_id = str(old_auth.get("localId") or "").strip()
+                old_tok = str(old_auth.get("idToken") or "").strip()
+                if old_id:
+                    old_uid = old_id
+                if old_uid and old_uid != owner_uid and old_tok:
+                    _identity_toolkit_post(api_key, "delete", {"idToken": old_tok})
+                    deleted = True
+            except Exception:
+                pass
+        if old_uid and old_uid != owner_uid:
+            revoked = revoke_refresh_tokens(db, old_uid)
+        return {
+            "removedUid": old_uid if (old_uid and old_uid != owner_uid) else "",
+            "oldAccountDeleted": deleted,
+            "oldTokensRevocation": revoked,
+        }
+
+    prev_u = str(previous_username or "").strip().lower()
+    if clear_username:
+        cleanup = _cleanup_old_account(prev_u, current_password, previous_cloud_uid)
+        return {
+            "ok": True,
+            "cloudAdminUid": "",
+            "cloudAdminEmail": "",
+            "action": "cleared",
+            **cleanup,
+        }
+
+    email = format_admin_cloud_email(username, auth_domain)
+    if not email:
+        return {"ok": False, "error": "اسم المستخدم غير صالح (3 إلى 32 حرفاً إنجليزياً صغيراً أو أرقاماً)."}
+    pw_ok, pw_err = catalog_engine.validate_admin_password(new_password, username)
+    if not pw_ok:
+        return {"ok": False, "error": pw_err}
+
+    norm_new_u = str(username or "").strip().lower()
+    username_changed = bool(prev_u and prev_u != norm_new_u)
+
+    try:
+        try_pwd = current_password or new_password
+        res_info = None
+        try:
+            res = _identity_toolkit_post(
+                api_key,
+                "signInWithPassword",
+                {"email": email, "password": try_pwd, "returnSecureToken": True},
+            )
+            local_id = str(res.get("localId") or "").strip()
+            id_token = str(res.get("idToken") or "").strip()
+            if new_password and new_password != try_pwd and id_token:
+                upd = _identity_toolkit_post(
+                    api_key,
+                    "update",
+                    {"idToken": id_token, "password": new_password, "returnSecureToken": True},
+                )
+                local_id = str(upd.get("localId") or local_id).strip()
+            res_info = {"ok": True, "cloudAdminUid": local_id, "cloudAdminEmail": email, "action": "updated"}
+        except urllib.error.HTTPError as e1:
+            msg1 = _err_msg(e1).upper()
+            if "OPERATION_NOT_ALLOWED" in msg1:
+                return {
+                    "ok": False,
+                    "needsEnableEmailAuth": True,
+                    "error": "فعّل Email/Password مرة واحدة في Firebase Console → Authentication → Sign-in method ثم أعد الحفظ.",
+                }
+            if "EMAIL_NOT_FOUND" in msg1 or "USER_NOT_FOUND" in msg1:
+                res_up = _identity_toolkit_post(
+                    api_key,
+                    "signUp",
+                    {"email": email, "password": new_password, "returnSecureToken": True},
+                )
+                res_info = {
+                    "ok": True,
+                    "cloudAdminUid": str(res_up.get("localId") or "").strip(),
+                    "cloudAdminEmail": email,
+                    "action": "created",
+                }
+            elif "INVALID_PASSWORD" in msg1 or "INVALID_LOGIN_CREDENTIALS" in msg1:
+                if new_password and new_password != try_pwd:
+                    try:
+                        res2 = _identity_toolkit_post(
+                            api_key,
+                            "signInWithPassword",
+                            {"email": email, "password": new_password, "returnSecureToken": True},
+                        )
+                        res_info = {
+                            "ok": True,
+                            "cloudAdminUid": str(res2.get("localId") or "").strip(),
+                            "cloudAdminEmail": email,
+                            "action": "linked",
+                        }
+                    except urllib.error.HTTPError:
+                        pass
+                if res_info is None:
+                    try:
+                        res_up = _identity_toolkit_post(
+                            api_key,
+                            "signUp",
+                            {"email": email, "password": new_password, "returnSecureToken": True},
+                        )
+                        res_info = {
+                            "ok": True,
+                            "cloudAdminUid": str(res_up.get("localId") or "").strip(),
+                            "cloudAdminEmail": email,
+                            "action": "created",
+                        }
+                    except urllib.error.HTTPError as e_up:
+                        msg_up = _err_msg(e_up).upper()
+                        if "OPERATION_NOT_ALLOWED" in msg_up:
+                            return {
+                                "ok": False,
+                                "needsEnableEmailAuth": True,
+                                "error": "فعّل Email/Password مرة واحدة في Firebase Console → Authentication → Sign-in method ثم أعد الحفظ.",
+                            }
+                        if "EMAIL_EXISTS" in msg_up:
+                            return {
+                                "ok": False,
+                                "error": "تعذر مزامنة حساب الأدمن السحابي — تحقق من بيانات الدخول أو عطّل الحساب القديم من Firebase Auth.",
+                            }
+                        return {"ok": False, "error": f"تعذر إنشاء حساب الأدمن السحابي: {msg_up or e_up.code}"}
+            else:
+                return {"ok": False, "error": f"تعذر مزامنة حساب الأدمن السحابي: {msg1 or e1.code}"}
+
+        if res_info and res_info.get("ok"):
+            if res_info.get("action") == "updated" and res_info.get("cloudAdminUid"):
+                res_info["tokensRevocation"] = revoke_refresh_tokens(db, res_info["cloudAdminUid"])
+            if username_changed:
+                cleanup = _cleanup_old_account(prev_u, current_password, previous_cloud_uid)
+                res_info.update(cleanup)
+        return res_info
+    except Exception as exc:
+        return {"ok": False, "error": f"تعذر مزامنة حساب الأدمن السحابي: {str(exc)[:180]}"}
 
 
 def push_public_catalog(db: dict) -> dict:
-    """Publishes the student-safe catalog snapshot to public/catalog (owner-locked)."""
+    """Publishes ONLY non-sensitive catalog data to `public/catalog` and syncs `config/admins` separately."""
     settings = (db or {}).get("settings") or {}
     cfg = settings.get("firebaseConfig") or {}
     api_key = str(cfg.get("apiKey") or "").strip()
@@ -1448,18 +1935,124 @@ def push_public_catalog(db: dict) -> dict:
     if len(payload_str.encode("utf-8")) > MAX_PUBLIC_CATALOG_BYTES:
         return {"ok": False, "error": "Public catalog exceeds Firestore 900KB limit"}
 
+    admin_uids = _normalize_admin_uids(settings.get("adminUids") or [], uid)
     try:
         id_token = exchange_refresh_token(api_key, refresh_token)
         fields = {
             "payloadJson": {"stringValue": payload_str},
             "version": {"integerValue": str(int(pub_snap.get("version") or 1))},
             "updatedAt": {"stringValue": str(pub_snap.get("updatedAt") or utc_now_iso())[:40]},
-            "ownerUid": {"stringValue": uid},
         }
         firestore_patch_doc(project_id, PUBLIC_CATALOG_DOC_PATH, id_token, fields)
-        return {"ok": True, "version": int(pub_snap.get("version") or 1), "courseCount": len(pub_snap["courses"])}
+        # Keep isolated admin config updated separately in config/admins
+        sync_admin_config_doc(db, id_token=id_token)
+        return {
+            "ok": True,
+            "version": int(pub_snap.get("version") or 1),
+            "courseCount": len(pub_snap["courses"]),
+            "adminUids": admin_uids,
+        }
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:200]}
+
+
+def push_claim_policy(db: dict, id_token: str = "") -> dict:
+    """Publishes `config/claim_policy` ({ requireClaimCode, updatedAt }) for Firestore Rules."""
+    api_key, project_id, uid, refresh_token = _extract_admin_firebase_creds(db)
+    if not (project_id and uid):
+        return {"ok": False, "skipped": True, "error": "Cloud sync not signed in"}
+    tok = str(id_token or "").strip()
+    if not tok:
+        if not (api_key and refresh_token):
+            return {"ok": False, "skipped": True, "error": "Cloud sync not signed in"}
+        tok = exchange_refresh_token(api_key, refresh_token)
+    req_flag = bool(((db or {}).get("settings") or {}).get("requireClaimCode"))
+    try:
+        firestore_patch_doc(
+            project_id,
+            CLAIM_POLICY_DOC_PATH,
+            tok,
+            {
+                "requireClaimCode": {"booleanValue": req_flag},
+                "updatedAt": {"stringValue": utc_now_iso()[:40]},
+            },
+        )
+        return {"ok": True, "requireClaimCode": req_flag}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+
+
+def ensure_student_claim_codes(db: dict, student_ids) -> dict:
+    """Ensures every normalized student ID has a persistent high-entropy claim code in db['studentClaimCodes']."""
+    store = db.setdefault("studentClaimCodes", {})
+    if not isinstance(store, dict):
+        store = {}
+        db["studentClaimCodes"] = store
+    created = 0
+    for rid in (student_ids or []):
+        sid = grades_engine.normalize_university_id(rid)
+        if not sid or not STUDENT_ID_DOC_RE.match(sid):
+            continue
+        cur = str(store.get(sid) or "").strip().upper()
+        if not cur or len(cur) < 6:
+            store[sid] = grades_engine.generate_claim_code(8)
+            created += 1
+    return {"codes": store, "created": created}
+
+
+def push_student_claim_secrets(db: dict, target_student_ids=None, id_token: str = "") -> dict:
+    """Publishes admin-only claim codes to `student_claim_secrets/{studentId}` preserving any existing claim."""
+    api_key, project_id, uid, refresh_token = _extract_admin_firebase_creds(db)
+    if not (project_id and uid):
+        return {"ok": False, "skipped": True, "pushedCount": 0}
+    tok = str(id_token or "").strip()
+    if not tok:
+        if not (api_key and refresh_token):
+            return {"ok": False, "skipped": True, "pushedCount": 0}
+        tok = exchange_refresh_token(api_key, refresh_token)
+    codes_map = (db or {}).get("studentClaimCodes") or {}
+    if target_student_ids is not None:
+        sids = [grades_engine.normalize_university_id(x) for x in target_student_ids]
+    else:
+        sids = list(codes_map.keys())
+    valid = []
+    seen = set()
+    now_s = utc_now_iso()[:40]
+    for sid in sids:
+        if not sid or sid in seen or not STUDENT_ID_DOC_RE.match(sid):
+            continue
+        code = str(codes_map.get(sid) or "").strip().upper()
+        if not code:
+            continue
+        seen.add(sid)
+        valid.append((sid, code))
+    if not valid:
+        return {"ok": True, "pushedCount": 0}
+    mask = ["universityId", "claimCode", "updatedAt"]
+    doc_prefix = f"projects/{project_id.strip()}/databases/(default)/documents/{STUDENT_CLAIM_SECRETS_COLLECTION}/"
+    pushed = 0
+    for i in range(0, len(valid), GRADE_COMMIT_BATCH_SIZE):
+        chunk = valid[i : i + GRADE_COMMIT_BATCH_SIZE]
+        writes = [
+            {
+                "update": {
+                    "name": f"{doc_prefix}{sid}",
+                    "fields": {
+                        "universityId": {"stringValue": sid},
+                        "claimCode": {"stringValue": code},
+                        "updatedAt": {"stringValue": now_s},
+                    },
+                },
+                "updateMask": {"fieldPaths": mask},
+            }
+            for sid, code in chunk
+        ]
+        try:
+            firestore_commit_writes(project_id, tok, writes)
+            pushed += len(chunk)
+        except Exception:
+            break
+    return {"ok": pushed == len(valid), "pushedCount": pushed}
 
 
 def build_per_student_grade_payloads(db: dict, target_student_ids=None) -> dict:
@@ -1656,6 +2249,13 @@ def push_student_grades_to_cloud(db: dict, target_student_ids=None) -> dict:
                         failed += 1
                         last_err = str(one_exc)[:200]
 
+    # Ensure per-student claim codes exist locally; push secrets + policy when requireClaimCode is enabled
+    if isinstance(db, dict):
+        ensure_student_claim_codes(db, payloads.keys())
+        if bool(((db.get("settings") or {}).get("requireClaimCode"))):
+            push_student_claim_secrets(db, list(payloads.keys()), id_token=id_token)
+            push_claim_policy(db, id_token=id_token)
+
     return {
         "ok": failed == 0,
         "pushedCount": pushed,
@@ -1771,9 +2371,9 @@ def perform_bidirectional_sync(db: dict, files_dir: Path) -> dict:
                         "payloadJson": {"stringValue": p_str},
                         "version": {"integerValue": str(loc_ver)},
                         "updatedAt": {"stringValue": str(local_pub.get("updatedAt") or now_iso)[:40]},
-                        "ownerUid": {"stringValue": uid},
                     }
                     firestore_patch_doc(project_id, PUBLIC_CATALOG_DOC_PATH, id_token, pub_fields)
+                    sync_admin_config_doc(merged_db, id_token=id_token)
     except Exception:
         pass
 

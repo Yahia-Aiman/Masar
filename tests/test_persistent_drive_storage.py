@@ -261,7 +261,7 @@ class TestPersistentStorageServerAndParity(_IsolatedServerMixin, unittest.TestCa
                 return e.code, raw
 
     def _setup_admin(self):
-        st, data = self._req("POST", "/api/catalog/admin/setup", {"passcode": "admin1234"})
+        st, data = self._req("POST", "/api/catalog/admin/setup", {"passcode": "AdminPass#1234"})
         self.assertEqual(st, 200, data)
         return {"X-Masar-Admin-Token": data["token"]}
 

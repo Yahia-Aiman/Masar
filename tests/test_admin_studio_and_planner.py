@@ -395,13 +395,14 @@ class TestAdminStudioEngine(unittest.TestCase):
             self.assertEqual(len(res["mergedDb"]["catalog"]["courses"]), 1)
             self.assertEqual(res["mergedDb"]["catalog"]["courses"][0]["id"], "c1")
 
-        # Verify Firestore rules and copyFirestoreRules include exact-path public/catalog
+        # Verify Firestore rules use isolated config/admins and public/catalog has no admin metadata
         rules_txt = (ROOT / "mobile" / "firestore.rules").read_text(encoding="utf-8")
         app_js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
-        for txt in (rules_txt, app_js):
-            self.assertIn("match /public/catalog", txt)
-            self.assertIn("ownerUid == request.auth.uid", txt)
-            self.assertNotIn("{document=**}", txt)
+        self.assertIn("match /config/admins", rules_txt)
+        self.assertIn("match /public/catalog", rules_txt)
+        self.assertIn("adminConfig().ownerUid == request.auth.uid", rules_txt)
+        self.assertIn("allow read, write: if false;", rules_txt)
+        self.assertIn("/api/cloud/firestore-rules", app_js)
 
     def test_per_student_cloud_grades_isolation_and_mobile_friend_readiness(self):
         import json
@@ -454,14 +455,14 @@ class TestAdminStudioEngine(unittest.TestCase):
             self.assertIsNotNone(mask)
             self.assertNotIn("claimedUid", mask)
 
-        # Rules check: exact-path student_grades, no listing, one-time claim
+        # Rules check: exact-path student_grades, admin-only listing, atomic one-time claim
         rules_txt = (ROOT / "mobile" / "firestore.rules").read_text(encoding="utf-8")
         app_js = (ROOT / "app" / "ui" / "app.js").read_text(encoding="utf-8")
-        for txt in (rules_txt, app_js):
-            self.assertIn("match /student_grades/{studentId}", txt)
-            self.assertIn("allow list: if false;", txt)
-            self.assertIn("claimedUid", txt)
-            self.assertNotIn("{document=**}", txt)
+        self.assertIn("match /student_grades/{studentId}", rules_txt)
+        sg_part = rules_txt[rules_txt.index("match /student_grades/{studentId}"):]
+        self.assertIn("allow list: if isAdmin();", sg_part)
+        self.assertIn("claimedUid", sg_part)
+        self.assertIn("allow read, write: if false;", rules_txt)
 
         # Mobile UI checks: hides Admin tab & auto-pulls catalog + grades
         cat_js = (ROOT / "mobile" / "masar-catalog.js").read_text(encoding="utf-8")

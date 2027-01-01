@@ -18,3 +18,8 @@ _masar_backup_*/
 *.tar.gz
 *.exe
 python/
+
+# Firestore emulator test dependencies & logs
+tests/firestore_rules/node_modules/
+tests/firestore_rules/firestore-debug.log
+tests/firestore_rules/package-lock.json
