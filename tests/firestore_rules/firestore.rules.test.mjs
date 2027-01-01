@@ -79,6 +79,11 @@ describe('Masar v43 Firestore Security Rules', () => {
         version: 1,
         updatedAt: '2027-01-01T00:00:00Z',
       });
+      await setDoc(doc(db, 'public', 'leaderboard'), {
+        payloadJson: '{"v":1,"s":{},"c":[],"overall":{}}',
+        version: 1,
+        updatedAt: '2027-01-01T00:00:00Z',
+      });
       await setDoc(doc(db, 'student_grades', '2601001'), {
         universityId: '2601001',
         ownerUid: 'owner_uid',
@@ -288,5 +293,26 @@ describe('Masar v43 Firestore Security Rules', () => {
       claimedAt: serverTimestamp(),
     });
     await assertSucceeds(okBatch.commit());
+  });
+
+  it('allows signed-in get on public/leaderboard, denies unauth/list/student writes, allows admin write', async () => {
+    const dbUnauth = testEnv.unauthenticatedContext().firestore();
+    await assertFails(getDoc(doc(dbUnauth, 'public', 'leaderboard')));
+
+    const dbStudent = googleCtx('student_a').firestore();
+    await assertSucceeds(getDoc(doc(dbStudent, 'public', 'leaderboard')));
+    await assertFails(getDocs(collection(dbStudent, 'public')));
+    await assertFails(setDoc(doc(dbStudent, 'public', 'leaderboard'), {
+      payloadJson: '{}',
+      version: 2,
+      updatedAt: '2027-01-01T00:00:00Z',
+    }));
+
+    const dbAdmin = googleCtx('owner_uid').firestore();
+    await assertSucceeds(setDoc(doc(dbAdmin, 'public', 'leaderboard'), {
+      payloadJson: '{"v":1,"s":{},"c":[],"overall":{}}',
+      version: 2,
+      updatedAt: '2027-01-01T01:00:00Z',
+    }));
   });
 });

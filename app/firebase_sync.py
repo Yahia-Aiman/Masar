@@ -22,15 +22,18 @@ from pathlib import Path
 
 import catalog_engine
 import grades_engine
+import grading_leaderboard_engine
 import sync_engine
 
 SECURE_TOKEN_URL = "https://securetoken.googleapis.com/v1/token"
 FIRESTORE_BASE = "https://firestore.googleapis.com/v1"
 PUBLIC_CATALOG_DOC_PATH = "public/catalog"
+PUBLIC_LEADERBOARD_DOC_PATH = "public/leaderboard"
 ADMIN_CONFIG_DOC_PATH = "config/admins"
 CLAIM_POLICY_DOC_PATH = "config/claim_policy"
 PRIVATE_CLOUD_MANIFEST_SUBPATH = "masar/drive_manifest"
 MAX_PUBLIC_CATALOG_BYTES = 900_000
+MAX_PUBLIC_LEADERBOARD_BYTES = 900_000
 MAX_PRIVATE_MANIFEST_BYTES = 850_000
 STUDENT_GRADES_COLLECTION = "student_grades"
 STUDENT_GRADE_LINKS_COLLECTION = "student_grade_links"
@@ -2113,18 +2116,89 @@ def build_per_student_grade_payloads(db: dict, target_student_ids=None) -> dict:
         if len(clean_ids) >= MAX_GRADE_PUSH_STUDENTS:
             break
 
+    overrides = ((db or {}).get("settings") or {}).get("courseGradeConfigs")
+    if not isinstance(overrides, dict):
+        overrides = {}
+    assess_cats = ((db or {}).get("settings") or {}).get("assessmentCategories")
+    if not isinstance(assess_cats, dict):
+        assess_cats = {}
+    lb = grading_leaderboard_engine.compute_leaderboard_from_masar_sheets(
+        grade_sheets, courses=courses, user_overrides=overrides, assessment_categories=assess_cats
+    )
+    shared_meta = {}
+    student_metrics_map = {}
+    for cres in (lb.get("courses") or []):
+        cid = cres["canonicalCourseId"]
+        shared_meta[cid] = {
+            "config": cres["config"],
+            "stats": cres["stats"],
+        }
+        smap = {}
+        for rec in (cres.get("records") or []):
+            nid = grading_leaderboard_engine.normalize_student_id(rec.get("_realId") or rec.get("studentId") or "")
+            if not nid:
+                continue
+            smap[nid] = {
+                "rawScore": rec.get("rawScore"),
+                "effectiveScore": rec.get("effectiveScore"),
+                "effectiveMax": rec.get("effectiveMax"),
+                "overflowBonus": rec.get("overflowBonus"),
+                "finalScore": rec.get("finalScore"),
+                "officialFinalScore": rec.get("officialFinalScore"),
+                "totalOfficialCourseScore": rec.get("totalOfficialCourseScore"),
+                "totalOfficialCourseMax": rec.get("totalOfficialCourseMax"),
+                "courseRank": rec.get("courseRank"),
+                "courseCohortSize": rec.get("courseCohortSize"),
+                "coursePercentile": rec.get("coursePercentile"),
+                "deltaFromEffectiveAvg": rec.get("deltaFromEffectiveAvg"),
+                "warnings": list(rec.get("warnings") or [])[:10],
+            }
+        student_metrics_map[cid] = smap
+
+    clean_overrides = {}
+    for k, v in list(overrides.items())[:50]:
+        ck = re.sub(r"[^a-z0-9_-]+", "-", str(k or "").lower()).strip("-")[:80]
+        if not ck or not isinstance(v, dict):
+            continue
+        try:
+            cw = float(v.get("officialCourseworkMax"))
+            fn = float(v.get("officialFinalMax"))
+        except (TypeError, ValueError):
+            continue
+        if cw > 0 and cw <= 1000 and fn >= 0 and fn <= 1000:
+            clean_overrides[ck] = {
+                "officialCourseworkMax": grading_leaderboard_engine.round2(cw),
+                "officialFinalMax": grading_leaderboard_engine.round2(fn),
+            }
+
     out = {}
     for sid in clean_ids:
         res = grades_engine.build_student_personal_grades(
             grade_sheets, {"fullName": "", "universityId": sid}, courses
         )
+        sid_courses = res.get("courses") or []
+        for card in sid_courses:
+            card["canonicalCourseId"] = grading_leaderboard_engine.resolve_canonical_course_id(
+                card.get("courseName"), card.get("courseCode"), card.get("courseId")
+            )
+        norm_sid = grading_leaderboard_engine.normalize_student_id(sid)
+        personal_analytics = {}
+        for cid, meta in shared_meta.items():
+            personal_analytics[cid] = {
+                "config": meta["config"],
+                "stats": meta["stats"],
+                "student": student_metrics_map.get(cid, {}).get(norm_sid),
+            }
         out[sid] = {
             "ok": True,
             "needsOnboarding": False,
-            "courses": res.get("courses") or [],
+            "courses": sid_courses,
             "summary": res.get("summary") or {
                 "totalEarned": 0, "totalGradedMax": 0, "percentage": 0, "assessmentCount": 0, "courseCount": 0
             },
+            "courseGradeConfigs": clean_overrides,
+            "assessmentCategories": {str(k)[:80]: v for k, v in list(assess_cats.items())[:500] if v in ("coursework", "final")},
+            "courseAnalytics": personal_analytics,
             "syncedAt": str(res.get("syncedAt") or utc_now_iso())[:40],
         }
     return out
@@ -2155,7 +2229,98 @@ def firestore_commit_writes(project_id: str, id_token: str, writes: list) -> dic
         raise RuntimeError(f"Firestore COMMIT {e.code}: {detail}")
 
 
-def push_student_grades_to_cloud(db: dict, target_student_ids=None) -> dict:
+def _collect_combined_courses_for_grades(db: dict) -> list:
+    combined_courses = []
+    seen_cids = set()
+    seen_cat_ids = set()
+    seen_names = set()
+
+    def _add_course(c: dict) -> None:
+        if not isinstance(c, dict):
+            return
+        cid = str(c.get("id") or "").strip()
+        cat_id = str(c.get("catalogCourseId") or "").strip()
+        cname = grades_engine.normalize_course_key(c.get("name") or "")
+        if (
+            (cid and (cid in seen_cids or cid in seen_cat_ids))
+            or (cat_id and (cat_id in seen_cids or cat_id in seen_cat_ids))
+            or (cname and cname in seen_names)
+        ):
+            return
+        if not (cid or cname):
+            return
+        combined_courses.append(c)
+        if cid:
+            seen_cids.add(cid)
+        if cat_id:
+            seen_cat_ids.add(cat_id)
+        if cname:
+            seen_names.add(cname)
+
+    for c in ((db or {}).get("courses") or []):
+        _add_course(c)
+    for c in (((db or {}).get("catalog") or {}).get("courses") or []):
+        if isinstance(c, dict) and not c.get("published", True):
+            continue
+        _add_course(c)
+    return combined_courses
+
+
+def build_public_leaderboard_payload(db: dict) -> dict:
+    """Builds scrubbed compact leaderboard payload suitable for `public/leaderboard`."""
+    settings = (db or {}).get("settings") or {}
+    overrides = settings.get("courseGradeConfigs") if isinstance(settings.get("courseGradeConfigs"), dict) else {}
+    anon_ids = settings.get("anonymousStudentIds") if isinstance(settings.get("anonymousStudentIds"), list) else []
+    assess_cats = settings.get("assessmentCategories") if isinstance(settings.get("assessmentCategories"), dict) else {}
+    payload = grading_leaderboard_engine.build_compact_leaderboard_payload(
+        (db or {}).get("gradeSheets") or [],
+        courses=_collect_combined_courses_for_grades(db),
+        user_overrides=overrides,
+        anonymous_ids=anon_ids,
+        assessment_categories=assess_cats,
+    )
+    payload["generatedAt"] = utc_now_iso()[:40]
+    return payload
+
+
+def push_public_leaderboard_to_cloud(db: dict, id_token: str = "") -> dict:
+    """Publishes the scrubbed compact leaderboard payload to Firestore `public/leaderboard`."""
+    settings = (db or {}).get("settings") or {}
+    cfg = settings.get("firebaseConfig") or {}
+    api_key = str(cfg.get("apiKey") or "").strip()
+    project_id = str(cfg.get("projectId") or "").strip()
+    refresh_token = str(settings.get("firebaseRefreshToken") or "").strip()
+    if not (api_key and project_id and refresh_token):
+        return {"ok": False, "skipped": True, "error": "Cloud sync not signed in"}
+
+    payload = build_public_leaderboard_payload(db)
+    p_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    raw_bytes = len(p_str.encode("utf-8"))
+    if raw_bytes > MAX_PUBLIC_LEADERBOARD_BYTES:
+        return {"ok": False, "error": f"Leaderboard payload too large ({raw_bytes} bytes > {MAX_PUBLIC_LEADERBOARD_BYTES})"}
+
+    try:
+        tok = id_token or exchange_refresh_token(api_key, refresh_token)
+        fields = {
+            "payloadJson": {"stringValue": p_str},
+            "version": {"integerValue": str(int(payload.get("v") or 1))},
+            "updatedAt": {"stringValue": payload["generatedAt"]},
+        }
+        try:
+            firestore_patch_doc(project_id, PUBLIC_LEADERBOARD_DOC_PATH, tok, fields)
+        except Exception as exc:
+            msg = str(exc)
+            if "401" in msg or "UNAUTHENTICATED" in msg.upper():
+                tok = exchange_refresh_token(api_key, refresh_token, force=True)
+                firestore_patch_doc(project_id, PUBLIC_LEADERBOARD_DOC_PATH, tok, fields)
+            else:
+                raise
+        return {"ok": True, "bytes": raw_bytes, "updatedAt": payload["generatedAt"]}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+
+
+def push_student_grades_to_cloud(db: dict, target_student_ids=None, include_leaderboard: bool = False) -> dict:
     """
     Publishes isolated per-student grade documents to student_grades/{studentId}.
     Uses updateMask so any student-claimed `claimedUid` binding is preserved.
@@ -2256,11 +2421,20 @@ def push_student_grades_to_cloud(db: dict, target_student_ids=None) -> dict:
             push_student_claim_secrets(db, list(payloads.keys()), id_token=id_token)
             push_claim_policy(db, id_token=id_token)
 
+    lb_pushed = False
+    if include_leaderboard and pushed > 0:
+        try:
+            lb_res = push_public_leaderboard_to_cloud(db, id_token=id_token)
+            lb_pushed = bool(lb_res.get("ok"))
+        except Exception:
+            lb_pushed = False
+
     return {
         "ok": failed == 0,
         "pushedCount": pushed,
         "failedCount": failed,
         "totalCount": len(payloads),
+        "leaderboardPushed": lb_pushed,
         "error": last_err,
     }
 

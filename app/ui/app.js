@@ -2525,8 +2525,14 @@ function gradesView() {
   const pgMod = window.MasarPersonalGrades;
   const subTabsHtml = '<div class="tabbar" style="margin-bottom:12px"><div class="tabs">' +
     '<button type="button" data-act="gradesSubTab" data-v="official" class="tab ' + (gradesSubTab === 'official' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'official') + '">درجاتي الرسمية</button>' +
+    '<button type="button" data-act="gradesSubTab" data-v="leaderboard" class="tab ' + (gradesSubTab === 'leaderboard' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'leaderboard') + '">الليدربورد</button>' +
     '<button type="button" data-act="gradesSubTab" data-v="tracker" class="tab ' + (gradesSubTab === 'tracker' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'tracker') + '">حاسبة الفاينال والمنشورات</button>' +
     '</div></div>';
+  if (gradesSubTab === 'leaderboard' && window.MasarLeaderboardHub) {
+    return subTabsHtml + window.MasarLeaderboardHub.renderHub({
+      studentProfile: dbState.settings?.studentProfile,
+    });
+  }
   if (gradesSubTab === 'official' && pgMod) {
     return subTabsHtml + pgMod.renderSection({
       courses: semesterCourses(),
@@ -4579,13 +4585,17 @@ async function action(a, v) {
       render(true);
       if (window.MasarPersonalGrades && gradesSubTab === 'official') {
         void window.MasarPersonalGrades.refreshFromServer(() => render());
+      } else if (window.MasarLeaderboardHub && gradesSubTab === 'leaderboard') {
+        void window.MasarLeaderboardHub.refreshFromServer(() => render());
       }
       break;
     case 'gradesSubTab':
-      gradesSubTab = v === 'tracker' ? 'tracker' : 'official';
+      gradesSubTab = (v === 'tracker' || v === 'leaderboard') ? v : 'official';
       render(true);
       if (gradesSubTab === 'official' && window.MasarPersonalGrades) {
         void window.MasarPersonalGrades.refreshFromServer(() => render());
+      } else if (gradesSubTab === 'leaderboard' && window.MasarLeaderboardHub) {
+        void window.MasarLeaderboardHub.refreshFromServer(() => render());
       }
       break;
     case 'editStudentProfile':
@@ -6762,12 +6772,26 @@ async function boot() {
       window.MasarPersonalGrades.bindEvents(() => ({
         courses: semesterCourses(),
         render: () => render(),
+        onToast: (msg) => toast(msg),
         onProfileSaved: (prof, pg) => {
           dbState.settings = dbState.settings || {};
           dbState.settings.studentProfile = prof;
           dbState.myGradesCache = pg;
         },
       }));
+    }
+    if (window.MasarLeaderboardHub) {
+      window.MasarLeaderboardHub.bindEvents(() => ({
+        render: () => render(),
+        onToast: (msg) => toast(msg),
+      }));
+      const dl = window.MasarLeaderboardHub.readDeepLinkFromUrl();
+      if (dl && (dl.tab === 'leaderboard' || dl.tab === 'overall' || dl.course)) {
+        window.MasarLeaderboardHub.applyDeepLink(dl);
+        screen = 'grades';
+        gradesSubTab = 'leaderboard';
+        void window.MasarLeaderboardHub.refreshFromServer(() => render());
+      }
     }
     loadState = 'ready';
     applyHashRoute();

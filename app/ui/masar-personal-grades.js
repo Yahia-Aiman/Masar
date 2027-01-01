@@ -6,8 +6,11 @@
   'use strict';
 
   const LS_GRADES_CACHE = 'masar.mygrades.cache.v1';
+  const LS_COURSE_CONFIGS = 'masar.courseGradeConfigs.v1';
+  const LS_ASSESS_CATS = 'masar.assessmentCategories.v1';
   const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
   const COL_KEY_RE = /^col_\d+$/;
+  const CANON_ID_RE = /^[a-z0-9_-]{1,80}$/;
   const MAX_CLIENT_FILE_BYTES = 15 * 1024 * 1024;
   const ALLOWED_PG_INPUTS = new Set([
     'adminCourseId',
@@ -92,6 +95,75 @@
     };
   }
 
+  function loadLocalCourseConfigs() {
+    try {
+      if (typeof localStorage === 'undefined') return {};
+      const raw = localStorage.getItem(LS_COURSE_CONFIGS);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return sanitizeCourseConfigsMap(parsed);
+    } catch {
+      return {};
+    }
+  }
+
+  function saveLocalCourseConfigs(map) {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const clean = sanitizeCourseConfigsMap(map);
+      if (Object.keys(clean).length) localStorage.setItem(LS_COURSE_CONFIGS, JSON.stringify(clean));
+      else localStorage.removeItem(LS_COURSE_CONFIGS);
+    } catch {}
+  }
+
+  function sanitizeCourseConfigsMap(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    for (const [k, v] of Object.entries(raw)) {
+      const cid = String(k || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
+      if (!cid || !v || typeof v !== 'object') continue;
+      const cw = Number(v.officialCourseworkMax);
+      const fn = Number(v.officialFinalMax);
+      if (Number.isFinite(cw) && cw > 0 && cw <= 1000 && Number.isFinite(fn) && fn >= 0 && fn <= 1000) {
+        out[cid] = {
+          officialCourseworkMax: Math.round((cw + Number.EPSILON) * 100) / 100,
+          officialFinalMax: Math.round((fn + Number.EPSILON) * 100) / 100,
+        };
+      }
+    }
+    return out;
+  }
+
+  function loadLocalAssessmentCategories() {
+    try {
+      if (typeof localStorage === 'undefined') return {};
+      const raw = localStorage.getItem(LS_ASSESS_CATS);
+      return raw ? sanitizeAssessmentCategoriesMap(JSON.parse(raw)) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveLocalAssessmentCategories(map) {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const clean = sanitizeAssessmentCategoriesMap(map);
+      if (Object.keys(clean).length) localStorage.setItem(LS_ASSESS_CATS, JSON.stringify(clean));
+      else localStorage.removeItem(LS_ASSESS_CATS);
+    } catch {}
+  }
+
+  function sanitizeAssessmentCategoriesMap(raw) {
+    const out = {};
+    if (!raw || typeof raw !== 'object') return out;
+    for (const [k, v] of Object.entries(raw)) {
+      const sid = String(k || '').trim().slice(0, 80);
+      const cat = String(v || '').trim().toLowerCase();
+      if (sid && (cat === 'coursework' || cat === 'final')) out[sid] = cat;
+    }
+    return out;
+  }
+
   const state = {
     initialized: false,
     loading: false,
@@ -101,10 +173,19 @@
     statusMsg: '',
     statusKind: '',
     data: null, // latest personal grades response
+    // Phase 3 Course Split Editor & CW/Final Bucket state
+    openSplitEditorCid: '',
+    splitDrafts: {},
+    expandedStatsCids: new Set(),
+    localCourseConfigs: loadLocalCourseConfigs(),
+    localAssessmentCategories: loadLocalAssessmentCategories(),
+    dragSheetPayload: '',
     // Admin state — token lives strictly in memory, NEVER persisted!
     adminToken: '',
     adminError: '',
     adminSheets: [],
+    adminAnonymousIds: [],
+    adminAnonDraft: '',
     adminCourseId: '',
     adminCustomCourse: '',
     adminAssessmentOverride: '',
@@ -131,6 +212,8 @@
   function clearAdminSession(errMsg) {
     state.adminToken = '';
     state.adminSheets = [];
+    state.adminAnonymousIds = [];
+    state.adminAnonDraft = '';
     state.preview = null;
     state.previewFilterFlagged = false;
     state.previewReplaceAll = false;
@@ -272,44 +355,448 @@
       '</div></form></section>';
   }
 
-  function renderCourseCard(card) {
-    const clr = safeHexColor(card.color);
+  function fmtNum(val) {
+    const eng = global.MasarGradingEngine;
+    if (eng && typeof eng.formatScore === 'function') return eng.formatScore(val);
+    if (val == null || !Number.isFinite(Number(val))) return '—';
+    const r = Math.round((Number(val) + Number.EPSILON) * 100) / 100;
+    return String(Object.is(r, -0) ? 0 : r);
+  }
+
+  function getRound2(val) {
+    const eng = global.MasarGradingEngine;
+    if (eng && typeof eng.round2 === 'function') return eng.round2(Number(val));
+    const r = Math.round((Number(val) + Number.EPSILON) * 100) / 100;
+    return Object.is(r, -0) ? 0 : r;
+  }
+
+  function getEffectiveCourseOverrides(activeData) {
+    const serverMap = sanitizeCourseConfigsMap(activeData && activeData.courseGradeConfigs);
+    const localMap = sanitizeCourseConfigsMap(state.localCourseConfigs);
+    return isDesktopServerMode() ? { ...localMap, ...serverMap } : { ...serverMap, ...localMap };
+  }
+
+  function getEffectiveAssessmentCategories(activeData) {
+    const serverMap = sanitizeAssessmentCategoriesMap(activeData && activeData.assessmentCategories);
+    const localMap = sanitizeAssessmentCategoriesMap(state.localAssessmentCategories);
+    return isDesktopServerMode() ? { ...localMap, ...serverMap } : { ...serverMap, ...localMap };
+  }
+
+  function resolveCardAnalytics(card, activeData) {
+    const eng = global.MasarGradingEngine;
+    const rawCid = card.canonicalCourseId
+      || (eng && typeof eng.resolveCanonicalCourseId === 'function'
+        ? eng.resolveCanonicalCourseId(card.courseName, card.courseCode, card.courseId)
+        : String(card.courseId || card.courseName || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, ''));
+    const cid = CANON_ID_RE.test(String(rawCid || '')) ? String(rawCid) : 'course';
+    const allAnalytics = (activeData && activeData.courseAnalytics && typeof activeData.courseAnalytics === 'object')
+      ? activeData.courseAnalytics
+      : {};
+    const base = allAnalytics[cid] && typeof allAnalytics[cid] === 'object' ? allAnalytics[cid] : null;
+    const baseStats = base && base.stats && typeof base.stats === 'object' ? base.stats : null;
+    const baseStudent = base && base.student && typeof base.student === 'object' ? base.student : null;
+    const overrides = getEffectiveCourseOverrides(activeData);
+    const catsMap = getEffectiveAssessmentCategories(activeData);
+
+    const cfg = (eng && typeof eng.resolveCourseGradeConfig === 'function')
+      ? eng.resolveCourseGradeConfig(cid, card.courseName, card.courseCode, overrides)
+      : {
+        canonicalCourseId: cid,
+        displayName: card.courseName,
+        courseCode: card.courseCode || '',
+        officialCourseworkMax: (overrides[cid] && overrides[cid].officialCourseworkMax) || 60,
+        officialFinalMax: (overrides[cid] && overrides[cid].officialFinalMax != null) ? overrides[cid].officialFinalMax : 40,
+        configSource: overrides[cid] ? 'user_override' : 'default_fallback',
+      };
+
+    let cwMax = Number(cfg.officialCourseworkMax) || 60;
+    let fnMax = Number(cfg.officialFinalMax) >= 0 ? Number(cfg.officialFinalMax) : 40;
+    const hasOverride = Boolean(overrides[cid]);
+    const isDefaultSplit = cfg.configSource === 'default_fallback';
+
+    // Partition assessments into coursework vs final buckets (interactive drag/move!)
     const hasGrades = Boolean(card.hasPublishedGrades && Array.isArray(card.assessments) && card.assessments.length);
-    const pct = Number(card.percentage || 0);
-    const barClr = pctColor(pct);
-    const headHtml = '<div class="pg-cc-head">' +
-      '<div><h3><bdi>' + esc(card.courseName) + '</bdi></h3>' +
-      (card.courseCode ? '<span class="pg-cc-code"><bdi>' + esc(card.courseCode) + '</bdi></span>' : '') +
+    const cwAssessments = [];
+    const fnAssessments = [];
+    let cwEarned = 0;
+    let cwSheetMax = 0;
+    let fnEarned = 0;
+    let fnSheetMax = 0;
+    let hasScoredCw = false;
+    let hasScoredFn = false;
+    for (const a of (Array.isArray(card.assessments) ? card.assessments : [])) {
+      const shId = String(a.sheetId || '').trim();
+      const cat = (shId && catsMap[shId] === 'final') ? 'final' : 'coursework';
+      const ms = Number(a.maxScore) > 0 ? Number(a.maxScore) : 0;
+      const scored = !(a.absent || a.score == null) && Number.isFinite(Number(a.score));
+      if (cat === 'final') {
+        fnAssessments.push(a);
+        fnSheetMax += ms;
+        if (scored) { fnEarned += Number(a.score); hasScoredFn = true; }
+      } else {
+        cwAssessments.push(a);
+        cwSheetMax += ms;
+        if (scored) { cwEarned += Number(a.score); hasScoredCw = true; }
+      }
+    }
+
+    // Auto-cap below 60 when no explicit override exists and coursework sheets total < 60 (e.g., 50-mark Technical Writing)
+    if (isDefaultSplit && !hasOverride && cwSheetMax > 0 && cwSheetMax < 60) {
+      cwMax = getRound2(cwSheetMax);
+      fnMax = getRound2(Math.max(0, 100 - cwMax));
+    }
+    const customTotal = getRound2(cwMax + fnMax);
+    const customTotalNote = customTotal !== 100 ? ('مجموع مخصّص: ' + fmtNum(customTotal)) : '';
+
+    let rawScore = null;
+    if (fnAssessments.length) {
+      rawScore = hasScoredCw ? getRound2(cwEarned) : null;
+    } else if (baseStudent && baseStudent.rawScore != null && Number.isFinite(Number(baseStudent.rawScore))) {
+      rawScore = Number(baseStudent.rawScore);
+    } else if (hasScoredCw) {
+      rawScore = getRound2(cwEarned);
+    }
+    const finalScore = fnAssessments.length
+      ? (hasScoredFn ? getRound2(fnEarned) : null)
+      : ((baseStudent && baseStudent.finalScore != null && Number.isFinite(Number(baseStudent.finalScore)))
+        ? Number(baseStudent.finalScore)
+        : null);
+
+    const dec = (eng && typeof eng.decomposeCourseworkScore === 'function')
+      ? eng.decomposeCourseworkScore({
+        effectiveMax: cwMax,
+        officialFinalMax: fnMax,
+        rawScore,
+        finalScore,
+      })
+      : {
+        rawScore,
+        effectiveScore: rawScore != null ? Math.min(rawScore, cwMax) : null,
+        overflowBonus: rawScore != null ? Math.max(0, getRound2(rawScore - cwMax)) : 0,
+        finalScore,
+        officialFinalScore: finalScore != null ? Math.min(finalScore, fnMax) : null,
+        totalOfficialCourseScore: null,
+        totalOfficialCourseMax: customTotal,
+        warnings: [],
+      };
+
+    const warnings = [];
+    const pushWarn = (w) => {
+      const s = String(w || '').trim();
+      if (s && !warnings.includes(s) && warnings.length < 8) warnings.push(s);
+    };
+    for (const w of ((baseStudent && baseStudent.warnings) || [])) pushWarn(w);
+    for (const w of (dec.warnings || [])) pushWarn(w);
+
+    const statsCwMatches = Boolean(
+      baseStats
+      && baseStats.config
+      && Math.abs(Number(baseStats.config.officialCourseworkMax) - cwMax) < 0.001
+    );
+    let deltaFromAvg = null;
+    if (baseStats && baseStats.effectiveAvg != null && dec.effectiveScore != null && statsCwMatches) {
+      deltaFromAvg = getRound2(Number(dec.effectiveScore) - Number(baseStats.effectiveAvg));
+    } else if (baseStudent && baseStudent.deltaFromEffectiveAvg != null && statsCwMatches) {
+      deltaFromAvg = Number(baseStudent.deltaFromEffectiveAvg);
+    }
+
+    const effPct = (dec.effectiveScore != null && cwMax > 0)
+      ? Math.round((((Number(dec.effectiveScore) / cwMax) * 100) + Number.EPSILON) * 10) / 10
+      : 0;
+
+    return {
+      cid,
+      cfg,
+      cwMax,
+      fnMax,
+      customTotal,
+      customTotalNote,
+      isDefaultSplit,
+      hasOverride,
+      hasGrades,
+      rawScore,
+      effectiveScore: dec.effectiveScore,
+      overflowBonus: Number(dec.overflowBonus || 0),
+      effectivePct: effPct,
+      finalScore: dec.finalScore,
+      officialFinalScore: dec.officialFinalScore,
+      totalOfficialCourseScore: dec.totalOfficialCourseScore,
+      deltaFromAvg,
+      stats: baseStats,
+      statsCwMatches,
+      warnings,
+      cwAssessments,
+      fnAssessments,
+      cwEarned: getRound2(cwEarned),
+      cwSheetMax: getRound2(cwSheetMax),
+      fnEarned: getRound2(fnEarned),
+      fnSheetMax: getRound2(fnSheetMax),
+    };
+  }
+
+  function renderSplitEditor(an) {
+    if (state.openSplitEditorCid !== an.cid) return '';
+    const draft = state.splitDrafts[an.cid] || {
+      cw: fmtNum(an.cwMax),
+      fn: fmtNum(an.fnMax),
+      err: '',
+    };
+    const dCw = Number(toAsciiDigits(draft.cw));
+    const dFn = Number(toAsciiDigits(draft.fn));
+    const dSumValid = Number.isFinite(dCw) && dCw > 0 && Number.isFinite(dFn) && dFn >= 0;
+    const dSum = dSumValid ? getRound2(dCw + dFn) : null;
+    const isDesktop = isDesktopServerMode();
+    const sliderMax = dSum !== null && dSum > 0 && dSum <= 100 ? 100 : (dSum || 100);
+    const sliderVal = dSumValid ? Math.min(sliderMax, Math.max(0, dCw)) : 60;
+    return '<div class="pg-split-editor" role="region" aria-label="تعديل تقسيمة الدرجات">' +
+      '<div class="pg-split-presets">' +
+      '<span class="pg-split-presets-lbl">تقسيمة سريعة:</span>' +
+      '<button type="button" class="pg-chip-btn" data-pg-act="applySplitPreset" data-v="' + esc(an.cid) + '|60|40"><bdi dir="ltr" class="tabular-nums">60 / 40</bdi></button>' +
+      '<button type="button" class="pg-chip-btn" data-pg-act="applySplitPreset" data-v="' + esc(an.cid) + '|50|50"><bdi dir="ltr" class="tabular-nums">50 / 50</bdi></button>' +
+      '<button type="button" class="pg-chip-btn" data-pg-act="applySplitPreset" data-v="' + esc(an.cid) + '|65|35"><bdi dir="ltr" class="tabular-nums">65 / 35</bdi></button>' +
+      '<button type="button" class="pg-chip-btn" data-pg-act="applySplitPreset" data-v="' + esc(an.cid) + '|50|0"><bdi dir="ltr" class="tabular-nums">50 / 0</bdi> (بدون فاينال)</button>' +
+      '<button type="button" class="pg-chip-btn" data-pg-act="autoSplitFromSheets" data-v="' + esc(an.cid) + '">حساب تلقائي من الشيتات</button>' +
       '</div>' +
-      (hasGrades && card.gradedMaxTotal > 0
-        ? '<div class="pg-cc-total" style="--bar-clr:' + barClr + '"><strong><bdi dir="ltr">' + esc(card.earnedTotal) + ' / ' + esc(card.gradedMaxTotal) + '</bdi></strong><span>' + esc(pct) + '%</span></div>'
+      '<div class="pg-split-slider-wrap">' +
+      '<small>اسحب لضبط أعمال السنة / الفاينال:</small>' +
+      '<input type="range" class="pg-split-slider" min="5" max="' + esc(sliderMax) + '" step="5" data-pg-split-slider="' + esc(an.cid) + '|' + esc(sliderMax) + '" value="' + esc(sliderVal) + '" aria-label="شريط تقسيمة أعمال السنة والفاينال" />' +
+      '</div>' +
+      '<div class="pg-split-inputs">' +
+      '<label class="pg-split-field"><span>أعمال السنة / الميد (CW)</span>' +
+      '<input type="number" step="0.5" min="0.5" max="1000" dir="ltr" class="tabular-nums" data-pg-split-cw="' + esc(an.cid) + '" value="' + esc(draft.cw) + '" /></label>' +
+      '<label class="pg-split-field"><span>الفاينال (Final)</span>' +
+      '<input type="number" step="0.5" min="0" max="1000" dir="ltr" class="tabular-nums" data-pg-split-fn="' + esc(an.cid) + '" value="' + esc(draft.fn) + '" /></label>' +
+      '</div>' +
+      (dSum !== null && dSum !== 100
+        ? '<div class="pg-split-note">مجموع مخصّص: <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(dSum)) + '</bdi> (يُحفظ عادي بدون منع)</div>'
+        : '') +
+      (draft.err ? '<div class="pg-alert err" style="padding:7px 10px;font-size:.78rem">' + esc(draft.err) + '</div>' : '') +
+      '<div class="pg-split-actions">' +
+      '<button type="button" class="pg-btn pg-btn-primary pg-btn-sm" data-pg-act="saveSplitConfig" data-v="' + esc(an.cid) + '">حفظ التقسيمة</button>' +
+      (an.hasOverride ? '<button type="button" class="pg-btn pg-btn-sm" data-pg-act="resetCourseSplit" data-v="' + esc(an.cid) + '">إعادة ضبط</button>' : '') +
+      '<button type="button" class="pg-btn pg-btn-sm" data-pg-act="closeSplitEditor">إغلاق</button>' +
+      '</div>' +
+      '<div class="pg-split-persist">' + (isDesktop ? 'محفوظ في مسار على هذا الجهاز — اسحب أي تقييم بين الميد والفاينال لإعادة الحساب تلقائياً' : 'محفوظ محلياً على هذا الجهاز') + '</div>' +
+      '</div>';
+  }
+
+  function renderDeltaChip(delta) {
+    if (delta == null || !Number.isFinite(Number(delta))) return '<span class="pg-delta is-flat"><bdi dir="ltr" class="tabular-nums">—</bdi></span>';
+    const d = getRound2(delta);
+    if (d > 0) {
+      return '<span class="pg-delta is-up"><span aria-hidden="true">▲</span> <bdi dir="ltr" class="tabular-nums">+' + esc(fmtNum(d)) + '</bdi></span>';
+    }
+    if (d < 0) {
+      return '<span class="pg-delta is-down"><span aria-hidden="true">▼</span> <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(d)) + '</bdi></span>';
+    }
+    return '<span class="pg-delta is-flat"><span aria-hidden="true">●</span> <bdi dir="ltr" class="tabular-nums">0</bdi></span>';
+  }
+
+  function renderCourseStatsAndHistogram(an) {
+    const st = an.stats;
+    if (!st || !Number(st.cohortSize)) return '';
+    const cohortN = Number(st.cohortSize) || 0;
+    const anonN = Number(st.anonymousCount) || 0;
+    const rawMax = st.rawMax;
+    const rawMin = st.rawMin;
+    const effAvg = st.effectiveAvg;
+    const rawAvg = st.rawAvg;
+    const effMed = st.effectiveMedian;
+    const q1 = st.q1;
+    const q3 = st.q3;
+    const overMaxAmt = (rawMax != null && Number(rawMax) > an.cwMax) ? getRound2(Number(rawMax) - an.cwMax) : 0;
+
+    const avgTitle = (rawAvg != null && effAvg != null && Math.abs(Number(rawAvg) - Number(effAvg)) > 0.009)
+      ? 'المتوسط الأصلي قبل السقف: ' + fmtNum(rawAvg)
+      : '';
+
+    const chips = [
+      '<span class="pg-stat-chip"><bdi dir="ltr" class="tabular-nums">' + esc(cohortN) + '</bdi> طالب</span>',
+    ];
+    if (anonN > 0) {
+      chips.push('<span class="pg-stat-chip is-muted"><bdi dir="ltr" class="tabular-nums">' + esc(anonN) + '</bdi> مجهول</span>');
+    }
+    if (st.partialGrading) {
+      chips.push('<span class="pg-stat-chip is-warn"><span aria-hidden="true">⚠</span> رصد جزئي</span>');
+    }
+    if (an.warnings.length) {
+      chips.push('<span class="pg-stat-chip is-warn" title="' + esc(an.warnings.join(' | ')) + '"><span aria-hidden="true">⚠</span> ' + esc(an.warnings.length) + ' تنبيه بيانات</span>');
+    }
+
+    const metricsHtml = '<div class="pg-stats-grid">' +
+      '<div class="pg-stat-tile"><small>الأعلى</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(rawMax)) + '</bdi></strong>' +
+      (overMaxAmt > 0 ? '<span class="pg-stat-sub">سقف: <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(an.cwMax)) + '</bdi> | <bdi dir="ltr" class="tabular-nums">+' + esc(fmtNum(overMaxAmt)) + '</bdi> لا يُرحّل</span>' : '') +
+      '</div>' +
+      '<div class="pg-stat-tile"><small>الأدنى</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(rawMin)) + '</bdi></strong></div>' +
+      '<div class="pg-stat-tile"' + (avgTitle ? ' title="' + esc(avgTitle) + '"' : '') + '><small>المتوسط</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(effAvg)) + '</bdi></strong></div>' +
+      '<div class="pg-stat-tile"><small>الوسيط</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(effMed)) + '</bdi></strong>' +
+      ((q1 != null && q3 != null) ? '<span class="pg-stat-sub"><bdi dir="ltr" class="tabular-nums">Q1 ' + esc(fmtNum(q1)) + ' · Q3 ' + esc(fmtNum(q3)) + '</bdi></span>' : '') +
+      '</div>' +
+      '<div class="pg-stat-tile"><small>عن المتوسط</small><strong>' + renderDeltaChip(an.deltaFromAvg) + '</strong></div>' +
+      '</div>';
+
+    let histHtml = '';
+    const bins = Array.isArray(st.histogram) ? st.histogram : [];
+    if (bins.length) {
+      const maxCount = bins.reduce((m, b) => Math.max(m, Number(b.count) || 0), 1);
+      const stuRaw = an.rawScore;
+      const barsHtml = bins.map((b) => {
+        const cnt = Number(b.count) || 0;
+        const hPct = cnt > 0 ? Math.max(10, Math.round((cnt / maxCount) * 100)) : 4;
+        const isOverflow = Boolean(b.isOverflow || b.isOverflowBin);
+        let isMine = false;
+        if (stuRaw != null && Number.isFinite(Number(stuRaw))) {
+          if (isOverflow) {
+            isMine = Number(stuRaw) > an.cwMax;
+          } else {
+            const mn = Number(b.min);
+            const mx = Number(b.max);
+            isMine = Number(stuRaw) <= an.cwMax && Number(stuRaw) >= mn && Number(stuRaw) <= mx;
+          }
+        }
+        const lbl = isOverflow ? ('>' + fmtNum(an.cwMax)) : String(b.label || '');
+        const cls = 'pg-hist-col' + (isOverflow ? ' is-overflow' : '') + (isMine ? ' is-mine' : '');
+        const ariaTxt = (isOverflow ? ('فائض أعلى من ' + fmtNum(an.cwMax)) : ('نطاق ' + lbl)) + ': ' + cnt + ' طالب' + (isMine ? ' (نطاقك)' : '');
+        return '<div class="' + cls + '" role="listitem" aria-label="' + esc(ariaTxt) + '" title="' + esc(ariaTxt) + '">' +
+          '<span class="pg-hist-cnt"><bdi dir="ltr" class="tabular-nums">' + esc(cnt) + '</bdi></span>' +
+          '<div class="pg-hist-track"><div class="pg-hist-bar" style="height:' + hPct + '%"></div></div>' +
+          '<span class="pg-hist-lbl"><bdi dir="ltr" class="tabular-nums">' + esc(lbl) + '</bdi></span>' +
+          '</div>';
+      }).join('');
+      histHtml = '<div class="pg-hist-wrap">' +
+        '<div class="pg-hist-head"><span>توزيع الدرجات</span>' +
+        (stuRaw != null ? '<span class="pg-hist-legend">● نطاقك مظلّل</span>' : '') +
+        '</div>' +
+        '<div class="pg-hist-bars" role="list" aria-label="مدرج توزيع الدرجات">' + barsHtml + '</div>' +
+        '</div>';
+    }
+
+    const recalcNote = (!an.statsCwMatches)
+      ? '<div class="pg-split-note">تم تحديث السقف محلياً لحساب درجتك فوراً — الإحصائيات والمدرج أعلاه لآخر تقسيمة متزامنة.</div>'
+      : '';
+
+    const warnPills = an.warnings.length
+      ? '<div class="pg-warn-list">' + an.warnings.slice(0, 3).map((w) => (
+        '<span class="pg-warn-pill"><span aria-hidden="true">⚠</span> ' + esc(w) + '</span>'
+      )).join('') + '</div>'
+      : '';
+
+    const clarifyNote = '<div class="pg-clarify-note">ملاحظة: الترتيب داخل المادة يعتمد على الدرجة الأصلية (شاملة الفائض) لفضّ التعادل، بينما الدرجة الرسمية والمتوسط والفرق والترتيب العام تظل مسقّفة عند أعمال السنة بدون ترحيل للفاينال.</div>';
+
+    const copyBtn = '<div class="pg-card-footer">' +
+      '<button type="button" class="pg-btn pg-btn-sm" data-pg-act="copyCourseSummary" data-v="' + esc(an.cid) + '">نسخ الملخص</button>' +
+      '</div>';
+
+    const isExpanded = state.expandedStatsCids.has(an.cid);
+    const toggleBtn = '<button type="button" class="pg-stats-toggle' + (isExpanded ? ' is-open' : '') + '" data-pg-act="toggleCourseStats" data-v="' + esc(an.cid) + '" aria-expanded="' + (isExpanded ? 'true' : 'false') + '">' +
+      '<span>' + (isExpanded ? 'إخفاء إحصائيات الدفعة والمدرج ▴' : 'عرض إحصائيات الدفعة والمدرج ▾') + '</span>' +
+      '<span class="pg-stats-toggle-meta"><bdi dir="ltr" class="tabular-nums">' + esc(cohortN) + '</bdi> طالب' +
+      (effAvg != null ? ' · متوسط <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(effAvg)) + '</bdi>' : '') +
+      '</span></button>';
+
+    if (!isExpanded) {
+      return toggleBtn;
+    }
+
+    return toggleBtn + '<div class="pg-stats-card">' +
+      '<div class="pg-stats-chips">' + chips.join('') + '</div>' +
+      recalcNote +
+      metricsHtml +
+      histHtml +
+      warnPills +
+      clarifyNote +
+      copyBtn +
+      '</div>';
+  }
+
+  function renderCourseCard(card, activeData) {
+    const clr = safeHexColor(card.color);
+    const an = resolveCardAnalytics(card, activeData);
+    const hasGrades = an.hasGrades;
+    const pct = an.effectivePct;
+    const barClr = pctColor(pct);
+    const splitLabel = fmtNum(an.cwMax) + ' / ' + fmtNum(an.fnMax);
+    const isEditorOpen = state.openSplitEditorCid === an.cid;
+
+    const splitBadges = '<div class="pg-split-row">' +
+      '<button type="button" class="pg-split-badge' + (isEditorOpen ? ' is-open' : '') + '" data-pg-act="toggleSplitEditor" data-v="' + esc(an.cid) + '" aria-expanded="' + (isEditorOpen ? 'true' : 'false') + '" title="اضغط لتعديل تقسيمة أعمال السنة / الفاينال">' +
+      '<bdi dir="ltr" class="tabular-nums">' + esc(splitLabel) + '</bdi> <span aria-hidden="true">✎</span></button>' +
+      (an.isDefaultSplit ? '<span class="pg-default-split-chip">تقسيمة افتراضية — راجعها</span>' : '') +
+      (an.customTotalNote ? '<span class="pg-custom-total-chip"><bdi dir="ltr" class="tabular-nums">' + esc(an.customTotalNote) + '</bdi></span>' : '') +
+      '</div>';
+
+    const headHtml = '<div class="pg-cc-head">' +
+      '<div class="pg-cc-title-wrap"><h3><bdi>' + esc(card.courseName) + '</bdi></h3>' +
+      (card.courseCode ? '<span class="pg-cc-code"><bdi>' + esc(card.courseCode) + '</bdi></span>' : '') +
+      splitBadges +
+      '</div>' +
+      (hasGrades && an.effectiveScore != null && an.cwMax > 0
+        ? '<div class="pg-cc-total" style="--bar-clr:' + barClr + '"><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(an.effectiveScore)) + ' / ' + esc(fmtNum(an.cwMax)) + '</bdi></strong><span><bdi dir="ltr" class="tabular-nums">' + esc(pct) + '%</bdi></span></div>'
         : '') +
       '</div>';
 
+    const editorHtml = renderSplitEditor(an);
+
     if (!hasGrades) {
-      return '<article class="pg-course-card" style="--cc:' + clr + '">' + headHtml +
-        '<div class="pg-pending-note">لم تُنشر درجات لك في هذه المادة بعد — ستظهر تلقائياً هنا فور رفع الأدمن للشيت.</div></article>';
+      return '<article class="pg-course-card" style="--cc:' + clr + '">' + headHtml + editorHtml +
+        '<div class="pg-pending-note">لم تُنشر درجات لك في هذه المادة بعد — ستظهر تلقائياً هنا فور رفع الأدمن للشيت.</div>' +
+        renderCourseStatsAndHistogram(an) +
+        '</article>';
     }
 
-    const barHtml = card.gradedMaxTotal > 0
+    const overflowHtml = an.overflowBonus > 0
+      ? '<div class="pg-overflow-note"><span aria-hidden="true">⚠</span> الأصلية: <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(an.rawScore)) + '</bdi> | <bdi dir="ltr" class="tabular-nums">+' + esc(fmtNum(an.overflowBonus)) + '</bdi> فائض (لا يُرحّل للفاينال)</div>'
+      : '';
+
+    const renderAssessmentRow = (a, currentBucket) => {
+      const shId = String(a.sheetId || '').trim();
+      const targetBucket = currentBucket === 'final' ? 'coursework' : 'final';
+      const moveLabel = currentBucket === 'final' ? '↑ للميد' : '↓ للفاينال';
+      const moveBtn = shId
+        ? '<button type="button" class="pg-move-btn" data-pg-act="moveAssessmentBucket" data-v="' + esc(shId) + '|' + esc(an.cid) + '|' + targetBucket + '" title="انقل بين أعمال السنة والفاينال (أو اسحب الصف)">' + moveLabel + '</button>'
+        : '';
+      const dragAttrs = shId ? (' draggable="true" data-pg-drag-sheet="' + esc(shId) + '|' + esc(an.cid) + '"') : '';
+      if (a.absent || a.score == null) {
+        return '<div class="pg-assess-row"' + dragAttrs + '><span class="pg-assess-name"><span class="pg-drag-grip" aria-hidden="true">⋮⋮</span> <bdi>' + esc(a.name) + '</bdi></span>' +
+          '<span class="pg-assess-right"><span class="pg-absent-pill">غائب / لم تُرصد</span>' + moveBtn + '</span></div>';
+      }
+      const aPct = Number(a.percentage || 0);
+      const aClr = pctColor(aPct);
+      return '<div class="pg-assess-row"' + dragAttrs + '><span class="pg-assess-name"><span class="pg-drag-grip" aria-hidden="true">⋮⋮</span> <bdi>' + esc(a.name) + '</bdi></span>' +
+        '<span class="pg-assess-right"><span class="pg-assess-score" style="--bar-clr:' + aClr + '">' +
+        '<bdi dir="ltr" class="tabular-nums">' + esc(a.score) + ' / ' + esc(a.maxScore) + '</bdi>' +
+        '<span class="pg-pct-pill"><bdi dir="ltr" class="tabular-nums">' + esc(aPct) + '%</bdi></span></span>' + moveBtn + '</span></div>';
+    };
+
+    const cwBucketHtml = '<div class="pg-bucket-zone" data-pg-drop-bucket="' + esc(an.cid) + '|coursework">' +
+      '<div class="pg-bucket-head"><span>أعمال السنة / الميد</span><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(an.cwEarned)) + ' / ' + esc(fmtNum(an.cwSheetMax)) + '</bdi></div>' +
+      '<div class="pg-assess-list">' + (an.cwAssessments.length
+        ? an.cwAssessments.map((a) => renderAssessmentRow(a, 'coursework')).join('')
+        : '<div class="pg-bucket-empty">اسحب تقييمات هنا لأعمال السنة</div>') + '</div></div>';
+
+    const showFinalBucket = an.fnMax > 0 || an.fnAssessments.length > 0 || isEditorOpen;
+    const finalHtml = !showFinalBucket
+      ? '<div class="pg-final-row"><span class="pg-no-final-chip">بدون فاينال (تقسيمة <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(an.cwMax)) + ' / 0</bdi>)</span></div>'
+      : '<div class="pg-bucket-zone is-final" data-pg-drop-bucket="' + esc(an.cid) + '|final">' +
+        '<div class="pg-bucket-head"><span>الفاينال</span>' +
+        (an.finalScore === null
+          ? '<span class="pg-final-pending">قيد الرصد</span>'
+          : '<bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(an.officialFinalScore)) + ' / ' + esc(fmtNum(an.fnMax || an.fnSheetMax)) + '</bdi>') +
+        '</div>' +
+        (an.fnAssessments.length
+          ? '<div class="pg-assess-list">' + an.fnAssessments.map((a) => renderAssessmentRow(a, 'final')).join('') + '</div>'
+          : (isEditorOpen ? '<div class="pg-bucket-empty">اسحب شيت الفاينال هنا عند صدوره</div>' : '')) +
+        '</div>';
+
+    const barHtml = an.cwMax > 0
       ? '<div class="pg-progress-track" role="progressbar" aria-valuenow="' + esc(pct) + '" aria-valuemin="0" aria-valuemax="100">' +
         '<div class="pg-progress-fill" style="width:' + Math.max(2, Math.min(100, pct)) + '%;--bar-clr:' + barClr + '"></div></div>'
       : '';
 
-    const listHtml = '<div class="pg-assess-list">' + card.assessments.map((a) => {
-      if (a.absent || a.score == null) {
-        return '<div class="pg-assess-row"><span class="pg-assess-name"><bdi>' + esc(a.name) + '</bdi></span>' +
-          '<span class="pg-absent-pill">غائب / لم تُرصد</span></div>';
-      }
-      const aPct = Number(a.percentage || 0);
-      const aClr = pctColor(aPct);
-      return '<div class="pg-assess-row"><span class="pg-assess-name"><bdi>' + esc(a.name) + '</bdi></span>' +
-        '<span class="pg-assess-score" style="--bar-clr:' + aClr + '">' +
-        '<bdi dir="ltr">' + esc(a.score) + ' / ' + esc(a.maxScore) + '</bdi>' +
-        '<span class="pg-pct-pill">' + esc(aPct) + '%</span></span></div>';
-    }).join('') + '</div>';
-
-    return '<article class="pg-course-card" style="--cc:' + clr + '">' + headHtml + barHtml + listHtml + '</article>';
+    return '<article class="pg-course-card" style="--cc:' + clr + '">' +
+      headHtml + editorHtml + overflowHtml + barHtml + cwBucketHtml + finalHtml +
+      renderCourseStatsAndHistogram(an) +
+      '</article>';
   }
 
   function renderAdminPanel(courses) {
@@ -461,6 +948,22 @@
         )).join('') + '</div>'
       : '';
 
+    const anonChipsHtml = (state.adminAnonymousIds || []).length
+      ? '<div class="pg-btn-row" style="margin-top:4px">' + state.adminAnonymousIds.map((aid) => (
+        '<span class="pg-pill-offline"><bdi dir="ltr" class="tabular-nums">' + esc(aid) + '</bdi> ' +
+        '<button type="button" class="pg-btn pg-btn-sm" style="height:20px;padding:0 5px;font-size:.68rem" data-pg-act="removeAnonId" data-v="' + esc(aid) + '" aria-label="إزالة ' + esc(aid) + '">×</button></span>'
+      )).join('') + '</div>'
+      : '<div style="font-size:.76rem;color:var(--sub)">لا يوجد طلاب في قائمة الإخفاء حالياً.</div>';
+
+    const anonScrubHtml = '<div class="pg-edit-card" aria-label="إدارة إخفاء الهوية وتصدير ليدربورد منقّح">' +
+      '<strong>إخفاء الهوية في الليدربورد (<bdi dir="ltr">anonymousIds</bdi>) وتصدير نسخة منقّحة</strong>' +
+      '<div style="font-size:.76rem;color:var(--sub)">أي رقم هنا يُمسح اسمه ورقمه الجامعي نهائياً من السيرفر ومن ملف التصدير المنقّح بينما يظل ظاهر بترتيبه ودرجته.</div>' +
+      '<div class="pg-btn-row" style="margin-top:2px">' +
+      '<input type="text" dir="ltr" data-pg-anon-draft="1" value="' + esc(state.adminAnonDraft) + '" placeholder="أدخل رقم جامعي لإخفائه" style="flex:1;min-width:160px;height:36px;padding:0 10px;border-radius:9px;border:1px solid rgba(255,255,255,.14);background:rgba(11,12,18,.88);color:var(--text);" />' +
+      '<button type="button" class="pg-btn pg-btn-sm" data-pg-act="addAnonId">+ إضافة</button>' +
+      '<button type="button" class="pg-btn pg-btn-sm pg-btn-primary" data-pg-act="exportScrubbedLeaderboard">تصدير ليدربورد منقّح (JSON)</button>' +
+      '</div>' + anonChipsHtml + '</div>';
+
     return '<section class="pg-admin-card" aria-label="إدارة ورفع شيتات الدرجات">' +
       '<div class="pg-btn-row" style="justify-content:space-between;margin-top:0">' +
       '<strong>رفع شيت درجات (PDF / Excel .xlsx / CSV)</strong>' +
@@ -469,6 +972,7 @@
       '<button type="button" class="pg-btn pg-btn-danger" data-pg-act="adminLogout">قفل الأدمن</button>' +
       '</div></div>' +
       (state.statusMsg ? '<div class="pg-alert ' + esc(state.statusKind) + '">' + esc(state.statusMsg) + '</div>' : '') +
+      anonScrubHtml +
       editSheetHtml +
       '<div class="pg-admin-grid">' +
       '<div class="pg-field"><label for="pgAdminCourseSel">المادة</label>' +
@@ -510,14 +1014,16 @@
     const initial = (profile.fullName || 'م').trim().charAt(0).toUpperCase();
 
     const idLocked = isUniversityIdLocked(profile);
+    const hasAnyOverrides = Object.keys(getEffectiveCourseOverrides(activeData)).length > 0;
     const idBar = '<div class="pg-id-bar">' +
       '<div class="pg-id-info">' +
       '<span class="pg-avatar" aria-hidden="true">' + esc(initial) + '</span>' +
       '<div class="pg-id-meta"><strong><bdi>' + esc(profile.fullName || 'طالب مسار') + '</bdi></strong>' +
-      '<span><bdi dir="ltr">ID: ' + esc(profile.universityId) + '</bdi>' +
+      '<span><bdi dir="ltr" class="tabular-nums">ID: ' + esc(profile.universityId) + '</bdi>' +
       (state.offlineUsed ? '<span class="pg-pill-offline">أوفلاين — آخر نسخة محفوظة</span>' : (idLocked ? '<span class="pg-pill-offline">مرتبط بحسابك 🔒</span>' : '<span class="pg-pill-offline">خاص بك فقط</span>')) +
       '</span></div></div>' +
       '<div class="pg-btn-row" style="margin-top:0">' +
+      (hasAnyOverrides ? '<button type="button" class="pg-btn" data-pg-act="resetAllSplits">إعادة ضبط التقسيمات</button>' : '') +
       '<button type="button" class="pg-btn" data-pg-act="editProfile">' + (idLocked ? 'تعديل الاسم' : 'تعديل البيانات') + '</button>' +
       '<button type="button" class="pg-btn" data-pg-act="refresh"' + (state.loading ? ' disabled aria-busy="true"' : '') + '>' +
       (state.loading ? '<span class="pg-spin" aria-hidden="true"></span> جاري التحديث...' : 'تحديث') + '</button>' +
@@ -527,14 +1033,14 @@
     const statusHtml = state.statusMsg ? '<div class="pg-alert ' + esc(state.statusKind) + '">' + esc(state.statusMsg) + '</div>' : '';
 
     const kpisHtml = '<div class="pg-kpis">' +
-      '<div class="pg-kpi"><small>المجموع التراكمي</small><strong><bdi dir="ltr">' + esc(summary.totalEarned) + ' / ' + esc(summary.totalGradedMax) + '</bdi></strong></div>' +
-      '<div class="pg-kpi"><small>النسبة العامة</small><strong style="color:' + pctColor(summary.percentage) + '">' + esc(summary.percentage) + '%</strong></div>' +
-      '<div class="pg-kpi"><small>التقييمات المرصودة</small><strong>' + esc(summary.assessmentCount) + '</strong></div>' +
-      '<div class="pg-kpi"><small>المواد التي بها درجات</small><strong>' + esc(summary.courseCount) + '</strong></div>' +
+      '<div class="pg-kpi"><small>المجموع التراكمي</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(summary.totalEarned) + ' / ' + esc(summary.totalGradedMax) + '</bdi></strong></div>' +
+      '<div class="pg-kpi"><small>النسبة العامة</small><strong style="color:' + pctColor(summary.percentage) + '"><bdi dir="ltr" class="tabular-nums">' + esc(summary.percentage) + '%</bdi></strong></div>' +
+      '<div class="pg-kpi"><small>التقييمات المرصودة</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(summary.assessmentCount) + '</bdi></strong></div>' +
+      '<div class="pg-kpi"><small>المواد التي بها درجات</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(summary.courseCount) + '</bdi></strong></div>' +
       '</div>';
 
     const gridHtml = cards.length
-      ? '<div class="pg-courses-grid">' + cards.map(renderCourseCard).join('') + '</div>'
+      ? '<div class="pg-courses-grid">' + cards.map((c) => renderCourseCard(c, activeData)).join('') + '</div>'
       : '<div class="pg-pending-note">لا توجد درجات منشورة لرقمك الجامعي (' + esc(profile.universityId) + ') حتى الآن. عند نشر الأدمن لشيت أي مادة ستظهر درجاتك هنا تلقائياً.</div>';
 
     return '<div class="pg-wrap">' + idBar + statusHtml + kpisHtml + gridHtml + '</div>';
@@ -640,6 +1146,11 @@
       const data = await resp.json().catch(() => ({}));
       if (resp.ok && data.ok) {
         state.adminSheets = Array.isArray(data.sheets) ? data.sheets : [];
+        try {
+          const ar = await fetch('/api/grades/admin/anonymous-ids', { headers: apiHeaders() });
+          const ad = await ar.json().catch(() => ({}));
+          if (ar.ok && ad.ok && Array.isArray(ad.anonymousIds)) state.adminAnonymousIds = ad.anonymousIds;
+        } catch {}
       } else if (resp.status === 401 || resp.status === 403) {
         clearAdminSession('انتهت جلسة الأدمن — سجّل الدخول مجدداً.');
       } else {
@@ -690,6 +1201,107 @@
         state.editingProfile = true; state.statusMsg = ''; triggerRender();
       } else if (act === 'cancelEditProfile') {
         state.editingProfile = false; state.statusMsg = ''; triggerRender();
+      } else if (act === 'toggleSplitEditor' && v) {
+        if (state.openSplitEditorCid === v) {
+          state.openSplitEditorCid = '';
+        } else {
+          state.openSplitEditorCid = v;
+          const activeData = state.data || loadOfflineCache() || {};
+          const overrides = getEffectiveCourseOverrides(activeData);
+          const ov = overrides[v];
+          const baseCfg = activeData.courseAnalytics && activeData.courseAnalytics[v] && activeData.courseAnalytics[v].config;
+          state.splitDrafts[v] = {
+            cw: fmtNum(ov ? ov.officialCourseworkMax : (baseCfg ? baseCfg.officialCourseworkMax : 60)),
+            fn: fmtNum(ov ? ov.officialFinalMax : (baseCfg ? baseCfg.officialFinalMax : 40)),
+            err: '',
+          };
+        }
+        triggerRender();
+      } else if (act === 'closeSplitEditor') {
+        state.openSplitEditorCid = '';
+        triggerRender();
+      } else if (act === 'toggleCourseStats' && v) {
+        if (state.expandedStatsCids.has(v)) state.expandedStatsCids.delete(v);
+        else state.expandedStatsCids.add(v);
+        triggerRender();
+      } else if (act === 'applySplitPreset' && v) {
+        const parts = String(v).split('|');
+        const cid = parts[0];
+        const cwVal = Number(parts[1]);
+        const fnVal = Number(parts[2]);
+        if (cid && CANON_ID_RE.test(cid) && cwVal > 0 && fnVal >= 0) {
+          state.splitDrafts[cid] = { cw: fmtNum(cwVal), fn: fmtNum(fnVal), err: '' };
+          await saveCourseSplitOverride(cid, cwVal, fnVal, triggerRender);
+        }
+      } else if (act === 'saveSplitConfig' && v) {
+        const draft = state.splitDrafts[v] || { cw: '', fn: '', err: '' };
+        const cwVal = Number(toAsciiDigits(draft.cw).replace(',', '.'));
+        const fnVal = Number(toAsciiDigits(draft.fn).replace(',', '.'));
+        if (!Number.isFinite(cwVal) || cwVal <= 0 || cwVal > 1000) {
+          draft.err = 'أعمال السنة يجب أن تكون أكبر من 0 وحتى 1000.';
+          state.splitDrafts[v] = draft;
+          triggerRender();
+          return;
+        }
+        if (!Number.isFinite(fnVal) || fnVal < 0 || fnVal > 1000) {
+          draft.err = 'درجة الفاينال يجب أن تكون 0 أو أكثر وحتى 1000.';
+          state.splitDrafts[v] = draft;
+          triggerRender();
+          return;
+        }
+        draft.err = '';
+        state.splitDrafts[v] = draft;
+        await saveCourseSplitOverride(v, cwVal, fnVal, triggerRender);
+      } else if (act === 'resetCourseSplit' && v) {
+        await resetCourseSplitOverride(v, triggerRender);
+      } else if (act === 'resetAllSplits') {
+        await resetCourseSplitOverride('', triggerRender);
+      } else if (act === 'autoSplitFromSheets' && v) {
+        const activeData = state.data || loadOfflineCache() || {};
+        const card = ((activeData && activeData.courses) || []).find((c) => {
+          const eng = global.MasarGradingEngine;
+          const cc = c.canonicalCourseId || (eng && eng.resolveCanonicalCourseId ? eng.resolveCanonicalCourseId(c.courseName, c.courseCode, c.courseId) : '');
+          return cc === v;
+        });
+        if (card) {
+          const an = resolveCardAnalytics(card, activeData);
+          const cwAuto = an.cwSheetMax > 0 ? an.cwSheetMax : an.cwMax;
+          const fnAuto = an.fnSheetMax >= 0 ? an.fnSheetMax : 0;
+          state.splitDrafts[v] = { cw: fmtNum(cwAuto), fn: fmtNum(fnAuto), err: '' };
+          await saveCourseSplitOverride(v, cwAuto, fnAuto, triggerRender);
+        }
+      } else if (act === 'moveAssessmentBucket' && v) {
+        const parts = String(v).split('|');
+        const shId = parts[0];
+        const cid = parts[1];
+        const targetCat = parts[2] === 'final' ? 'final' : 'coursework';
+        if (shId && cid) {
+          await moveAssessmentToBucket(shId, cid, targetCat, triggerRender);
+        }
+      } else if (act === 'copyCourseSummary' && v) {
+        const activeData = state.data || loadOfflineCache() || {};
+        const entry = activeData.courseAnalytics && activeData.courseAnalytics[v];
+        const eng = global.MasarGradingEngine;
+        if (entry && entry.stats && eng && typeof eng.buildShareableCourseSummary === 'function') {
+          const text = eng.buildShareableCourseSummary({ config: entry.config || {}, stats: entry.stats }, 'ar');
+          try {
+            if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(text);
+            } else if (typeof document !== 'undefined') {
+              const ta = document.createElement('textarea');
+              ta.value = text;
+              ta.style.position = 'fixed';
+              ta.style.opacity = '0';
+              document.body.appendChild(ta);
+              ta.select();
+              document.execCommand('copy');
+              ta.remove();
+            }
+            notifyToast('تم نسخ ملخص المادة ✓');
+          } catch {
+            notifyToast('تعذر النسخ التلقائي — حاول مرة أخرى.');
+          }
+        }
       } else if (act === 'refresh') {
         await refreshFromServer(triggerRender, { manual: true });
       } else if (act === 'editSheet' && v) {
@@ -872,6 +1484,74 @@
         state.statusMsg = '';
         state.adminError = '';
         if (state.showAdmin && state.adminToken) await loadAdminSheets(triggerRender);
+        triggerRender();
+      } else if (act === 'addAnonId') {
+        const cleanId = normalizeClientUniversityId(state.adminAnonDraft);
+        if (!cleanId) {
+          state.statusMsg = 'أدخل رقم جامعي صحيح (4 إلى 15 خانة) لإخفائه.';
+          state.statusKind = 'err';
+          triggerRender();
+          return;
+        }
+        try {
+          const resp = await fetch('/api/grades/admin/anonymous-ids', {
+            method: 'POST',
+            headers: apiHeaders(),
+            body: JSON.stringify({ add: cleanId }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data.ok) {
+            state.adminAnonymousIds = Array.isArray(data.anonymousIds) ? data.anonymousIds : [];
+            state.adminAnonDraft = '';
+            state.statusMsg = 'تمت إضافة الرقم الجامعي إلى قائمة الإخفاء ✓';
+            state.statusKind = 'ok';
+          } else {
+            state.statusMsg = data.error || 'تعذر تحديث قائمة الإخفاء.';
+            state.statusKind = 'err';
+          }
+        } catch {
+          state.statusMsg = 'تعذر الاتصال بالسيرفر.';
+          state.statusKind = 'err';
+        }
+        triggerRender();
+      } else if (act === 'removeAnonId' && v) {
+        try {
+          const resp = await fetch('/api/grades/admin/anonymous-ids', {
+            method: 'POST',
+            headers: apiHeaders(),
+            body: JSON.stringify({ remove: v }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data.ok) {
+            state.adminAnonymousIds = Array.isArray(data.anonymousIds) ? data.anonymousIds : [];
+            state.statusMsg = 'تمت إزالة الرقم الجامعي من قائمة الإخفاء ✓';
+            state.statusKind = 'ok';
+          }
+        } catch {}
+        triggerRender();
+      } else if (act === 'exportScrubbedLeaderboard') {
+        try {
+          const resp = await fetch('/api/grades/admin/leaderboard-export?t=' + Date.now(), { headers: apiHeaders() });
+          if (resp.ok) {
+            const blob = await resp.blob();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'masar-leaderboard-scrubbed.json';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            state.statusMsg = 'تم تصدير الليدربورد المنقّح بنجاح ✓';
+            state.statusKind = 'ok';
+          } else {
+            state.statusMsg = 'تعذر تصدير الليدربورد المنقّح.';
+            state.statusKind = 'err';
+          }
+        } catch {
+          state.statusMsg = 'تعذر الاتصال بالسيرفر للتصدير.';
+          state.statusKind = 'err';
+        }
         triggerRender();
       } else if (act === 'adminLogout') {
         clearAdminSession('');
@@ -1260,6 +1940,35 @@
     document.addEventListener('input', (ev) => {
       const t = ev.target;
       if (!t || !t.dataset) return;
+      if (t.dataset.pgAnonDraft === '1') {
+        state.adminAnonDraft = t.value;
+        return;
+      }
+      if (t.dataset.pgSplitSlider) {
+        const parts = String(t.dataset.pgSplitSlider).split('|');
+        const cid = parts[0];
+        const totalCap = Number(parts[1]) || 100;
+        const cwNum = getRound2(Number(t.value));
+        const fnNum = getRound2(Math.max(0, totalCap - cwNum));
+        if (CANON_ID_RE.test(cid)) {
+          state.splitDrafts[cid] = { cw: fmtNum(cwNum), fn: fmtNum(fnNum), err: '' };
+          const cwInp = document.querySelector('[data-pg-split-cw="' + cid + '"]');
+          const fnInp = document.querySelector('[data-pg-split-fn="' + cid + '"]');
+          if (cwInp) cwInp.value = fmtNum(cwNum);
+          if (fnInp) fnInp.value = fmtNum(fnNum);
+        }
+        return;
+      }
+      if (t.dataset.pgSplitCw && CANON_ID_RE.test(t.dataset.pgSplitCw)) {
+        const cid = t.dataset.pgSplitCw;
+        state.splitDrafts[cid] = { ...(state.splitDrafts[cid] || { fn: '40', err: '' }), cw: t.value, err: '' };
+        return;
+      }
+      if (t.dataset.pgSplitFn && CANON_ID_RE.test(t.dataset.pgSplitFn)) {
+        const cid = t.dataset.pgSplitFn;
+        state.splitDrafts[cid] = { ...(state.splitDrafts[cid] || { cw: '60', err: '' }), fn: t.value, err: '' };
+        return;
+      }
       if (t.dataset.pgEditSearch === '1') {
         state.editSearch = t.value;
         if (ev.isComposing) return;
@@ -1355,6 +2064,189 @@
         }
       }
     });
+
+    // HTML5 Drag & Drop between Coursework and Final buckets
+    document.addEventListener('dragstart', (ev) => {
+      const row = ev.target && ev.target.closest ? ev.target.closest('[data-pg-drag-sheet]') : null;
+      if (!row) return;
+      state.dragSheetPayload = String(row.dataset.pgDragSheet || '');
+      row.classList.add('is-dragging');
+      try { ev.dataTransfer.setData('text/plain', state.dragSheetPayload); ev.dataTransfer.effectAllowed = 'move'; } catch {}
+    });
+    document.addEventListener('dragend', () => {
+      state.dragSheetPayload = '';
+      if (typeof document !== 'undefined') {
+        document.querySelectorAll('.is-dragging,.is-drag-over').forEach((el) => el.classList.remove('is-dragging', 'is-drag-over'));
+      }
+    });
+    document.addEventListener('dragover', (ev) => {
+      const zone = ev.target && ev.target.closest ? ev.target.closest('[data-pg-drop-bucket]') : null;
+      if (!zone || !state.dragSheetPayload) return;
+      const dParts = state.dragSheetPayload.split('|');
+      const zParts = String(zone.dataset.pgDropBucket || '').split('|');
+      if (dParts[1] !== zParts[0]) return;
+      ev.preventDefault();
+      zone.classList.add('is-drag-over');
+    });
+    document.addEventListener('dragleave', (ev) => {
+      const zone = ev.target && ev.target.closest ? ev.target.closest('[data-pg-drop-bucket]') : null;
+      if (zone) zone.classList.remove('is-drag-over');
+    });
+    document.addEventListener('drop', async (ev) => {
+      const zone = ev.target && ev.target.closest ? ev.target.closest('[data-pg-drop-bucket]') : null;
+      if (!zone || !state.dragSheetPayload) return;
+      const dParts = state.dragSheetPayload.split('|');
+      const zParts = String(zone.dataset.pgDropBucket || '').split('|');
+      zone.classList.remove('is-drag-over');
+      if (dParts[1] !== zParts[0]) return;
+      ev.preventDefault();
+      const shId = dParts[0];
+      const cid = zParts[0];
+      const targetCat = zParts[1] === 'final' ? 'final' : 'coursework';
+      state.dragSheetPayload = '';
+      if (shId && cid) await moveAssessmentToBucket(shId, cid, targetCat, triggerRender);
+    });
+  }
+
+  async function moveAssessmentToBucket(sheetId, cid, targetCat, onUpdate) {
+    const cleanCat = targetCat === 'final' ? 'final' : 'coursework';
+    state.localAssessmentCategories = { ...state.localAssessmentCategories, [sheetId]: cleanCat };
+    saveLocalAssessmentCategories(state.localAssessmentCategories);
+    if (state.data && typeof state.data === 'object') {
+      state.data.assessmentCategories = { ...(state.data.assessmentCategories || {}), [sheetId]: cleanCat };
+      saveOfflineCache(state.data);
+    }
+    if (!isDesktopServerMode()) {
+      notifyToast(cleanCat === 'final' ? 'تم نقل التقييم إلى الفاينال محلياً ✓' : 'تم نقل التقييم إلى أعمال السنة محلياً ✓');
+      if (onUpdate) onUpdate();
+      return;
+    }
+    if (onUpdate) onUpdate();
+    try {
+      const resp = await fetch('/api/grades/assessment-category', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          sheetId,
+          canonicalCourseId: cid,
+          category: cleanCat,
+          autoUpdateSplit: true,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.ok) {
+        state.localAssessmentCategories = sanitizeAssessmentCategoriesMap(data.assessmentCategories);
+        saveLocalAssessmentCategories(state.localAssessmentCategories);
+        state.localCourseConfigs = sanitizeCourseConfigsMap(data.courseGradeConfigs);
+        saveLocalCourseConfigs(state.localCourseConfigs);
+        if (state.data && typeof state.data === 'object') {
+          state.data.assessmentCategories = data.assessmentCategories || {};
+          state.data.courseGradeConfigs = data.courseGradeConfigs || {};
+          state.data.courseAnalytics = data.courseAnalytics || {};
+          saveOfflineCache(state.data);
+        }
+        notifyToast(cleanCat === 'final' ? 'نُقل إلى الفاينال وأُعيد حساب المجموع تلقائياً ✓' : 'نُقل إلى أعمال السنة وأُعيد حساب المجموع تلقائياً ✓');
+      } else {
+        notifyToast(data.error || 'تعذر نقل التقييم على السيرفر.');
+      }
+    } catch {
+      notifyToast('تم النقل محلياً على هذا الجهاز ✓');
+    }
+    if (onUpdate) onUpdate();
+  }
+
+  async function saveCourseSplitOverride(cid, cwVal, fnVal, onUpdate) {
+    const cw = getRound2(cwVal);
+    const fn = getRound2(fnVal);
+    state.localCourseConfigs = { ...state.localCourseConfigs, [cid]: { officialCourseworkMax: cw, officialFinalMax: fn } };
+    saveLocalCourseConfigs(state.localCourseConfigs);
+    if (state.data && typeof state.data === 'object') {
+      state.data.courseGradeConfigs = { ...(state.data.courseGradeConfigs || {}), [cid]: { officialCourseworkMax: cw, officialFinalMax: fn } };
+      saveOfflineCache(state.data);
+    }
+    state.openSplitEditorCid = '';
+    const sum = getRound2(cw + fn);
+    const note = sum !== 100 ? (' (مجموع مخصّص: ' + fmtNum(sum) + ')') : '';
+    if (!isDesktopServerMode()) {
+      notifyToast('تم حفظ التقسيمة محلياً على هذا الجهاز ✓' + note);
+      if (onUpdate) onUpdate();
+      return;
+    }
+    if (onUpdate) onUpdate();
+    try {
+      const resp = await fetch('/api/grades/course-config', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify({
+          canonicalCourseId: cid,
+          officialCourseworkMax: cw,
+          officialFinalMax: fn,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.ok) {
+        state.localCourseConfigs = sanitizeCourseConfigsMap(data.courseGradeConfigs);
+        saveLocalCourseConfigs(state.localCourseConfigs);
+        if (state.data && typeof state.data === 'object') {
+          state.data.courseGradeConfigs = data.courseGradeConfigs || {};
+          state.data.courseAnalytics = data.courseAnalytics || {};
+          saveOfflineCache(state.data);
+        }
+        notifyToast('تم حفظ التقسيمة وتحديث الإحصائيات ✓' + note);
+      } else {
+        notifyToast(data.error || 'تعذر حفظ التقسيمة على السيرفر — محفوظة محلياً.');
+      }
+    } catch {
+      notifyToast('تم حفظ التقسيمة محلياً على هذا الجهاز ✓' + note);
+    }
+    if (onUpdate) onUpdate();
+  }
+
+  async function resetCourseSplitOverride(cid, onUpdate) {
+    const nextLocal = { ...state.localCourseConfigs };
+    if (cid) delete nextLocal[cid];
+    else {
+      for (const k of Object.keys(nextLocal)) delete nextLocal[k];
+    }
+    state.localCourseConfigs = nextLocal;
+    saveLocalCourseConfigs(nextLocal);
+    if (state.data && typeof state.data === 'object') {
+      const nextSrv = { ...(state.data.courseGradeConfigs || {}) };
+      if (cid) delete nextSrv[cid];
+      else {
+        for (const k of Object.keys(nextSrv)) delete nextSrv[k];
+      }
+      state.data.courseGradeConfigs = nextSrv;
+      saveOfflineCache(state.data);
+    }
+    state.openSplitEditorCid = '';
+    if (!isDesktopServerMode()) {
+      notifyToast(cid ? 'تمت إعادة ضبط تقسيمة المادة ✓' : 'تمت إعادة ضبط جميع التقسيمات ✓');
+      if (onUpdate) onUpdate();
+      return;
+    }
+    if (onUpdate) onUpdate();
+    try {
+      const resp = await fetch('/api/grades/course-config', {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify(cid ? { reset: true, canonicalCourseId: cid } : { reset: true }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.ok) {
+        state.localCourseConfigs = sanitizeCourseConfigsMap(data.courseGradeConfigs);
+        saveLocalCourseConfigs(state.localCourseConfigs);
+        if (state.data && typeof state.data === 'object') {
+          state.data.courseGradeConfigs = data.courseGradeConfigs || {};
+          state.data.courseAnalytics = data.courseAnalytics || {};
+          saveOfflineCache(state.data);
+        }
+        notifyToast(cid ? 'تمت إعادة ضبط تقسيمة المادة ✓' : 'تمت إعادة ضبط جميع التقسيمات ✓');
+      }
+    } catch {
+      notifyToast('تمت إعادة الضبط محلياً ✓');
+    }
+    if (onUpdate) onUpdate();
   }
 
   global.MasarPersonalGrades = {

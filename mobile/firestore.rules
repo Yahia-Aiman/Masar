@@ -203,6 +203,21 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
+    // Scrubbed Public Leaderboard Hub (signed-in read only, admin-writable only)
+    match /public/leaderboard {
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && request.resource.data.keys().hasAll(['payloadJson', 'version', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['payloadJson', 'version', 'updatedAt'])
+        && request.resource.data.version is int
+        && request.resource.data.updatedAt is string
+        && request.resource.data.updatedAt.size() <= 40
+        && request.resource.data.payloadJson is string
+        && request.resource.data.payloadJson.size() <= 900000;
+      allow delete: if isAdmin();
+    }
+
     // Permanent 1-to-1 Google Account <-> University ID binding (immutable by student, admin-deletable only)
     match /student_grade_links/{userId} {
       allow get: if isAdmin() || (isSignedIn() && request.auth.uid == userId);

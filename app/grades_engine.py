@@ -107,25 +107,79 @@ def _clean_text(raw) -> str:
     return s
 
 
+_REV_ARABIC_WORDS = frozenset({
+    "دمحم", "دمحأ", "دمحا", "دومحم", "يفطصم", "ىفطصم", "نسح", "نيسح", "دلاخ", "فسوي", "ميهاربا", "ميهاربإ",
+    "يلع", "ىلع", "رمع", "ورمع", "ديس", "ديمح", "نمحر", "لادبع", "للها", "نيدلا", "حلاص", "لامك", "ميرم",
+    "ميرك", "فيس", "ماشه", "ميلس", "ناضمر", "هعمج", "ةعمج", "نابعش", "هدبع", "نميا", "نميأ", "يحي", "ىيحي",
+    "ديلو", "رساي", "دايز", "فرشا", "فرشأ", "ماسح", "ناميلس", "ليعامسا", "ليعامسإ", "قراط", "يربص", "ديعس",
+    "دعس", "ريمس", "يماس", "دجام", "نيمأ", "نيما", "قيفش", "رضخ", "شيورد", "يحتف", "ىحتف", "مزاح", "نامثع",
+    "داؤف", "لامج", "لالج", "لضف", "يسرم", "ىسرم", "يسوم", "ىسوم", "قداص", "يمار", "يداش", "يداف", "ردان",
+    "رصان", "رصن", "ليبن", "عيبر", "دماح", "ظفاح", "نيمساي", "دولخ", "اراس", "هرون", "ةراس", "رامع", "لئاو",
+    "يركش", "لماع", "هماسا", "ةماسا", "ةماسأ", "همطاف", "ةمطاف", "نينح", "هورم", "ةورم", "ىملس", "ىدن",
+    "دبع", "ديسلا", "نمي", "رماع", "فطاع", "يضار", "ملاس", "ةريما", "هريما", "ةنيمأ", "هنم", "ةنم", "انيد",
+    "اهن", "ىهن", "انر", "بلاط", "مسا", "عماج", "مقر", "عومجم", "نسيع", "ىسيع", "انيم", "ميهف", "يدجم",
+    "نيد", "هللا", "هعمج", "نمحرلا", "ميلحلا", "زيزعلا",
+})
+_NORM_ARABIC_WORDS = frozenset({
+    "محمد", "احمد", "أحمد", "محمود", "مصطفى", "مصطفي", "حسن", "حسين", "خالد", "يوسف", "ابراهيم", "إبراهيم",
+    "علي", "على", "عمر", "عمرو", "سيد", "السيد", "عبد", "عبدالله", "عبدالرحمن", "عبدالحميد", "عبدالعزيز",
+    "الله", "الدين", "صلاح", "كمال", "مريم", "كريم", "سيف", "هشام", "سليم", "رمضان", "جمعه", "جمعة", "شعبان",
+    "عبده", "ايمن", "أيمن", "يحيى", "يحيي", "يحي", "وليد", "ياسر", "زياد", "اشرف", "أشرف", "حسام", "سليمان",
+    "اسماعيل", "إسماعيل", "طارق", "صبري", "سعيد", "سعد", "سمير", "سامي", "ماجد", "امين", "أمين", "شفيق",
+    "خضر", "درويش", "فتحي", "حازم", "عثمان", "فؤاد", "جمال", "جلال", "فضل", "مرسي", "موسي", "موسى", "صادق",
+    "رامي", "شادي", "فادي", "نادر", "ناصر", "نصر", "نبيل", "ربيع", "حامد", "حافظ", "ياسمين", "خلود", "سارة",
+    "نورهان", "نور", "عمار", "وائل", "شكري", "عادل", "اسامة", "أسامة", "فاطمة", "حنين", "مروة",
+    "سلمى", "ندى", "عيسى", "مينا", "فهيم", "مجدي", "اميرة", "أميرة", "منه", "منة", "دينا", "نهى", "رنا",
+    "عبدالحليم", "عبدالمجيد", "عبدالفتاح", "عبدالكريم", "عبداللطيف", "عبدالقادر", "عبدالراضي", "عبدالستار",
+})
+
+
+def _score_arabic_direction(s: str) -> tuple:
+    """Returns (rev_score, norm_score) for detecting visual-order reversed Arabic PDF text."""
+    words = [re.sub(r"[^\u0600-\u06FF]", "", w) for w in str(s or "").split()]
+    words = [w for w in words if w]
+    if not words:
+        return 0, 0
+    rv = 0
+    nm = 0
+    for w in words:
+        if w in _REV_ARABIC_WORDS or any(w.endswith(suf) for suf in ("لادبع", "للها", "هللا", "نيدلا", "نمحرلا")):
+            rv += 2
+        if w[0] in ("ة", "ى", "ئ"):
+            rv += 2
+        if len(w) >= 4 and w.endswith("لا") and not w.endswith(("علا", "هلا", "نجلا")):
+            rv += 1
+        if w in _NORM_ARABIC_WORDS or w.startswith(("ال", "عبد")):
+            nm += 2
+        if len(w) >= 3 and w[-1] in ("ة", "ى"):
+            nm += 1
+    return rv, nm
+
+
+def _cleanup_arabic_ligatures(s: str) -> str:
+    s = re.sub(r"\bعبداللها\b", "عبدالله", s)
+    s = re.sub(r"\bاهلل\b", "الله", s)
+    return s
+
+
 def _looks_reversed_arabic(s: str) -> bool:
     """Heuristic for reversed Arabic words extracted from older PDF text streams."""
-    if not re.search(r"[\u0600-\u06FF]{3,}", s):
+    if not re.search(r"[\u0600-\u06FF]{2,}", s):
         return False
-    reversed_markers = ("دمحأ", "دمحم", "ديمح", "يلع", "رمع", "ديس", "بلاط", "مسا", "عماج", "مقر", "عومجم")
-    normal_markers = ("احمد", "أحمد", "محمد", "علي", "عمر", "سيد", "عبد", "اسم", "طالب", "الجامعي", "الرقم", "محمود", "يوسف", "مصطفى", "ابراهيم", "إبراهيم")
-    rev_hits = sum(1 for m in reversed_markers if m in s)
-    norm_hits = sum(1 for m in normal_markers if m in s)
-    return rev_hits >= 2 and rev_hits > norm_hits
+    rv, nm = _score_arabic_direction(s)
+    return rv > nm
 
 
-def normalize_student_name(raw) -> str:
+def normalize_student_name(raw, force_if_ambiguous: bool = False) -> str:
     s = _clean_text(raw)
     if not s:
         return ""
-    if _looks_reversed_arabic(s):
+    rv, nm = _score_arabic_direction(s)
+    if rv > nm or (force_if_ambiguous and nm == 0 and re.search(r"[\u0600-\u06FF]{2,}", s)):
         words = s.split(" ")
         if all(re.search(r"[\u0600-\u06FF]", w) for w in words):
             s = " ".join(w[::-1] for w in reversed(words))
+        s = _cleanup_arabic_ligatures(s)
     return re.sub(r"\s+", " ", s).strip()[:160]
 
 
@@ -1133,6 +1187,7 @@ def sanitize_personal_grades_cache(raw):
         raw_cname_clean = _clean_text(c.get("courseName") or "")
         raw_cname_key = raw_cname_clean.lower()
         clean_cid = _clean_text(c.get("courseId") or "")[:80]
+        clean_canon = re.sub(r"[^a-z0-9_-]+", "-", str(c.get("canonicalCourseId") or "").lower()).strip("-")[:80]
         card = {
             "courseId": clean_cid,
             "courseName": (raw_cname_clean or "مادة")[:160],
@@ -1144,6 +1199,8 @@ def sanitize_personal_grades_cache(raw):
             "percentage": max(0.0, min(1000.0, _finite_float(c.get("percentage"), 0.0))),
             "hasPublishedGrades": bool(c.get("hasPublishedGrades") and clean_assess),
         }
+        if clean_canon:
+            card["canonicalCourseId"] = clean_canon
         dedup_key = f"name:{raw_cname_key}" if raw_cname_key else (f"id:{clean_cid}" if clean_cid else f"idx:{idx}")
         if dedup_key not in deduped_courses:
             deduped_courses[dedup_key] = card
@@ -1197,7 +1254,37 @@ def sanitize_personal_grades_cache(raw):
             "assessmentCount": max(0, int(_finite_float(s_raw.get("assessmentCount"), 0))),
             "courseCount": max(0, int(_finite_float(s_raw.get("courseCount"), 0))),
         }
-    return {
+    clean_cfgs = {}
+    raw_cfgs = raw.get("courseGradeConfigs")
+    if isinstance(raw_cfgs, dict):
+        for k, v in list(raw_cfgs.items())[:50]:
+            ck = re.sub(r"[^a-z0-9_-]+", "-", str(k or "").lower()).strip("-")[:80]
+            if not ck or not isinstance(v, dict):
+                continue
+            cw = _finite_float(v.get("officialCourseworkMax"), 0.0)
+            fn = _finite_float(v.get("officialFinalMax"), -1.0)
+            if 0 < cw <= 1000 and 0 <= fn <= 1000:
+                clean_cfgs[ck] = {"officialCourseworkMax": cw, "officialFinalMax": fn}
+
+    clean_analytics = {}
+    raw_an = raw.get("courseAnalytics")
+    if isinstance(raw_an, dict):
+        for k, entry in list(raw_an.items())[:30]:
+            ck = re.sub(r"[^a-z0-9_-]+", "-", str(k or "").lower()).strip("-")[:80]
+            if not ck or not isinstance(entry, dict):
+                continue
+            cfg_in = entry.get("config") if isinstance(entry.get("config"), dict) else {}
+            st_in = entry.get("stats") if isinstance(entry.get("stats"), dict) else {}
+            stu_in = entry.get("student") if isinstance(entry.get("student"), dict) else None
+            # Strip any unexpected peer `records` or internal `_real*` fields
+            cfg_clean = {kk: vv for kk, vv in cfg_in.items() if kk != "records" and not str(kk).startswith("_")}
+            st_clean = {kk: vv for kk, vv in st_in.items() if kk != "records" and not str(kk).startswith("_")}
+            stu_clean = None
+            if stu_in is not None:
+                stu_clean = {kk: vv for kk, vv in stu_in.items() if kk not in ("records", "studentName", "studentId", "displayName") and not str(kk).startswith("_")}
+            clean_analytics[ck] = {"config": cfg_clean, "stats": st_clean, "student": stu_clean}
+
+    result = {
         "ok": True,
         "needsOnboarding": bool(raw.get("needsOnboarding") or not profile["universityId"]),
         "profile": profile,
@@ -1205,3 +1292,13 @@ def sanitize_personal_grades_cache(raw):
         "summary": summary,
         "syncedAt": str(raw.get("syncedAt") or _iso_now()).strip()[:60],
     }
+    if clean_cfgs:
+        result["courseGradeConfigs"] = clean_cfgs
+    raw_cats = raw.get("assessmentCategories")
+    if isinstance(raw_cats, dict):
+        clean_cats = {str(k)[:80]: str(v).strip().lower() for k, v in list(raw_cats.items())[:500] if str(v).strip().lower() in ("coursework", "final")}
+        if clean_cats:
+            result["assessmentCategories"] = clean_cats
+    if clean_analytics:
+        result["courseAnalytics"] = clean_analytics
+    return result

@@ -42,6 +42,7 @@ ALLOWED_APP_PY_FILES = (
     "cloud_storage_engine.py",
     "error_engine.py",
     "grades_engine.py",
+    "grading_leaderboard_engine.py",
     "health_engine.py",
     "masar_ai_guardian.py",
     "onedrive_watcher.py",

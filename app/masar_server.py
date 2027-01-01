@@ -57,6 +57,7 @@ import release_builder  # noqa: E402
 import secret_store  # noqa: E402
 import sync_queue_engine  # noqa: E402
 import grades_engine
+import grading_leaderboard_engine  # noqa: E402
 try:
     import masar_ai_guardian
 except Exception:
@@ -739,6 +740,9 @@ def default_db() -> dict:
             "focusSession": None,
             "displayName": "مسار",
             "studentProfile": {"fullName": "", "universityId": "", "updatedAt": ""},
+            "courseGradeConfigs": {},
+            "assessmentCategories": {},
+            "anonymousStudentIds": [],
             "activeSemesterId": sem_id,
             "soundEnabled": True,
             "desktopNotificationsEnabled": True,
@@ -906,6 +910,123 @@ def normalize_whatsapp_chats(raw_chats) -> dict:
     return out
 
 
+def _sanitize_course_grade_configs(raw) -> dict:
+    """Validates per-course official split overrides (`{canonicalCourseId: {officialCourseworkMax, officialFinalMax}}`)."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in list(raw.items())[:50]:
+        ck = re.sub(r"[^a-z0-9_-]+", "-", str(k or "").lower()).strip("-")[:80]
+        if not ck or not isinstance(v, dict):
+            continue
+        try:
+            cw = float(v.get("officialCourseworkMax"))
+            fn = float(v.get("officialFinalMax"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(cw) and 0 < cw <= 1000 and math.isfinite(fn) and 0 <= fn <= 1000:
+            out[ck] = {
+                "officialCourseworkMax": grading_leaderboard_engine.round2(cw),
+                "officialFinalMax": grading_leaderboard_engine.round2(fn),
+            }
+    return out
+
+
+def _sanitize_assessment_categories(raw) -> dict:
+    """Maps `sheetId -> 'coursework' | 'final'` cleanly."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in list(raw.items())[:500]:
+        sid = str(k or "").strip()[:80]
+        cat = str(v or "").strip().lower()
+        if sid and cat in ("coursework", "final"):
+            out[sid] = cat
+    return out
+
+
+def _build_personal_course_analytics(db: dict, student_id: str, courses: list = None) -> tuple:
+    """
+    Computes privacy-strict per-course analytics for the active student ONLY:
+    returns `(analytics_by_canonical_id, sanitized_overrides)` where each entry holds
+    `config`, aggregate `stats` (incl. histogram/passCount/topTierCount), and `student`
+    (ONLY the active student's normalized metrics — ZERO peer names/IDs/scores).
+    """
+    settings = (db or {}).get("settings") or {}
+    overrides = _sanitize_course_grade_configs(settings.get("courseGradeConfigs"))
+    cats = _sanitize_assessment_categories(settings.get("assessmentCategories"))
+    lb = grading_leaderboard_engine.compute_leaderboard_from_masar_sheets(
+        (db or {}).get("gradeSheets") or [],
+        courses=courses,
+        user_overrides=overrides,
+        assessment_categories=cats,
+    )
+    norm_sid = grading_leaderboard_engine.normalize_student_id(student_id)
+    analytics = {}
+    for cres in (lb.get("courses") or []):
+        cid = cres["canonicalCourseId"]
+        stu_metrics = None
+        if norm_sid:
+            for rec in (cres.get("records") or []):
+                rec_id = grading_leaderboard_engine.normalize_student_id(rec.get("_realId") or rec.get("studentId") or "")
+                if rec_id == norm_sid or rec.get("studentKey") == norm_sid:
+                    stu_metrics = {
+                        "rawScore": rec.get("rawScore"),
+                        "effectiveScore": rec.get("effectiveScore"),
+                        "effectiveMax": rec.get("effectiveMax"),
+                        "overflowBonus": rec.get("overflowBonus"),
+                        "finalScore": rec.get("finalScore"),
+                        "officialFinalScore": rec.get("officialFinalScore"),
+                        "totalOfficialCourseScore": rec.get("totalOfficialCourseScore"),
+                        "totalOfficialCourseMax": rec.get("totalOfficialCourseMax"),
+                        "courseRank": rec.get("courseRank"),
+                        "courseCohortSize": rec.get("courseCohortSize"),
+                        "coursePercentile": rec.get("coursePercentile"),
+                        "deltaFromEffectiveAvg": rec.get("deltaFromEffectiveAvg"),
+                        "warnings": list(rec.get("warnings") or [])[:10],
+                    }
+                    break
+        analytics[cid] = {
+            "config": cres["config"],
+            "stats": cres["stats"],
+            "student": stu_metrics,
+        }
+    return analytics, overrides
+
+
+def _sanitize_anonymous_student_ids(raw) -> list:
+    """Normalizes, deduplicates, sorts, and caps the admin/server anonymous student ID list."""
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out = set()
+    for item in raw:
+        nid = grading_leaderboard_engine.normalize_student_id(item)
+        if nid:
+            out.add(nid)
+        if len(out) >= 500:
+            break
+    return sorted(out)
+
+
+def _build_viewer_token_map(viewer_id: str, payload: dict, anon_ids: list) -> dict:
+    """
+    Returns per-scope opaque tokens ONLY for the authenticated active viewer when anonymous,
+    so the viewer can recognize their own row in Overall and Per-Course without revealing peers.
+    """
+    vid = grading_leaderboard_engine.normalize_student_id(viewer_id)
+    if not vid:
+        return {}
+    anon_set = set(_sanitize_anonymous_student_ids(anon_ids))
+    if vid not in anon_set:
+        return {}
+    tok_map = {"overall": grading_leaderboard_engine.make_opaque_course_token("overall", vid)}
+    for c in ((payload or {}).get("c") or []):
+        cid = str(c.get("id") or "").strip()
+        if cid:
+            tok_map[cid] = grading_leaderboard_engine.make_opaque_course_token(cid, vid)
+    return tok_map
+
+
 def normalize_db(data: dict) -> dict:
     base = default_db()
     if not isinstance(data, dict):
@@ -927,6 +1048,15 @@ def normalize_db(data: dict) -> dict:
         merged_settings["autoDeployWeb"] = False
     if "onboardingCompleted" not in raw_settings:
         merged_settings["onboardingCompleted"] = bool(courses or tasks or merged_settings.get("firebaseUid"))
+    merged_settings["courseGradeConfigs"] = _sanitize_course_grade_configs(
+        raw_settings.get("courseGradeConfigs")
+    )
+    merged_settings["assessmentCategories"] = _sanitize_assessment_categories(
+        raw_settings.get("assessmentCategories")
+    )
+    merged_settings["anonymousStudentIds"] = _sanitize_anonymous_student_ids(
+        raw_settings.get("anonymousStudentIds")
+    )
 
     # Normalize task requirements (support both string[] and {id,text,done}[])
     for t in tasks:
@@ -5354,9 +5484,107 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
                 prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
                 res = grades_engine.build_student_personal_grades(DB.get("gradeSheets") or [], prof, sem_courses)
+                analytics_map, cfg_overrides = _build_personal_course_analytics(DB, prof.get("universityId") or "", sem_courses)
+                for card in (res.get("courses") or []):
+                    card["canonicalCourseId"] = grading_leaderboard_engine.resolve_canonical_course_id(
+                        card.get("courseName"), card.get("courseCode"), card.get("courseId")
+                    )
+                res["courseGradeConfigs"] = cfg_overrides
+                res["assessmentCategories"] = _sanitize_assessment_categories(DB["settings"].get("assessmentCategories"))
+                res["courseAnalytics"] = analytics_map
                 if not res["needsOnboarding"]:
                     DB["myGradesCache"] = res
             self._send_json(res)
+            return
+
+        if p == "/api/grades/analytics":
+            with DB_LOCK:
+                sem_id = DB["settings"].get("activeSemesterId")
+                sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
+                analytics_map, cfg_overrides = _build_personal_course_analytics(DB, prof.get("universityId") or "", sem_courses)
+            self._send_json({
+                "ok": True,
+                "courseGradeConfigs": cfg_overrides,
+                "assessmentCategories": _sanitize_assessment_categories(DB["settings"].get("assessmentCategories")),
+                "courseAnalytics": analytics_map,
+            })
+            return
+
+        if p == "/api/grades/leaderboard":
+            # Privacy-First: ignores any arbitrary studentId query param; uses saved profile ID only
+            with DB_LOCK:
+                sem_id = DB["settings"].get("activeSemesterId")
+                sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
+                overrides = _sanitize_course_grade_configs(DB["settings"].get("courseGradeConfigs"))
+                anon_ids = _sanitize_anonymous_student_ids(DB["settings"].get("anonymousStudentIds"))
+                cats = _sanitize_assessment_categories(DB["settings"].get("assessmentCategories"))
+                payload = grading_leaderboard_engine.build_compact_leaderboard_payload(
+                    DB.get("gradeSheets") or [],
+                    courses=sem_courses,
+                    user_overrides=overrides,
+                    anonymous_ids=anon_ids,
+                    assessment_categories=cats,
+                )
+                payload["generatedAt"] = iso_now()
+                viewer_id = grading_leaderboard_engine.normalize_student_id(prof.get("universityId") or "")
+                viewer_is_anon = bool(viewer_id and viewer_id in set(anon_ids))
+                viewer_tok_map = _build_viewer_token_map(viewer_id, payload, anon_ids)
+            self._send_json({
+                "ok": True,
+                "viewerId": viewer_id,
+                "viewerIsAnonymous": viewer_is_anon,
+                "viewerTokenMap": viewer_tok_map,
+                "payload": payload,
+            })
+            return
+
+        if p == "/api/grades/admin/anonymous-ids":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            with DB_LOCK:
+                anon_ids = _sanitize_anonymous_student_ids(DB["settings"].get("anonymousStudentIds"))
+            self._send_json({"ok": True, "anonymousIds": anon_ids})
+            return
+
+        if p == "/api/grades/admin/leaderboard-export":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            with DB_LOCK:
+                sem_id = DB["settings"].get("activeSemesterId")
+                sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                overrides = _sanitize_course_grade_configs(DB["settings"].get("courseGradeConfigs"))
+                anon_ids = _sanitize_anonymous_student_ids(DB["settings"].get("anonymousStudentIds"))
+                cats = _sanitize_assessment_categories(DB["settings"].get("assessmentCategories"))
+                payload = grading_leaderboard_engine.build_compact_leaderboard_payload(
+                    DB.get("gradeSheets") or [],
+                    courses=sem_courses,
+                    user_overrides=overrides,
+                    anonymous_ids=anon_ids,
+                    assessment_categories=cats,
+                )
+                payload["generatedAt"] = iso_now()
+            export_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self._send_bytes(
+                export_bytes,
+                "application/json; charset=utf-8",
+                extra_headers={
+                    "Cache-Control": "no-store",
+                    "Content-Disposition": 'attachment; filename="masar-leaderboard-scrubbed.json"',
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
             return
 
         if p == "/api/grades/admin/sheets":
@@ -6670,7 +6898,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 return
             if push_local:
                 cat_push_res = firebase_sync.push_public_catalog(db_copy)
-                grades_res = firebase_sync.push_student_grades_to_cloud(db_copy) if include_grades else None
+                grades_res = firebase_sync.push_student_grades_to_cloud(db_copy, include_leaderboard=True) if include_grades else None
                 if grades_res and int(grades_res.get("pushedCount") or 0) > 0:
                     with DB_LOCK:
                         DB.setdefault("settings", {})["lastGradesPushAt"] = firebase_sync.utc_now_iso()
@@ -6703,7 +6931,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 cat_now = DB.get("catalog") or catalog_engine.default_catalog()
                 ver = int(cat_now.get("version") or 1)
                 cnt = len([c for c in (cat_now.get("courses") or []) if isinstance(c, dict) and c.get("published", True)])
-            grades_res = firebase_sync.push_student_grades_to_cloud(db_copy) if include_grades else None
+            grades_res = firebase_sync.push_student_grades_to_cloud(db_copy, include_leaderboard=True) if include_grades else None
             self._send_json({"ok": True, "pulled": pulled, "version": ver, "courseCount": cnt, "gradesResult": grades_res})
             return
 
@@ -6806,10 +7034,228 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 sem_id = DB["settings"].get("activeSemesterId")
                 sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
                 personal = grades_engine.build_student_personal_grades(DB.get("gradeSheets") or [], prof, sem_courses)
+                analytics_map, cfg_overrides = _build_personal_course_analytics(DB, uid, sem_courses)
+                for card in (personal.get("courses") or []):
+                    card["canonicalCourseId"] = grading_leaderboard_engine.resolve_canonical_course_id(
+                        card.get("courseName"), card.get("courseCode"), card.get("courseId")
+                    )
+                personal["courseGradeConfigs"] = cfg_overrides
+                personal["assessmentCategories"] = _sanitize_assessment_categories(DB["settings"].get("assessmentCategories"))
+                personal["courseAnalytics"] = analytics_map
                 DB["myGradesCache"] = personal
                 SYNC_VERSION += 1
                 save_db(DB)
             self._send_json({"ok": True, "profile": prof, "personalGrades": personal})
+            return
+
+        if p == "/api/grades/course-config":
+            reset_req = bool(body.get("reset"))
+            raw_cid = str(body.get("canonicalCourseId") or "").strip()
+            clean_cid = re.sub(r"[^a-z0-9_-]+", "-", raw_cid.lower()).strip("-")[:80] if raw_cid else ""
+            if reset_req:
+                with DB_LOCK:
+                    cur = _sanitize_course_grade_configs(DB["settings"].get("courseGradeConfigs"))
+                    if clean_cid:
+                        cur.pop(clean_cid, None)
+                    else:
+                        cur = {}
+                    DB["settings"]["courseGradeConfigs"] = cur
+                    DB["settings"]["updatedAt"] = iso_now()
+                    sem_id = DB["settings"].get("activeSemesterId")
+                    sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                    prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
+                    analytics_map, cfg_overrides = _build_personal_course_analytics(DB, prof.get("universityId") or "", sem_courses)
+                    if isinstance(DB.get("myGradesCache"), dict):
+                        DB["myGradesCache"]["courseGradeConfigs"] = cfg_overrides
+                        DB["myGradesCache"]["courseAnalytics"] = analytics_map
+                    SYNC_VERSION += 1
+                    save_db(DB)
+                self._send_json({
+                    "ok": True,
+                    "reset": True,
+                    "courseGradeConfigs": cfg_overrides,
+                    "courseAnalytics": analytics_map,
+                })
+                return
+
+            if not clean_cid:
+                self._send_json({"ok": False, "error": "معرّف المادة غير صالح."}, 400)
+                return
+            try:
+                cw_val = float(body.get("officialCourseworkMax"))
+                fn_val = float(body.get("officialFinalMax"))
+            except (TypeError, ValueError):
+                self._send_json({"ok": False, "error": "قيم التقسيمة يجب أن تكون أرقاماً صالحة."}, 400)
+                return
+            if not (math.isfinite(cw_val) and 0 < cw_val <= 1000):
+                self._send_json({"ok": False, "error": "أعمال السنة يجب أن تكون أكبر من 0 وحتى 1000."}, 400)
+                return
+            if not (math.isfinite(fn_val) and 0 <= fn_val <= 1000):
+                self._send_json({"ok": False, "error": "درجة الفاينال يجب أن تكون 0 أو أكثر وحتى 1000."}, 400)
+                return
+            cw_r = grading_leaderboard_engine.round2(cw_val)
+            fn_r = grading_leaderboard_engine.round2(fn_val)
+            custom_total = grading_leaderboard_engine.round2(cw_r + fn_r)
+            custom_note = f"مجموع مخصّص: {grading_leaderboard_engine.format_score(custom_total)}" if custom_total != 100 else None
+            with DB_LOCK:
+                cur = _sanitize_course_grade_configs(DB["settings"].get("courseGradeConfigs"))
+                cur[clean_cid] = {
+                    "officialCourseworkMax": cw_r,
+                    "officialFinalMax": fn_r,
+                }
+                DB["settings"]["courseGradeConfigs"] = _sanitize_course_grade_configs(cur)
+                DB["settings"]["updatedAt"] = iso_now()
+                sem_id = DB["settings"].get("activeSemesterId")
+                sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
+                analytics_map, cfg_overrides = _build_personal_course_analytics(DB, prof.get("universityId") or "", sem_courses)
+                if isinstance(DB.get("myGradesCache"), dict):
+                    DB["myGradesCache"]["courseGradeConfigs"] = cfg_overrides
+                    DB["myGradesCache"]["courseAnalytics"] = analytics_map
+                SYNC_VERSION += 1
+                save_db(DB)
+            self._send_json({
+                "ok": True,
+                "canonicalCourseId": clean_cid,
+                "customTotal": custom_total,
+                "customTotalNote": custom_note,
+                "courseGradeConfigs": cfg_overrides,
+                "courseAnalytics": analytics_map,
+            })
+            return
+
+        if p == "/api/grades/assessment-category":
+            raw_cid = str(body.get("canonicalCourseId") or "").strip()
+            clean_cid = re.sub(r"[^a-z0-9_-]+", "-", raw_cid.lower()).strip("-")[:80] if raw_cid else ""
+            auto_split = bool(body.get("autoUpdateSplit"))
+            with DB_LOCK:
+                cats = _sanitize_assessment_categories(DB["settings"].get("assessmentCategories"))
+                if isinstance(body.get("categories"), dict):
+                    for k, v in list(body["categories"].items())[:200]:
+                        sid = str(k or "").strip()[:80]
+                        cv = str(v or "").strip().lower()
+                        if sid and cv in ("coursework", "final"):
+                            cats[sid] = cv
+                elif body.get("sheetId"):
+                    sid = str(body.get("sheetId") or "").strip()[:80]
+                    cv = str(body.get("category") or "").strip().lower()
+                    if not sid or cv not in ("coursework", "final"):
+                        self._send_json({"ok": False, "error": "بيانات التصنيف غير صالحة."}, 400)
+                        return
+                    cats[sid] = cv
+                DB["settings"]["assessmentCategories"] = cats
+                cur_cfgs = _sanitize_course_grade_configs(DB["settings"].get("courseGradeConfigs"))
+                if auto_split and clean_cid:
+                    cw_sum = 0.0
+                    fn_sum = 0.0
+                    found_any = False
+                    for sh in (DB.get("gradeSheets") or []):
+                        if not isinstance(sh, dict):
+                            continue
+                        scid = grading_leaderboard_engine.resolve_canonical_course_id(
+                            sh.get("courseName"), sh.get("courseCode"), sh.get("courseId")
+                        )
+                        if scid != clean_cid:
+                            continue
+                        found_any = True
+                        ms = float(grading_leaderboard_engine.parse_locale_number(sh.get("maxScore")) or 0.0)
+                        if cats.get(str(sh.get("id") or "").strip(), "coursework") == "final":
+                            fn_sum += max(0.0, ms)
+                        else:
+                            cw_sum += max(0.0, ms)
+                    if found_any:
+                        cur_cfgs[clean_cid] = {
+                            "officialCourseworkMax": grading_leaderboard_engine.round2(cw_sum if cw_sum > 0 else 1.0),
+                            "officialFinalMax": grading_leaderboard_engine.round2(fn_sum),
+                        }
+                        DB["settings"]["courseGradeConfigs"] = _sanitize_course_grade_configs(cur_cfgs)
+                DB["settings"]["updatedAt"] = iso_now()
+                sem_id = DB["settings"].get("activeSemesterId")
+                sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
+                analytics_map, cfg_overrides = _build_personal_course_analytics(DB, prof.get("universityId") or "", sem_courses)
+                if isinstance(DB.get("myGradesCache"), dict):
+                    DB["myGradesCache"]["assessmentCategories"] = cats
+                    DB["myGradesCache"]["courseGradeConfigs"] = cfg_overrides
+                    DB["myGradesCache"]["courseAnalytics"] = analytics_map
+                SYNC_VERSION += 1
+                save_db(DB)
+            self._send_json({
+                "ok": True,
+                "assessmentCategories": cats,
+                "courseGradeConfigs": cfg_overrides,
+                "courseAnalytics": analytics_map,
+            })
+            return
+
+        if p == "/api/grades/anonymity":
+            is_anon_req = bool(body.get("isAnonymous"))
+            with DB_LOCK:
+                prof = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))
+                viewer_id = grading_leaderboard_engine.normalize_student_id(prof.get("universityId") or "")
+                if not viewer_id:
+                    self._send_json({"ok": False, "error": "اربط رقمك الجامعي أولاً لتفعيل الوضع المجهول."}, 400)
+                    return
+                anon_set = set(_sanitize_anonymous_student_ids(DB["settings"].get("anonymousStudentIds")))
+                if is_anon_req:
+                    anon_set.add(viewer_id)
+                else:
+                    anon_set.discard(viewer_id)
+                anon_ids = sorted(anon_set)
+                DB["settings"]["anonymousStudentIds"] = anon_ids
+                DB["settings"]["updatedAt"] = iso_now()
+                sem_id = DB["settings"].get("activeSemesterId")
+                sem_courses = [c for c in (DB.get("courses") or []) if c.get("semesterId") == sem_id]
+                overrides = _sanitize_course_grade_configs(DB["settings"].get("courseGradeConfigs"))
+                payload = grading_leaderboard_engine.build_compact_leaderboard_payload(
+                    DB.get("gradeSheets") or [],
+                    courses=sem_courses,
+                    user_overrides=overrides,
+                    anonymous_ids=anon_ids,
+                )
+                payload["generatedAt"] = iso_now()
+                viewer_tok_map = _build_viewer_token_map(viewer_id, payload, anon_ids)
+                SYNC_VERSION += 1
+                save_db(DB)
+            self._send_json({
+                "ok": True,
+                "isAnonymous": is_anon_req,
+                "viewerId": viewer_id,
+                "viewerIsAnonymous": is_anon_req,
+                "viewerTokenMap": viewer_tok_map,
+                "payload": payload,
+            })
+            return
+
+        if p == "/api/grades/admin/anonymous-ids":
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            with DB_LOCK:
+                if "anonymousIds" in body and isinstance(body.get("anonymousIds"), list):
+                    updated = _sanitize_anonymous_student_ids(body.get("anonymousIds"))
+                else:
+                    cur = set(_sanitize_anonymous_student_ids(DB["settings"].get("anonymousStudentIds")))
+                    if body.get("add"):
+                        nid = grading_leaderboard_engine.normalize_student_id(body.get("add"))
+                        if not nid:
+                            self._send_json({"ok": False, "error": "الرقم الجامعي غير صالح."}, 400)
+                            return
+                        cur.add(nid)
+                    if body.get("remove"):
+                        nid = grading_leaderboard_engine.normalize_student_id(body.get("remove"))
+                        if nid:
+                            cur.discard(nid)
+                    updated = sorted(cur)
+                DB["settings"]["anonymousStudentIds"] = updated
+                DB["settings"]["updatedAt"] = iso_now()
+                SYNC_VERSION += 1
+                save_db(DB)
+            self._send_json({"ok": True, "anonymousIds": updated})
             return
 
         if p == "/api/grades/admin/parse":
@@ -10016,7 +10462,7 @@ def _trigger_student_grades_push_async(target_ids=None) -> None:
 
     def _run():
         try:
-            res = firebase_sync.push_student_grades_to_cloud(snap, t_ids)
+            res = firebase_sync.push_student_grades_to_cloud(snap, t_ids, include_leaderboard=True)
             if snap.get("studentClaimCodes"):
                 with DB_LOCK:
                     cur = DB.setdefault("studentClaimCodes", {})

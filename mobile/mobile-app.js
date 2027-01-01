@@ -3,7 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2027.01.01.43';
+const APP_BUILD = '2027.01.01.44';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -988,6 +988,7 @@ async function clearUserSessionCaches() {
   try { localStorage.removeItem(LS_PENDING); } catch {}
   try { localStorage.removeItem(LS_SENT_NTF); } catch {}
   try { localStorage.removeItem('masar.personalGrades.cache.v1'); } catch {}
+  try { localStorage.removeItem('masar.leaderboard.cache.v1'); } catch {}
   try { window.MasarPersonalGrades?.clearCache?.(); } catch {}
   try { await window.MasarIDB?.clearAll?.(); } catch {}
   try { if ('caches' in window) await caches.delete(ALERTS_CACHE_NAME); } catch {}
@@ -1212,6 +1213,9 @@ async function claimAndPullStudentGradesFromCloud(universityId, fullName, { forc
         profile,
         courses: Array.isArray(parsed.courses) ? parsed.courses : [],
         summary: parsed.summary || { totalEarned: 0, totalGradedMax: 0, percentage: 0, assessmentCount: 0, courseCount: 0 },
+        courseAnalytics: (parsed.courseAnalytics && typeof parsed.courseAnalytics === 'object') ? parsed.courseAnalytics : {},
+        courseGradeConfigs: (parsed.courseGradeConfigs && typeof parsed.courseGradeConfigs === 'object') ? parsed.courseGradeConfigs : {},
+        assessmentCategories: (parsed.assessmentCategories && typeof parsed.assessmentCategories === 'object') ? parsed.assessmentCategories : {},
         syncedAt: parsed.syncedAt || isoNow()
       };
       dbState.settings = { ...(dbState.settings || {}), studentProfile: profile, updatedAt: isoNow() };
@@ -1227,6 +1231,31 @@ async function claimAndPullStudentGradesFromCloud(universityId, fullName, { forc
       return { ok: false, error: 'هذا الرقم الجامعي مرتبط بحساب جوجل آخر أو غير متاح لحسابك — تواصل مع الأدمن إذا كان هناك خطأ.' };
     }
     return { ok: false, error: 'تعذر تحديث الدرجات من السحابة حالياً.' };
+  }
+}
+
+async function pullPublicLeaderboardFromCloud({ forceServer = true } = {}) {
+  if (!navigator.onLine || !currentUser || !fbDb || !fbModules) {
+    return { ok: false, error: 'أوفلاين أو غير مسجّل الدخول.' };
+  }
+  try {
+    const lbRef = fbModules.doc(fbDb, 'public', 'leaderboard');
+    const lbSnap = (forceServer && typeof fbModules.getDocFromServer === 'function')
+      ? await fbModules.getDocFromServer(lbRef)
+      : await fbModules.getDoc(lbRef);
+    if (!lbSnap || !lbSnap.exists || !lbSnap.exists()) {
+      return { ok: false, error: 'لم يُنشر الليدربورد بعد — اطلب من الأدمن مزامنة الدرجات.' };
+    }
+    const rawPj = lbSnap.data()?.payloadJson;
+    if (!rawPj) return { ok: false, error: 'بيانات الليدربورد فارغة.' };
+    const parsed = JSON.parse(rawPj);
+    return {
+      ok: true,
+      payload: parsed,
+      viewerId: dbState.settings?.studentProfile?.universityId || '',
+    };
+  } catch {
+    return { ok: false, error: 'تعذر جلب الليدربورد من السحابة حالياً.' };
   }
 }
 
@@ -1532,7 +1561,14 @@ async function initFirebase() {
             await pullClaimPolicyFromCloud();
             const pc = await pullPublicCatalogFromCloud({ forceServer: true });
             const pg = await pullStudentGradesFromCloud(dbState.settings?.studentProfile?.universityId || '', { forceServer: true });
-            if ((pc && pc.pulled) || (pg && pg.ok && pg.data)) render();
+            let lbUpdated = false;
+            try {
+              const lbRes = await pullPublicLeaderboardFromCloud({ forceServer: true });
+              if (lbRes && lbRes.ok && lbRes.payload && window.MasarLeaderboardHub?.setPayload) {
+                lbUpdated = Boolean(window.MasarLeaderboardHub.setPayload(lbRes.payload, { offline: false, viewerId: lbRes.viewerId || '' }));
+              }
+            } catch {}
+            if ((pc && pc.pulled) || (pg && pg.ok && pg.data) || lbUpdated) render();
             void reportUserPresence({ force: true });
           })();
         }
@@ -2063,7 +2099,7 @@ function nav() {
   const tabsDef = [
     ['agenda', 'cal', 'المخطط', false],
     ['materials', 'books', 'المحاضرات', false],
-    ['grades', 'chart', 'الدرجات', true],
+    ['grades', 'chart', 'الدرجات', false],
     ['whatsapp', 'chat', 'واتساب', true],
     ['study', 'headphones', 'وضع المذاكرة', false]
   ];
@@ -3302,8 +3338,14 @@ function specialListView(kind) {
     const pgMod = window.MasarPersonalGrades;
     const subTabsHtml = '<div class="tabbar" style="margin-bottom:12px"><div class="tabs">' +
       '<button type="button" data-act="gradesSubTab" data-v="official" class="tab ' + (gradesSubTab === 'official' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'official') + '">درجاتي الرسمية</button>' +
+      '<button type="button" data-act="gradesSubTab" data-v="leaderboard" class="tab ' + (gradesSubTab === 'leaderboard' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'leaderboard') + '">الليدربورد</button>' +
       '<button type="button" data-act="gradesSubTab" data-v="tracker" class="tab ' + (gradesSubTab === 'tracker' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'tracker') + '">حاسبة الفاينال والمنشورات</button>' +
       '</div></div>';
+    if (gradesSubTab === 'leaderboard' && window.MasarLeaderboardHub) {
+      return topBanners() + subTabsHtml + window.MasarLeaderboardHub.renderHub({
+        studentProfile: dbState.settings?.studentProfile,
+      });
+    }
     if (gradesSubTab === 'official' && pgMod) {
       return topBanners() + subTabsHtml + pgMod.renderSection({
         courses: semesterCourses(),
@@ -3407,6 +3449,7 @@ function specialListView(kind) {
   const grdSubTabs = isGrd
     ? '<div class="tabbar" style="margin-bottom:12px"><div class="tabs">' +
       '<button type="button" data-act="gradesSubTab" data-v="official" class="tab ' + (gradesSubTab === 'official' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'official') + '">درجاتي الرسمية</button>' +
+      '<button type="button" data-act="gradesSubTab" data-v="leaderboard" class="tab ' + (gradesSubTab === 'leaderboard' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'leaderboard') + '">الليدربورد</button>' +
       '<button type="button" data-act="gradesSubTab" data-v="tracker" class="tab ' + (gradesSubTab === 'tracker' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'tracker') + '">حاسبة الفاينال والمنشورات</button>' +
       '</div></div>'
     : '';
@@ -4008,11 +4051,13 @@ async function action(a, v) {
     case 'grades':
       chosen = ''; typeFilter = ''; screen = 'grades'; folded.clear(); close(); render(true);
       if (window.MasarPersonalGrades && gradesSubTab === 'official') void window.MasarPersonalGrades.refreshFromServer(() => render());
+      else if (window.MasarLeaderboardHub && gradesSubTab === 'leaderboard') void window.MasarLeaderboardHub.refreshFromServer(() => render());
       break;
     case 'gradesSubTab':
-      gradesSubTab = v === 'tracker' ? 'tracker' : 'official';
+      gradesSubTab = (v === 'tracker' || v === 'leaderboard') ? v : 'official';
       render(true);
       if (gradesSubTab === 'official' && window.MasarPersonalGrades) void window.MasarPersonalGrades.refreshFromServer(() => render());
+      else if (gradesSubTab === 'leaderboard' && window.MasarLeaderboardHub) void window.MasarLeaderboardHub.refreshFromServer(() => render());
       break;
     case 'matKind': matKindFilter = v || 'all'; render(); break;
     case 'matSource':
@@ -4850,7 +4895,8 @@ async function applyRemoteForceUpdateIfNeeded(policy) {
   if (!token) return false;
   let appliedToken = '';
   try { appliedToken = String(localStorage.getItem('masar_applied_fu_token') || ''); } catch {}
-  if (appliedToken === token) return false;
+  const stillOutdated = Boolean(targetBuild && compareBuildStrings(APP_BUILD, targetBuild) < 0);
+  if (appliedToken === token && (mode === 'all' || !stillOutdated)) return false;
 
   const uid = String(currentUser?.uid || '').trim();
   let shouldRun = false;
@@ -4867,15 +4913,24 @@ async function applyRemoteForceUpdateIfNeeded(policy) {
       } catch {}
       return false;
     }
-    shouldRun = Boolean(targetBuild && compareBuildStrings(APP_BUILD, targetBuild) < 0);
+    shouldRun = stillOutdated;
   }
   if (!shouldRun) return false;
 
+  // Prevent reload loops within the same tab session without permanently burning the token while still outdated
+  if (stillOutdated) {
+    try {
+      if (sessionStorage.getItem('masar_fu_attempt') === token) return false;
+      sessionStorage.setItem('masar_fu_attempt', token);
+    } catch {}
+  } else {
+    try {
+      localStorage.setItem('masar_applied_fu_token', token);
+      localStorage.setItem('masar_applied_fu_at', isoNow());
+    } catch {}
+  }
+
   remoteForceUpdateInFlight = true;
-  try {
-    localStorage.setItem('masar_applied_fu_token', token);
-    localStorage.setItem('masar_applied_fu_at', isoNow());
-  } catch {}
   try {
     const ov = document.createElement('div');
     ov.id = 'masarForceUpdateOverlay';
@@ -4918,6 +4973,14 @@ async function autoCheckForMobileUpdate(forceNow = false) {
 try {
   const curUrl = new URL(location.href);
   if (curUrl.searchParams.has('fu') || curUrl.searchParams.has('v')) {
+    const landedFu = String(curUrl.searchParams.get('fu') || '').trim();
+    if (landedFu) {
+      try {
+        localStorage.setItem('masar_applied_fu_token', landedFu);
+        localStorage.setItem('masar_applied_fu_at', isoNow());
+        sessionStorage.removeItem('masar_fu_attempt');
+      } catch {}
+    }
     curUrl.searchParams.delete('fu');
     curUrl.searchParams.delete('v');
     history.replaceState(null, '', curUrl.pathname + (curUrl.search || '') + (curUrl.hash || ''));
@@ -5044,6 +5107,19 @@ window.MasarPersonalGrades?.bindEvents(() => ({
     }
   },
 }));
+window.MasarLeaderboardHub?.bindEvents(() => ({
+  render: () => render(),
+  onToast: (msg) => toast(msg),
+  onMobileRefresh: () => pullPublicLeaderboardFromCloud({ forceServer: true }),
+}));
+if (window.MasarLeaderboardHub) {
+  const _lbDl = window.MasarLeaderboardHub.readDeepLinkFromUrl();
+  if (_lbDl && (_lbDl.tab === 'leaderboard' || _lbDl.tab === 'overall' || _lbDl.course)) {
+    window.MasarLeaderboardHub.applyDeepLink(_lbDl);
+    screen = 'grades';
+    gradesSubTab = 'leaderboard';
+  }
+}
 if (!localStorage.getItem(LS_STATE)) saveLocalState(false);
 render();
 void syncAlertsCacheForSW();
