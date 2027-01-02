@@ -1069,6 +1069,14 @@ def normalize_db(data: dict) -> dict:
     merged_settings["anonymousStudentIds"] = _sanitize_anonymous_student_ids(
         raw_settings.get("anonymousStudentIds")
     )
+    sb_cfg = merged_settings.get("supabaseConfig") if isinstance(merged_settings.get("supabaseConfig"), dict) else {}
+    if not (str(sb_cfg.get("url") or "").strip() and str(sb_cfg.get("publishableKey") or sb_cfg.get("anonKey") or "").strip()):
+        sb_defaults = supabase_sync.load_default_supabase_config()
+        if sb_defaults.get("url") and sb_defaults.get("publishableKey"):
+            merged_settings["supabaseConfig"] = {
+                "url": str(sb_cfg.get("url") or "").strip() or sb_defaults["url"],
+                "publishableKey": str(sb_cfg.get("publishableKey") or sb_cfg.get("anonKey") or "").strip() or sb_defaults["publishableKey"],
+            }
 
     # Normalize task requirements (support both string[] and {id,text,done}[])
     for t in tasks:
@@ -5848,12 +5856,18 @@ if (!cfg.apiKey || !cfg.projectId) {{
             with DB_LOCK:
                 s = DB.get("settings") or {}
                 sb_cfg = s.get("supabaseConfig") if isinstance(s.get("supabaseConfig"), dict) else {}
+                sb_url = str(sb_cfg.get("url") or "").strip()
+                sb_key = str(sb_cfg.get("publishableKey") or sb_cfg.get("anonKey") or "").strip()
+                if not (sb_url and sb_key):
+                    sb_def = supabase_sync.load_default_supabase_config()
+                    sb_url = sb_url or sb_def.get("url", "")
+                    sb_key = sb_key or sb_def.get("publishableKey", "")
                 cf_cfg = s.get("cloudflarePagesConfig") if isinstance(s.get("cloudflarePagesConfig"), dict) else {}
                 self._send_json({
                     "ok": True,
                     "cloudProvider": cloud_backend.get_cloud_provider(DB),
-                    "supabaseUrl": str(sb_cfg.get("url") or ""),
-                    "hasPublishableKey": bool(sb_cfg.get("publishableKey") or sb_cfg.get("anonKey")),
+                    "supabaseUrl": sb_url,
+                    "hasPublishableKey": bool(sb_key),
                     "supabaseSignedIn": bool(s.get("supabaseUid") and s.get("supabaseRefreshToken")),
                     "supabaseEmail": str(s.get("supabaseEmail") or ""),
                     "leaderboardPeersHidden": bool(s.get("leaderboardPeersHidden", False)),

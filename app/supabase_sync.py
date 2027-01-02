@@ -12,6 +12,7 @@ logic changes during the migration.
 import datetime
 import json
 import mimetypes
+import re
 import threading
 import time
 import urllib.error
@@ -45,11 +46,45 @@ def utc_now_iso() -> str:
     return firebase_sync.utc_now_iso()
 
 
+_DEFAULT_SB_CONFIG_CACHE = {"loaded": False, "url": "", "publishableKey": ""}
+
+
+def load_default_supabase_config() -> dict:
+    """Reads public URL & publishable key from mobile/supabase-config.js as fallback."""
+    if _DEFAULT_SB_CONFIG_CACHE["loaded"]:
+        return {
+            "url": _DEFAULT_SB_CONFIG_CACHE["url"],
+            "publishableKey": _DEFAULT_SB_CONFIG_CACHE["publishableKey"],
+        }
+    url = ""
+    key = ""
+    try:
+        cfg_path = Path(__file__).resolve().parent.parent / "mobile" / "supabase-config.js"
+        if cfg_path.is_file():
+            raw = cfg_path.read_text(encoding="utf-8", errors="ignore")
+            m_u = re.search(r'"url"\s*:\s*"([^"]+)"', raw)
+            m_k = re.search(r'"publishableKey"\s*:\s*"([^"]+)"', raw)
+            if m_u:
+                url = m_u.group(1).strip().rstrip("/")
+            if m_k:
+                key = m_k.group(1).strip()
+    except Exception:
+        pass
+    _DEFAULT_SB_CONFIG_CACHE["loaded"] = True
+    _DEFAULT_SB_CONFIG_CACHE["url"] = url
+    _DEFAULT_SB_CONFIG_CACHE["publishableKey"] = key
+    return {"url": url, "publishableKey": key}
+
+
 def _supabase_creds(db: dict) -> tuple:
     settings = (db or {}).get("settings") or {}
     cfg = settings.get("supabaseConfig") if isinstance(settings.get("supabaseConfig"), dict) else {}
     url = str(cfg.get("url") or "").strip().rstrip("/")
     api_key = str(cfg.get("publishableKey") or cfg.get("anonKey") or "").strip()
+    if not (url and api_key):
+        defaults = load_default_supabase_config()
+        url = url or defaults.get("url", "")
+        api_key = api_key or defaults.get("publishableKey", "")
     uid = str(settings.get("supabaseUid") or "").strip()
     refresh_token = str(settings.get("supabaseRefreshToken") or "").strip()
     return url, api_key, uid, refresh_token

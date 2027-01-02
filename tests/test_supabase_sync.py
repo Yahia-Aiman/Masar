@@ -42,10 +42,11 @@ class TestSupabaseMigrationAndGlobalPrivacy(unittest.TestCase):
     def test_01_cloud_backend_routing_defaults_safely_to_firebase(self):
         self.assertEqual(cloud_backend.get_cloud_provider({"settings": {}}), "firebase")
         self.assertIs(cloud_backend.get_cloud_backend({"settings": {}}), firebase_sync)
-        self.assertEqual(
-            cloud_backend.get_cloud_provider({"settings": {"cloudProvider": "supabase", "supabaseConfig": {"url": "https://x.supabase.co"}}}),
-            "firebase",
-        )
+        with mock.patch.object(supabase_sync, "load_default_supabase_config", return_value={"url": "", "publishableKey": ""}):
+            self.assertEqual(
+                cloud_backend.get_cloud_provider({"settings": {"cloudProvider": "supabase", "supabaseConfig": {"url": "https://x.supabase.co"}}}),
+                "firebase",
+            )
         sb_db = {
             "settings": {
                 "cloudProvider": "supabase",
