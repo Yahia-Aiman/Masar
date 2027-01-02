@@ -20,13 +20,26 @@ if (IS_SUPABASE_MODE && typeof window !== 'undefined') {
     adminStageGradeBatch: (offId, rows) => sbAdapter.adminStageGradeBatch(offId, rows),
     adminPublishGradeBatch: (batchId) => sbAdapter.adminPublishGradeBatch(batchId),
     adminRollbackGradeBatch: (batchId) => sbAdapter.adminRollbackGradeBatch(batchId),
+    createFriendSquad: (name, termId) => sbAdapter.createFriendSquad(name, termId),
+    previewFriendSquadByCode: (code) => sbAdapter.previewFriendSquadByCode(code),
+    joinFriendSquad: (code) => sbAdapter.joinFriendSquad(code),
+    sendSquadInviteById: (squadId, univId) => sbAdapter.sendSquadInviteById(squadId, univId),
+    getMySquadInvites: () => sbAdapter.getMySquadInvites(),
+    respondSquadInvite: (invId, action) => sbAdapter.respondSquadInvite(invId, action),
+    leaveFriendSquad: (squadId) => sbAdapter.leaveFriendSquad(squadId),
+    removeSquadMember: (squadId, siId) => sbAdapter.removeSquadMember(squadId, siId),
+    regenerateSquadInviteCode: (squadId) => sbAdapter.regenerateSquadInviteCode(squadId),
+    toggleSquadInvites: (squadId, enabled) => sbAdapter.toggleSquadInvites(squadId, enabled),
+    deleteFriendSquad: (squadId) => sbAdapter.deleteFriendSquad(squadId),
+    getMyFriendSquads: (termId) => sbAdapter.getMyFriendSquads(termId),
+    getSquadLeaderboard: (squadId, termId, offId) => sbAdapter.getSquadLeaderboard(squadId, termId, offId),
   };
 }
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2027.01.02.46';
+const APP_BUILD = '2027.01.02.48';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -5315,7 +5328,7 @@ window.MasarLeaderboardHub?.bindEvents(() => ({
 }));
 if (window.MasarLeaderboardHub) {
   const _lbDl = window.MasarLeaderboardHub.readDeepLinkFromUrl();
-  if (_lbDl && (_lbDl.tab === 'leaderboard' || _lbDl.tab === 'overall' || _lbDl.course)) {
+  if (_lbDl && (_lbDl.tab === 'leaderboard' || _lbDl.tab === 'overall' || _lbDl.course || _lbDl.joinSquad)) {
     window.MasarLeaderboardHub.applyDeepLink(_lbDl);
     screen = 'grades';
     gradesSubTab = 'leaderboard';

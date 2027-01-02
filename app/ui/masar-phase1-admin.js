@@ -139,6 +139,10 @@
       cohort_id: s.cohort_id || '',
       default_leaderboard_mode: s.default_leaderboard_mode || 'rank_only',
       min_courses_for_official_rank: s.min_courses_for_official_rank == null ? '' : String(s.min_courses_for_official_rank),
+      squads_enabled: s.squads_enabled !== false,
+      max_squad_members: s.max_squad_members == null ? 15 : Number(s.max_squad_members),
+      max_squads_per_student: s.max_squads_per_student == null ? 5 : Number(s.max_squads_per_student),
+      max_pending_invites_per_squad: s.max_pending_invites_per_squad == null ? 20 : Number(s.max_pending_invites_per_squad),
     };
     const nextMap = {};
     const offs = (ctx && Array.isArray(ctx.offerings)) ? ctx.offerings : [];
@@ -211,16 +215,30 @@
       ['both_student_toggle', 'الاثنين مع تبديل الطالب (Both Toggle)'],
     ];
 
+    const isRankOnlyNow = sd.default_leaderboard_mode === 'rank_only';
     const globalCard = '<div class="p1a-card">' +
-      '<div class="p1a-card-head"><div><h3>السياسة العامة لليدربورد (4 أوضاع)</h3>' +
+      '<div class="p1a-card-head"><div><h3>السياسة العامة لليدربورد وجروبات الصحاب</h3>' +
       '<small>الوضع الافتراضي <strong>Rank-Only</strong> يمنع إرسال أي صفوف زملاء من السيرفر.</small></div>' +
-      '<button type="button" class="p1a-btn p1a-btn-primary" data-p1a="saveSettings"' + (state.busy ? ' disabled' : '') + '>حفظ السياسة</button></div>' +
+      '<div class="p1a-actions">' +
+      '<button type="button" class="p1a-btn' + (isRankOnlyNow ? ' p1a-btn-primary' : '') + '" data-p1a="forceRankOnlyToggle"' + (state.busy ? ' disabled' : '') + '>' +
+      (isRankOnlyNow ? 'وضع الخصوصية مفعّل ✓ (إيقاف)' : 'فرض وضع الخصوصية (Rank-Only للجميع)') +
+      '</button>' +
+      '<button type="button" class="p1a-btn p1a-btn-primary" data-p1a="saveSettings"' + (state.busy ? ' disabled' : '') + '>حفظ السياسة</button>' +
+      '</div></div>' +
       '<div class="p1a-grid-2">' +
       '<label class="p1a-field"><span>الوضع الافتراضي</span><select data-p1a-s="default_leaderboard_mode">' +
       modes.map(([k, lbl]) => '<option value="' + k + '"' + (sd.default_leaderboard_mode === k ? ' selected' : '') + '>' + lbl + '</option>').join('') +
       '</select></label>' +
       '<label class="p1a-field"><span>الحد الأدنى للمواد للترتيب الرسمي (اختياري)</span>' +
       '<input type="number" min="1" max="20" step="1" dir="ltr" data-p1a-s="min_courses_for_official_rank" value="' + esc(sd.min_courses_for_official_rank) + '" placeholder="تلقائي (max-1)" /></label>' +
+      '</div>' +
+      '<div class="p1a-grid-4" style="margin-top:10px">' +
+      '<label class="p1a-field" style="flex-direction:row;align-items:center;gap:8px;padding-top:18px">' +
+      '<input type="checkbox" data-p1a-sb="squads_enabled"' + (sd.squads_enabled !== false ? ' checked' : '') + ' />' +
+      '<span>تفعيل جروبات الصحاب الخاصة</span></label>' +
+      '<label class="p1a-field"><span>أقصى عدد أعضاء بالجروب</span><input type="number" min="2" max="100" step="1" dir="ltr" data-p1a-s="max_squad_members" value="' + esc(sd.max_squad_members) + '" /></label>' +
+      '<label class="p1a-field"><span>أقصى جروبات لكل طالب</span><input type="number" min="1" max="50" step="1" dir="ltr" data-p1a-s="max_squads_per_student" value="' + esc(sd.max_squads_per_student) + '" /></label>' +
+      '<label class="p1a-field"><span>أقصى دعوات معلقة بالجروب</span><input type="number" min="1" max="100" step="1" dir="ltr" data-p1a-s="max_pending_invites_per_squad" value="' + esc(sd.max_pending_invites_per_squad) + '" /></label>' +
       '</div></div>';
 
     const offList = Object.values(state.offeringsDraft);
@@ -498,6 +516,19 @@
         const idx = parseInt(el.dataset.idx, 10);
         if (Number.isInteger(idx)) state.offeringsDraft[oid].coursework_components_json.splice(idx, 1);
         rerender();
+      } else if (act === 'forceRankOnlyToggle') {
+        const nextMode = state.settingsDraft.default_leaderboard_mode === 'rank_only' ? 'both_student_toggle' : 'rank_only';
+        state.settingsDraft.default_leaderboard_mode = nextMode;
+        state.busy = true; rerender();
+        const res = await api('saveSettings', state.settingsDraft);
+        state.busy = false;
+        if (res && res.ok) {
+          toast(nextMode === 'rank_only'
+            ? 'تم فرض وضع الخصوصية (Rank-Only) على جميع الطلاب ✓'
+            : 'تم فتح الوضع المرن (تبديل الطالب) ✓');
+          if (global.MasarLeaderboardHub?.refreshFromServer) void global.MasarLeaderboardHub.refreshFromServer(rerender);
+        } else toast((res && res.error) || 'تعذر الحفظ.');
+        rerender();
       } else if (act === 'saveSettings') {
         state.busy = true; rerender();
         const res = await api('saveSettings', state.settingsDraft);
@@ -614,7 +645,9 @@
     document.addEventListener('change', (ev) => {
       const t = ev.target;
       if (!t || !t.dataset) return;
-      if (t.dataset.p1aS) {
+      if (t.dataset.p1aSb) {
+        state.settingsDraft[t.dataset.p1aSb] = Boolean(t.checked);
+      } else if (t.dataset.p1aS) {
         state.settingsDraft[t.dataset.p1aS] = t.value;
       } else if (t.dataset.p1aC && t.dataset.oid && state.offeringsDraft[t.dataset.oid]) {
         const f = t.dataset.p1aC;

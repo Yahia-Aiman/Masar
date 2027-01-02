@@ -304,6 +304,10 @@ export async function adminUpdateAppSettings(settingsId, cohortId, updates) {
   const body = {
     default_leaderboard_mode: mode,
     min_courses_for_official_rank: minCourses,
+    squads_enabled: updates?.squads_enabled !== false,
+    max_squad_members: Math.min(100, Math.max(2, parseInt(updates?.max_squad_members, 10) || 15)),
+    max_squads_per_student: Math.min(50, Math.max(1, parseInt(updates?.max_squads_per_student, 10) || 5)),
+    max_pending_invites_per_squad: Math.min(100, Math.max(1, parseInt(updates?.max_pending_invites_per_squad, 10) || 20)),
     updated_by: userRes?.user?.id || null,
     updated_at: new Date().toISOString(),
   };
@@ -411,3 +415,29 @@ export async function adminRollbackGradeBatch(batchId) {
   if (error) return { ok: false, error: error.message || 'تعذر التراجع عن الدفعة.' };
   return data || { ok: false, error: 'استجابة فارغة.' };
 }
+
+// ---------------------------------------------------------------------------
+// Private Friend Squads RPC Wrappers (Dual Invite: Code/Link + Blind ID)
+// ---------------------------------------------------------------------------
+
+async function _callSquadRpc(fnName, params, fallbackErr) {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc(fnName, params || {});
+  if (error) return { ok: false, error: error.message || fallbackErr };
+  return data || { ok: false, error: 'استجابة فارغة.' };
+}
+
+export const createFriendSquad = (name, termId) => _callSquadRpc('create_friend_squad', { p_name: String(name || ''), p_term_id: String(termId || '') }, 'تعذر إنشاء الجروب.');
+export const previewFriendSquadByCode = (code) => _callSquadRpc('preview_friend_squad_by_code', { p_invite_code: String(code || '') }, 'تعذر معاينة الجروب.');
+export const joinFriendSquad = (code) => _callSquadRpc('join_friend_squad', { p_invite_code: String(code || '') }, 'تعذر الانضمام للجروب.');
+export const sendSquadInviteById = (squadId, targetUniversityId) => _callSquadRpc('send_squad_invite_by_id', { p_squad_id: String(squadId || ''), p_target_university_id: String(targetUniversityId || '') }, 'تعذر إرسال الدعوة.');
+export const getMySquadInvites = () => _callSquadRpc('get_my_squad_invites', {}, 'تعذر جلب الدعوات الواردة.');
+export const respondSquadInvite = (inviteId, action) => _callSquadRpc('respond_squad_invite', { p_invite_id: String(inviteId || ''), p_action: String(action || '') }, 'تعذر الرد على الدعوة.');
+export const leaveFriendSquad = (squadId) => _callSquadRpc('leave_friend_squad', { p_squad_id: String(squadId || '') }, 'تعذر مغادرة الجروب.');
+export const removeSquadMember = (squadId, targetIdentityId) => _callSquadRpc('remove_squad_member', { p_squad_id: String(squadId || ''), p_target_identity_id: String(targetIdentityId || '') }, 'تعذر إزالة العضو.');
+export const regenerateSquadInviteCode = (squadId) => _callSquadRpc('regenerate_squad_invite_code', { p_squad_id: String(squadId || '') }, 'تعذر تجديد كود الدعوة.');
+export const toggleSquadInvites = (squadId, enabled) => _callSquadRpc('toggle_squad_invites', { p_squad_id: String(squadId || ''), p_enabled: Boolean(enabled) }, 'تعذر تعديل حالة الدعوات.');
+export const deleteFriendSquad = (squadId) => _callSquadRpc('delete_friend_squad', { p_squad_id: String(squadId || '') }, 'تعذر حذف الجروب.');
+export const getMyFriendSquads = (termId) => _callSquadRpc('get_my_friend_squads', { p_term_id: String(termId || '') }, 'تعذر جلب جروباتك.');
+export const getSquadLeaderboard = (squadId, termId, offeringId = null) => _callSquadRpc('get_squad_leaderboard', { p_squad_id: String(squadId || ''), p_term_id: String(termId || ''), p_offering_id: offeringId || null }, 'تعذر جلب ترتيب الجروب.');

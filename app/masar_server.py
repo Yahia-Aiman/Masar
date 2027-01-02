@@ -5882,6 +5882,42 @@ if (!cfg.apiKey || !cfg.projectId) {{
             self._send_json(res, 200 if res.get("ok") else 400)
             return
 
+        if p == "/api/phase1/squads/mine":
+            qs = parse_qs(parsed.query)
+            term_id = str(qs.get("termId", [""])[0] or "").strip()
+            with DB_LOCK:
+                snap = {"settings": dict(DB.get("settings") or {})}
+            res = supabase_sync.phase1_squad_list_mine(snap, term_id)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/phase1/squads/invites":
+            with DB_LOCK:
+                snap = {"settings": dict(DB.get("settings") or {})}
+            res = supabase_sync.phase1_squad_my_invites(snap)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/phase1/squads/preview":
+            qs = parse_qs(parsed.query)
+            code = str(qs.get("code", [""])[0] or "").strip()
+            with DB_LOCK:
+                snap = {"settings": dict(DB.get("settings") or {})}
+            res = supabase_sync.phase1_squad_preview(snap, code)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/phase1/squads/leaderboard":
+            qs = parse_qs(parsed.query)
+            squad_id = str(qs.get("squadId", [""])[0] or "").strip()
+            term_id = str(qs.get("termId", [""])[0] or "").strip()
+            off_id = str(qs.get("offeringId", [""])[0] or "").strip() or None
+            with DB_LOCK:
+                snap = {"settings": dict(DB.get("settings") or {})}
+            res = supabase_sync.phase1_squad_leaderboard(snap, squad_id, term_id, off_id)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
         if p == "/api/phase1/admin/users":
             if is_friend_distribution():
                 self._send_json({"ok": False, "error": "متاح للأدمن فقط."}, 403)
@@ -9996,6 +10032,33 @@ if (!cfg.apiKey || !cfg.projectId) {{
             with DB_LOCK:
                 snap = {"settings": dict(DB.get("settings") or {})}
             res = supabase_sync.phase1_set_anonymity(snap, is_anon)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p.startswith("/api/phase1/squads/"):
+            with DB_LOCK:
+                snap = {"settings": dict(DB.get("settings") or {})}
+            if p == "/api/phase1/squads/create":
+                res = supabase_sync.phase1_squad_create(snap, body.get("name") or "", body.get("term_id") or body.get("termId") or "")
+            elif p == "/api/phase1/squads/join":
+                res = supabase_sync.phase1_squad_join(snap, body.get("invite_code") or body.get("code") or "")
+            elif p == "/api/phase1/squads/invite":
+                res = supabase_sync.phase1_squad_invite_by_id(snap, body.get("squad_id") or body.get("squadId") or "", body.get("university_id") or body.get("universityId") or "")
+            elif p == "/api/phase1/squads/respond-invite":
+                res = supabase_sync.phase1_squad_respond_invite(snap, body.get("invite_id") or body.get("inviteId") or "", body.get("action") or "")
+            elif p == "/api/phase1/squads/leave":
+                res = supabase_sync.phase1_squad_leave(snap, body.get("squad_id") or body.get("squadId") or "")
+            elif p == "/api/phase1/squads/remove-member":
+                res = supabase_sync.phase1_squad_remove_member(snap, body.get("squad_id") or body.get("squadId") or "", body.get("target_identity_id") or body.get("targetIdentityId") or "")
+            elif p == "/api/phase1/squads/regen-code":
+                res = supabase_sync.phase1_squad_regen_code(snap, body.get("squad_id") or body.get("squadId") or "")
+            elif p == "/api/phase1/squads/toggle-invites":
+                res = supabase_sync.phase1_squad_toggle_invites(snap, body.get("squad_id") or body.get("squadId") or "", bool(body.get("enabled")))
+            elif p == "/api/phase1/squads/delete":
+                res = supabase_sync.phase1_squad_delete(snap, body.get("squad_id") or body.get("squadId") or "")
+            else:
+                self._send_json({"ok": False, "error": "Unknown squad endpoint"}, 404)
+                return
             self._send_json(res, 200 if res.get("ok") else 400)
             return
 

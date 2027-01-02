@@ -87,6 +87,25 @@
     p1Active: false,
     p1ForceLegacy: false,
     p1RequestSeq: 0,
+    // Private Friend Squads state (Dual Invite: Code/Link + Blind ID)
+    mainTab: 'cohort', // 'cohort' | 'squads'
+    squadsList: [],
+    squadInvites: [],
+    activeSquadId: '',
+    squadCourseOfferingId: '', // '' = Overall
+    squadLeaderboard: null,
+    squadLoading: false,
+    squadBusy: false,
+    squadError: '',
+    squadNotice: '',
+    squadShowCreate: false,
+    squadCreateName: '',
+    squadShowJoin: false,
+    squadJoinCodeDraft: '',
+    squadPreview: null,
+    squadShowInvites: false,
+    squadInviteIdDraft: '',
+    squadPendingDeepLinkCode: '',
     _onToast: null,
     _onMobileRefresh: null,
   };
@@ -171,6 +190,34 @@
         url = '/api/phase1/anonymity';
         method = 'POST';
         body = { is_anonymous: Boolean(a.isAnonymous) };
+      } else if (op === 'squadsMine') {
+        url = '/api/phase1/squads/mine?termId=' + encodeURIComponent(a.termId || '') + '&t=' + Date.now();
+      } else if (op === 'squadInvites') {
+        url = '/api/phase1/squads/invites?t=' + Date.now();
+      } else if (op === 'squadPreview') {
+        url = '/api/phase1/squads/preview?code=' + encodeURIComponent(a.code || '') + '&t=' + Date.now();
+      } else if (op === 'squadLeaderboard') {
+        const sp = new URLSearchParams({ squadId: a.squadId || '', termId: a.termId || '', t: String(Date.now()) });
+        if (a.offeringId) sp.set('offeringId', a.offeringId);
+        url = '/api/phase1/squads/leaderboard?' + sp.toString();
+      } else if (op === 'squadCreate') {
+        url = '/api/phase1/squads/create'; method = 'POST'; body = { name: a.name, term_id: a.termId };
+      } else if (op === 'squadJoin') {
+        url = '/api/phase1/squads/join'; method = 'POST'; body = { invite_code: a.code };
+      } else if (op === 'squadInviteById') {
+        url = '/api/phase1/squads/invite'; method = 'POST'; body = { squad_id: a.squadId, university_id: a.universityId };
+      } else if (op === 'squadRespondInvite') {
+        url = '/api/phase1/squads/respond-invite'; method = 'POST'; body = { invite_id: a.inviteId, action: a.action };
+      } else if (op === 'squadLeave') {
+        url = '/api/phase1/squads/leave'; method = 'POST'; body = { squad_id: a.squadId };
+      } else if (op === 'squadRemoveMember') {
+        url = '/api/phase1/squads/remove-member'; method = 'POST'; body = { squad_id: a.squadId, target_identity_id: a.targetIdentityId };
+      } else if (op === 'squadRegenCode') {
+        url = '/api/phase1/squads/regen-code'; method = 'POST'; body = { squad_id: a.squadId };
+      } else if (op === 'squadToggleInvites') {
+        url = '/api/phase1/squads/toggle-invites'; method = 'POST'; body = { squad_id: a.squadId, enabled: Boolean(a.enabled) };
+      } else if (op === 'squadDelete') {
+        url = '/api/phase1/squads/delete'; method = 'POST'; body = { squad_id: a.squadId };
       } else {
         return { ok: false, error: 'Unsupported Phase 1 op' };
       }
@@ -189,6 +236,19 @@
     if (op === 'getOverall') return bridge.getOverallLeaderboard(a.termId, a.viewScope, a.sectionFilter);
     if (op === 'bindId') return bridge.bindMyStudentId(a.programId, a.universityId);
     if (op === 'setAnonymity') return bridge.setMyAnonymity(Boolean(a.isAnonymous));
+    if (op === 'squadsMine') return bridge.getMyFriendSquads(a.termId);
+    if (op === 'squadInvites') return bridge.getMySquadInvites();
+    if (op === 'squadPreview') return bridge.previewFriendSquadByCode(a.code);
+    if (op === 'squadLeaderboard') return bridge.getSquadLeaderboard(a.squadId, a.termId, a.offeringId || null);
+    if (op === 'squadCreate') return bridge.createFriendSquad(a.name, a.termId);
+    if (op === 'squadJoin') return bridge.joinFriendSquad(a.code);
+    if (op === 'squadInviteById') return bridge.sendSquadInviteById(a.squadId, a.universityId);
+    if (op === 'squadRespondInvite') return bridge.respondSquadInvite(a.inviteId, a.action);
+    if (op === 'squadLeave') return bridge.leaveFriendSquad(a.squadId);
+    if (op === 'squadRemoveMember') return bridge.removeSquadMember(a.squadId, a.targetIdentityId);
+    if (op === 'squadRegenCode') return bridge.regenerateSquadInviteCode(a.squadId);
+    if (op === 'squadToggleInvites') return bridge.toggleSquadInvites(a.squadId, Boolean(a.enabled));
+    if (op === 'squadDelete') return bridge.deleteFriendSquad(a.squadId);
     return { ok: false, error: 'Unsupported Phase 1 op' };
   }
 
@@ -537,9 +597,280 @@
     return modeBar + tierInfo + pinnedHtml + listHtml;
   }
 
+  function buildSquadInviteUrl(code) {
+    const clean = String(code || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (typeof location === 'undefined') return '?joinSquad=' + encodeURIComponent(clean);
+    return location.origin + location.pathname + '?joinSquad=' + encodeURIComponent(clean);
+  }
+
+  function p1RenderPrivacyBanner(squadsEnabled) {
+    const btn = squadsEnabled
+      ? '<button type="button" class="lb-btn lb-btn-sm lb-btn-primary" data-lb-act="setMainTab" data-v="squads">جروبات الصحاب</button>'
+      : '';
+    return '<div class="lb-privacy-banner" role="note">' +
+      '<span>وضع الخصوصية مفعّل — يظهر ترتيبك وإحصائيات الدفعة فقط. عايز تتنافس مع صحابك؟ اعمل أو انضم لجروب صحاب خاص.</span>' +
+      btn + '</div>';
+  }
+
+  async function p1LoadSquadsAll(onUpdate) {
+    if (!state.p1Context || !state.p1Context.ok) return;
+    const termId = state.p1Context.active_term && state.p1Context.active_term.id;
+    const viewer = state.p1Context.viewer || {};
+    if (!termId || !viewer.student_identity_id) return;
+    state.squadLoading = true;
+    state.squadError = '';
+    if (onUpdate) onUpdate();
+    try {
+      const [sqRes, invRes] = await Promise.all([
+        p1Call('squadsMine', { termId }),
+        p1Call('squadInvites', {}),
+      ]);
+      if (sqRes && sqRes.ok) {
+        state.squadsList = Array.isArray(sqRes.squads) ? sqRes.squads : [];
+        if (state.activeSquadId && !state.squadsList.some((s) => s.id === state.activeSquadId)) {
+          state.activeSquadId = '';
+          state.squadLeaderboard = null;
+        }
+        if (!state.activeSquadId && state.squadsList.length) {
+          state.activeSquadId = state.squadsList[0].id;
+        }
+      }
+      if (invRes && invRes.ok) {
+        state.squadInvites = Array.isArray(invRes.invites) ? invRes.invites : [];
+        if (state.p1Context.viewer) {
+          state.p1Context.viewer.pending_squad_invites_count = state.squadInvites.length;
+        }
+      }
+      if (state.activeSquadId) {
+        const lbRes = await p1Call('squadLeaderboard', {
+          squadId: state.activeSquadId,
+          termId,
+          offeringId: state.squadCourseOfferingId || null,
+        });
+        if (lbRes && lbRes.ok) state.squadLeaderboard = lbRes;
+        else state.squadError = (lbRes && lbRes.error) || 'تعذر جلب ترتيب الجروب.';
+      }
+      if (state.squadPendingDeepLinkCode) {
+        const code = state.squadPendingDeepLinkCode;
+        state.squadPendingDeepLinkCode = '';
+        state.squadShowJoin = true;
+        state.squadJoinCodeDraft = code;
+        const pRes = await p1Call('squadPreview', { code });
+        if (pRes && pRes.ok) state.squadPreview = pRes;
+        else state.squadError = (pRes && pRes.error) || 'كود الدعوة غير صالح.';
+      }
+    } catch {
+      state.squadError = 'تعذر الاتصال بـ Supabase.';
+    } finally {
+      state.squadLoading = false;
+      if (onUpdate) onUpdate();
+    }
+  }
+
+  async function p1LoadSquadLeaderboard(onUpdate) {
+    if (!state.p1Context || !state.p1Context.ok || !state.activeSquadId) return;
+    const termId = state.p1Context.active_term && state.p1Context.active_term.id;
+    state.squadLoading = true;
+    state.squadError = '';
+    if (onUpdate) onUpdate();
+    try {
+      const lbRes = await p1Call('squadLeaderboard', {
+        squadId: state.activeSquadId,
+        termId,
+        offeringId: state.squadCourseOfferingId || null,
+      });
+      if (lbRes && lbRes.ok) state.squadLeaderboard = lbRes;
+      else state.squadError = (lbRes && lbRes.error) || 'تعذر جلب ترتيب الجروب.';
+    } catch {
+      state.squadError = 'تعذر الاتصال بـ Supabase.';
+    } finally {
+      state.squadLoading = false;
+      if (onUpdate) onUpdate();
+    }
+  }
+
+  function p1RenderSquadsView() {
+    const ctx = state.p1Context || {};
+    const viewer = ctx.viewer || {};
+    const settings = ctx.app_settings || {};
+    if (settings.squads_enabled === false && !viewer.is_super_admin) {
+      return '<div class="lb-empty">ميزة جروبات الصحاب متوقفة مؤقتاً من الأدمن.</div>';
+    }
+    if (!viewer.student_identity_id) {
+      return p1RenderBindCard() + '<div class="lb-empty">اربط رقمك الجامعي أولاً لإنشاء أو الانضمام لجروبات الصحاب الخاصة.</div>';
+    }
+
+    const invCount = Array.isArray(state.squadInvites) ? state.squadInvites.length : Number(viewer.pending_squad_invites_count || 0);
+    const topBar = '<div class="lb-sq-topbar">' +
+      '<button type="button" class="lb-btn lb-btn-sm lb-btn-primary" data-lb-act="sqToggleCreate">+ إنشاء جروب جديد</button>' +
+      '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="sqToggleJoin">انضمام بكود</button>' +
+      '<button type="button" class="lb-btn lb-btn-sm' + (state.squadShowInvites ? ' lb-btn-active' : '') + '" data-lb-act="sqToggleInvites">الدعوات الواردة' +
+      (invCount > 0 ? ' <span class="lb-sq-badge"><bdi dir="ltr" class="tabular-nums">' + esc(invCount) + '</bdi></span>' : '') +
+      '</button>' +
+      '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="sqRefresh"' + (state.squadLoading ? ' disabled' : '') + '>تحديث</button>' +
+      '</div>';
+
+    const createPanel = state.squadShowCreate
+      ? '<div class="lb-sq-panel">' +
+        '<strong>إنشاء جروب صحاب خاص</strong>' +
+        '<div class="lb-bind-form">' +
+        '<input type="text" class="lb-search" data-lb-sq-create="1" maxlength="40" value="' + esc(state.squadCreateName) + '" placeholder="اسم الجروب (مثال: شلة CS)" aria-label="اسم الجروب" />' +
+        '<button type="button" class="lb-btn lb-btn-sm lb-btn-primary" data-lb-act="sqCreate"' + (state.squadBusy ? ' disabled' : '') + '>إنشاء</button>' +
+        '</div></div>'
+      : '';
+
+    let joinPanel = '';
+    if (state.squadShowJoin) {
+      const pv = state.squadPreview;
+      const pvHtml = pv
+        ? '<div class="lb-sq-preview">' +
+          '<div><strong>' + esc(pv.name) + '</strong> · <span dir="ltr" class="tabular-nums">' + esc(pv.member_count) + ' / ' + esc(pv.max_members) + '</span> عضو · ' + esc(pv.term_name) + '</div>' +
+          '<small>بانضمامك توافق على ظهور درجاتك وترتيبك لأعضاء هذا الجروب فقط. باقي الدفعة تظل مخفية تماماً.</small>' +
+          '<div class="lb-sq-actions">' +
+          '<button type="button" class="lb-btn lb-btn-sm lb-btn-primary" data-lb-act="sqJoinConfirm"' + (state.squadBusy || pv.invite_enabled === false ? ' disabled' : '') + '>موافقة وانضمام</button>' +
+          '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="sqCloseJoin">إلغاء</button>' +
+          '</div></div>'
+        : '';
+      joinPanel = '<div class="lb-sq-panel">' +
+        '<strong>انضمام بكود الدعوة</strong>' +
+        '<div class="lb-bind-form">' +
+        '<input type="text" class="lb-search" dir="ltr" data-lb-sq-join="1" maxlength="16" value="' + esc(state.squadJoinCodeDraft) + '" placeholder="أدخل كود الدعوة (8 حروف/أرقام)" aria-label="كود الدعوة" />' +
+        '<button type="button" class="lb-btn lb-btn-sm lb-btn-primary" data-lb-act="sqPreview"' + (state.squadBusy ? ' disabled' : '') + '>معاينة</button>' +
+        '</div>' + pvHtml + '</div>';
+    }
+
+    let invitesPanel = '';
+    if (state.squadShowInvites) {
+      const invs = Array.isArray(state.squadInvites) ? state.squadInvites : [];
+      invitesPanel = '<div class="lb-sq-panel">' +
+        '<strong>الدعوات الواردة (' + esc(invs.length) + ')</strong>' +
+        (!invs.length
+          ? '<small class="lb-sq-muted">لا توجد دعوات معلقة حالياً.</small>'
+          : invs.map((iv) => (
+            '<div class="lb-sq-invite-row">' +
+            '<div class="lb-sq-invite-meta"><strong>' + esc(iv.squad_name) + '</strong>' +
+            '<small>من: ' + esc(iv.inviter_display_name) + ' · <span dir="ltr" class="tabular-nums">' + esc(iv.member_count) + ' / ' + esc(iv.max_members) + '</span> عضو · ' + esc(iv.term_name) + '</small></div>' +
+            '<div class="lb-sq-actions">' +
+            '<button type="button" class="lb-btn lb-btn-sm lb-btn-primary" data-lb-act="sqRespondInv" data-v="' + esc(iv.invite_id) + '" data-a="accept"' + (state.squadBusy ? ' disabled' : '') + '>قبول</button>' +
+            '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="sqRespondInv" data-v="' + esc(iv.invite_id) + '" data-a="decline"' + (state.squadBusy ? ' disabled' : '') + '>رفض</button>' +
+            '<button type="button" class="lb-btn lb-btn-sm lb-btn-danger" data-lb-act="sqRespondInv" data-v="' + esc(iv.invite_id) + '" data-a="block"' + (state.squadBusy ? ' disabled' : '') + '>تجاهل هذا الجروب</button>' +
+            '</div></div>'
+          )).join('')) +
+        '</div>';
+    }
+
+    const msgBars = (state.squadNotice ? '<div class="lb-honest-note">' + esc(state.squadNotice) + '</div>' : '')
+      + (state.squadError ? '<div class="pg-alert err">' + esc(state.squadError) + '</div>' : '');
+
+    if (!state.squadsList.length) {
+      return topBar + createPanel + joinPanel + invitesPanel + msgBars +
+        (state.squadLoading ? '<div class="lb-empty">جاري تحميل جروباتك...</div>' : '<div class="lb-empty">لسه مش في أي جروب صحاب — اعمل جروب جديد أو انضم بكود من صحابك!</div>');
+    }
+
+    const pills = '<nav class="lb-scopes" aria-label="اختيار الجروب">' +
+      state.squadsList.map((sq) => (
+        '<button type="button" class="lb-scope-pill' + (state.activeSquadId === sq.id ? ' active' : '') + '" data-lb-act="sqSelect" data-v="' + esc(sq.id) + '">' +
+        '<bdi>' + esc(sq.name) + '</bdi> <span class="lb-cnt"><bdi dir="ltr" class="tabular-nums">' + esc(sq.member_count) + '/' + esc(sq.max_members) + '</bdi></span></button>'
+      )).join('') + '</nav>';
+
+    const lb = state.squadLeaderboard;
+    let bodyHtml = '';
+    if (state.squadLoading && !lb) {
+      bodyHtml = '<div class="lb-empty">جاري تحميل ترتيب الجروب...</div>';
+    } else if (lb && lb.ok) {
+      const meta = lb.squad_meta || {};
+      const isOwner = Boolean(meta.is_owner);
+      const offs = (ctx.offerings || []).filter((o) => Number(o.graded_count || 0) > 0);
+      const coursePills = '<nav class="lb-scopes" aria-label="مادة المقارنة">' +
+        '<button type="button" class="lb-scope-pill' + (!state.squadCourseOfferingId ? ' active' : '') + '" data-lb-act="sqCourse" data-v="">المجموع الكلي (Overall)</button>' +
+        offs.map((o) => (
+          '<button type="button" class="lb-scope-pill' + (state.squadCourseOfferingId === o.id ? ' active' : '') + '" data-lb-act="sqCourse" data-v="' + esc(o.id) + '"><bdi>' + esc(o.title) + '</bdi></button>'
+        )).join('') + '</nav>';
+
+      const invitePanel = '<div class="lb-sq-panel">' +
+        '<div class="lb-sq-head">' +
+        '<div><strong><bdi>' + esc(meta.name) + '</bdi></strong> · <span dir="ltr" class="tabular-nums">' + esc(meta.member_count) + ' / ' + esc(meta.max_members) + '</span> عضو</div>' +
+        '<div class="lb-sq-actions">' +
+        '<button type="button" class="lb-btn lb-btn-sm lb-btn-danger" data-lb-act="sqLeave" data-v="' + esc(meta.id) + '"' + (state.squadBusy ? ' disabled' : '') + '>مغادرة الجروب</button>' +
+        (isOwner ? '<button type="button" class="lb-btn lb-btn-sm lb-btn-danger" data-lb-act="sqDelete" data-v="' + esc(meta.id) + '"' + (state.squadBusy ? ' disabled' : '') + '>حذف الجروب</button>' : '') +
+        '</div></div>' +
+        '<div class="lb-sq-invite-grid">' +
+        '<div class="lb-sq-code-box">' +
+        '<small>كود الدعوة: <strong dir="ltr" class="tabular-nums">' + esc(meta.invite_code) + '</strong></small>' +
+        '<div class="lb-sq-actions">' +
+        '<button type="button" class="lb-btn lb-btn-sm lb-btn-primary" data-lb-act="sqCopyLink" data-v="' + esc(meta.invite_code) + '">نسخ رابط الدعوة</button>' +
+        '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="sqCopyCode" data-v="' + esc(meta.invite_code) + '">نسخ الكود</button>' +
+        (isOwner ? '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="sqRegenCode" data-v="' + esc(meta.id) + '">تجديد الكود</button>' : '') +
+        (isOwner ? '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="sqToggleInvEnabled" data-v="' + esc(meta.id) + '" data-en="' + (meta.invite_enabled ? '0' : '1') + '">' + (meta.invite_enabled ? 'إيقاف الانضمام بالكود' : 'تفعيل الانضمام بالكود') + '</button>' : '') +
+        '</div></div>' +
+        '<div class="lb-sq-id-box">' +
+        '<small>دعوة صديق بالـ ID (عمياء لحماية الخصوصية)</small>' +
+        '<div class="lb-bind-form">' +
+        '<input type="text" class="lb-search" dir="ltr" data-lb-sq-invite-id="1" maxlength="32" value="' + esc(state.squadInviteIdDraft) + '" placeholder="الرقم الجامعي" aria-label="دعوة صديق بالرقم الجامعي" />' +
+        '<button type="button" class="lb-btn lb-btn-sm lb-btn-primary" data-lb-act="sqSendInviteId" data-v="' + esc(meta.id) + '"' + (state.squadBusy ? ' disabled' : '') + '>إرسال دعوة</button>' +
+        '</div></div>' +
+        '</div></div>';
+
+      const rows = Array.isArray(lb.rows) ? lb.rows : [];
+      const nSquad = Number(lb.squad_ranked_count || 0);
+      const isCourse = lb.mode === 'course';
+      const rowsHtml = '<div class="lb-list" role="list" aria-label="ترتيب أعضاء الجروب">' + rows.map((row) => {
+        const isSelf = Boolean(row.is_self);
+        const unranked = Boolean(row.is_unranked);
+        const dualBadges = unranked
+          ? '<span class="lb-muted-chip">غير مرصود في هذه المادة</span>'
+          : '<div class="lb-sq-badges">' +
+            '<span class="lb-sq-rank-primary"><span dir="ltr" class="tabular-nums">#' + esc(row.squad_rank) + ' / ' + esc(nSquad) + '</span> في الجروب</span>' +
+            '<span class="lb-sq-rank-secondary"><span dir="ltr" class="tabular-nums">#' + esc(row.cohort_rank) + ' / ' + esc(row.cohort_total) + '</span> على الدفعة (أعلى من ' + esc(fmtNum(row.cohort_percentile)) + '%)</span>' +
+            '</div>';
+        const scoreHtml = unranked
+          ? '<span class="lb-row-sub">—</span>'
+          : (isCourse
+            ? '<strong class="lb-row-pct"><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(row.effective_score)) + ' / ' + esc(fmtNum(row.official_coursework_max)) + '</bdi></strong>' +
+              (Number(row.overflow_bonus || 0) > 0 ? '<span class="lb-ov-chip"><bdi dir="ltr" class="tabular-nums">+' + esc(fmtNum(row.overflow_bonus)) + '</bdi> فائض</span>' : '')
+            : '<strong class="lb-row-pct"><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(row.weighted_pct)) + '%</bdi></strong>' +
+              '<span class="lb-row-sub"><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(row.sum_effective)) + ' / ' + esc(fmtNum(row.sum_effective_max)) + '</bdi></span>');
+        const rmBtn = (isOwner && !isSelf && row.role !== 'owner')
+          ? '<button type="button" class="lb-btn lb-btn-sm lb-btn-danger" data-lb-act="sqRemoveMember" data-v="' + esc(meta.id) + '" data-t="' + esc(row.student_identity_id) + '">إزالة</button>'
+          : '';
+        return '<div class="lb-row-card' + (isSelf ? ' is-self' : '') + (unranked ? ' is-unranked' : '') + '" role="listitem">' +
+          '<div class="lb-row-main">' +
+          '<span class="lb-rank ' + (unranked ? '' : rankClass(row.squad_rank)) + '"><bdi dir="ltr" class="tabular-nums">' + (unranked ? '—' : ('#' + row.squad_rank)) + '</bdi></span>' +
+          '<div class="lb-row-ident">' +
+          '<strong><bdi>' + esc(row.display_name) + '</bdi>' + (isSelf ? ' <span class="lb-self-chip">أنت</span>' : '') + (row.role === 'owner' ? ' <span class="lb-split-chip">مشرف</span>' : '') + '</strong>' +
+          dualBadges +
+          '</div>' +
+          '<div class="lb-row-metrics">' + scoreHtml + (unranked ? '' : renderDelta(row.diff_from_cohort_avg)) + '</div>' +
+          rmBtn +
+          '</div></div>';
+      }).join('') + '</div>';
+
+      bodyHtml = invitePanel + coursePills + rowsHtml;
+    }
+
+    return topBar + createPanel + joinPanel + invitesPanel + msgBars + pills + bodyHtml;
+  }
+
   function p1RenderHub() {
     const ctx = state.p1Context;
     const viewer = (ctx && ctx.viewer) || {};
+    const settings = (ctx && ctx.app_settings) || {};
+    const squadsEnabled = settings.squads_enabled !== false || Boolean(viewer.is_super_admin);
+    const invCount = Array.isArray(state.squadInvites) && state.squadInvites.length ? state.squadInvites.length : Number(viewer.pending_squad_invites_count || 0);
+
+    const topTabs = '<div class="lb-main-tabs" role="tablist" aria-label="أقسام الليدربورد">' +
+      '<button type="button" role="tab" class="lb-main-tab' + (state.mainTab === 'cohort' ? ' active' : '') + '" data-lb-act="setMainTab" data-v="cohort" aria-selected="' + (state.mainTab === 'cohort') + '">ترتيبي على الدفعة</button>' +
+      (squadsEnabled
+        ? '<button type="button" role="tab" class="lb-main-tab' + (state.mainTab === 'squads' ? ' active' : '') + '" data-lb-act="setMainTab" data-v="squads" aria-selected="' + (state.mainTab === 'squads') + '">جروبات الصحاب' +
+          (invCount > 0 ? ' <span class="lb-sq-badge"><bdi dir="ltr" class="tabular-nums">' + esc(invCount) + '</bdi></span>' : '') +
+          '</button>'
+        : '') +
+      '</div>';
+
+    if (state.mainTab === 'squads' && squadsEnabled) {
+      return '<div class="lb-wrap">' + topTabs + p1RenderSquadsView() + '</div>';
+    }
+
     const offs = (ctx && Array.isArray(ctx.offerings)) ? ctx.offerings : [];
     const gradedOffs = offs.filter((o) => Number(o.graded_count || 0) > 0);
     const pillOffs = gradedOffs.length ? gradedOffs : offs;
@@ -569,7 +900,9 @@
       : '';
 
     const activeData = activeOff ? state.p1CourseData : state.p1OverallData;
-    const hideSearch = Boolean(activeData && activeData.view_scope === 'rank_only');
+    const isRankOnlyMode = Boolean(activeData && activeData.view_scope === 'rank_only');
+    const privacyBanner = isRankOnlyMode ? p1RenderPrivacyBanner(squadsEnabled) : '';
+    const hideSearch = isRankOnlyMode;
     const toolbar = '<div class="lb-toolbar">' +
       (hideSearch ? '' : '<input type="search" class="lb-search" data-lb-search="1" value="' + esc(state.searchQuery) + '" placeholder="بحث بالاسم أو الرقم الجامعي..." aria-label="بحث في الليدربورد" />') +
       (hideSearch ? '' : '<select class="lb-select" data-lb-pagesize="1" aria-label="عدد الصفوف في الصفحة"><option value="25"' + (state.pageSize === 25 ? ' selected' : '') + '>25 صف</option><option value="50"' + (state.pageSize === 50 ? ' selected' : '') + '>50 صف</option></select>') +
@@ -588,7 +921,7 @@
       bodyHtml = state.p1OverallData ? p1RenderOverallView(state.p1OverallData) : '<div class="lb-empty">لا توجد بيانات ترتيب عام بعد.</div>';
     }
 
-    return '<div class="lb-wrap">' + scopePills + p1RenderBindCard() + togglesRow + anonNote + toolbar + errBar + bodyHtml + '</div>';
+    return '<div class="lb-wrap">' + topTabs + scopePills + privacyBanner + p1RenderBindCard() + togglesRow + anonNote + toolbar + errBar + bodyHtml + '</div>';
   }
 
   async function p1LoadActiveScope(onUpdate) {
@@ -803,11 +1136,13 @@
       const sp = new URLSearchParams(location.search);
       const rawTab = String(sp.get('tab') || '').trim().toLowerCase();
       const rawCourse = slugCourse(sp.get('course') || '');
-      const allowedTabs = new Set(['official', 'leaderboard', 'overall', 'tracker']);
+      const rawJoin = String(sp.get('joinSquad') || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const allowedTabs = new Set(['official', 'leaderboard', 'overall', 'tracker', 'squads']);
       const tab = allowedTabs.has(rawTab) ? rawTab : '';
       const course = CANON_ID_RE.test(rawCourse) ? rawCourse : '';
-      if (!tab && !course) return null;
-      return { tab, course };
+      const joinSquad = /^[A-Z0-9]{6,16}$/.test(rawJoin) ? rawJoin : '';
+      if (!tab && !course && !joinSquad) return null;
+      return { tab, course, joinSquad };
     } catch {
       return null;
     }
@@ -815,6 +1150,15 @@
 
   function applyDeepLink(dl) {
     if (!dl || typeof dl !== 'object') return false;
+    if (dl.joinSquad) {
+      state.mainTab = 'squads';
+      state.squadPendingDeepLinkCode = dl.joinSquad;
+      return true;
+    }
+    if (dl.tab === 'squads') {
+      state.mainTab = 'squads';
+      return true;
+    }
     if (dl.course) {
       state.scope = dl.course;
       state.page = 1;
@@ -1349,6 +1693,10 @@
             state.scope = 'overall';
           }
           await p1LoadActiveScope(onUpdate);
+          if (state.mainTab === 'squads' || state.squadPendingDeepLinkCode) {
+            state.mainTab = 'squads';
+            await p1LoadSquadsAll(onUpdate);
+          }
           if (manual) notifyToast('تم تحديث الليدربورد من Supabase ✓');
           return;
         }
@@ -1440,7 +1788,186 @@
       const act = el.dataset.lbAct;
       const v = el.dataset.v || '';
 
-      if (act === 'setScope' || act === 'jumpCourse') {
+      if (act === 'setMainTab') {
+        state.mainTab = v === 'squads' ? 'squads' : 'cohort';
+        state.squadError = '';
+        state.squadNotice = '';
+        if (state.mainTab === 'squads' && state.p1Active) {
+          await p1LoadSquadsAll(triggerRender);
+        } else {
+          triggerRender();
+        }
+      } else if (act === 'sqToggleCreate') {
+        state.squadShowCreate = !state.squadShowCreate;
+        state.squadShowJoin = false;
+        state.squadShowInvites = false;
+        triggerRender();
+      } else if (act === 'sqToggleJoin') {
+        state.squadShowJoin = !state.squadShowJoin;
+        state.squadShowCreate = false;
+        state.squadShowInvites = false;
+        state.squadPreview = null;
+        triggerRender();
+      } else if (act === 'sqCloseJoin') {
+        state.squadShowJoin = false;
+        state.squadPreview = null;
+        triggerRender();
+      } else if (act === 'sqToggleInvites') {
+        state.squadShowInvites = !state.squadShowInvites;
+        state.squadShowCreate = false;
+        state.squadShowJoin = false;
+        if (state.squadShowInvites) {
+          const invRes = await p1Call('squadInvites', {});
+          if (invRes && invRes.ok) state.squadInvites = invRes.invites || [];
+        }
+        triggerRender();
+      } else if (act === 'sqRefresh') {
+        await p1LoadSquadsAll(triggerRender);
+      } else if (act === 'sqCreate') {
+        const name = String(state.squadCreateName || '').trim();
+        const termId = state.p1Context && state.p1Context.active_term && state.p1Context.active_term.id;
+        state.squadBusy = true; state.squadError = ''; state.squadNotice = ''; triggerRender();
+        const res = await p1Call('squadCreate', { name, termId });
+        state.squadBusy = false;
+        if (res && res.ok && res.squad) {
+          state.squadCreateName = '';
+          state.squadShowCreate = false;
+          state.activeSquadId = res.squad.id;
+          notifyToast('تم إنشاء الجروب بنجاح ✓');
+          await p1LoadSquadsAll(triggerRender);
+        } else {
+          state.squadError = (res && res.error) || 'تعذر إنشاء الجروب.';
+          triggerRender();
+        }
+      } else if (act === 'sqPreview') {
+        const code = String(state.squadJoinCodeDraft || '').trim().toUpperCase();
+        state.squadBusy = true; state.squadError = ''; state.squadPreview = null; triggerRender();
+        const res = await p1Call('squadPreview', { code });
+        state.squadBusy = false;
+        if (res && res.ok) state.squadPreview = res;
+        else state.squadError = (res && res.error) || 'لا يوجد جروب بهذا الكود.';
+        triggerRender();
+      } else if (act === 'sqJoinConfirm') {
+        const code = String(state.squadJoinCodeDraft || '').trim().toUpperCase();
+        state.squadBusy = true; state.squadError = ''; triggerRender();
+        const res = await p1Call('squadJoin', { code });
+        state.squadBusy = false;
+        if (res && res.ok) {
+          state.squadShowJoin = false;
+          state.squadPreview = null;
+          state.squadJoinCodeDraft = '';
+          state.activeSquadId = res.squad_id || '';
+          notifyToast('تم الانضمام للجروب بنجاح ✓');
+          await p1LoadSquadsAll(triggerRender);
+        } else {
+          state.squadError = (res && res.error) || 'تعذر الانضمام للجروب.';
+          triggerRender();
+        }
+      } else if (act === 'sqRespondInv' && v) {
+        const action = el.dataset.a || 'decline';
+        state.squadBusy = true; state.squadError = ''; triggerRender();
+        const res = await p1Call('squadRespondInvite', { inviteId: v, action });
+        state.squadBusy = false;
+        if (res && res.ok) {
+          if (action === 'accept' && res.squad_id) state.activeSquadId = res.squad_id;
+          notifyToast(action === 'accept' ? 'تم قبول الدعوة والانضمام ✓' : (action === 'block' ? 'تم تجاهل هذا الجروب ✓' : 'تم رفض الدعوة ✓'));
+          await p1LoadSquadsAll(triggerRender);
+        } else {
+          state.squadError = (res && res.error) || 'تعذر تنفيذ الإجراء.';
+          triggerRender();
+        }
+      } else if (act === 'sqSelect' && v) {
+        state.activeSquadId = v;
+        await p1LoadSquadLeaderboard(triggerRender);
+      } else if (act === 'sqCourse') {
+        state.squadCourseOfferingId = v || '';
+        await p1LoadSquadLeaderboard(triggerRender);
+      } else if (act === 'sqCopyLink' && v) {
+        await copyText(buildSquadInviteUrl(v), 'تم نسخ رابط دعوة الجروب (بدون ID) ✓');
+      } else if (act === 'sqCopyCode' && v) {
+        await copyText(v, 'تم نسخ كود الدعوة ✓');
+      } else if (act === 'sqRegenCode' && v) {
+        state.squadBusy = true; triggerRender();
+        const res = await p1Call('squadRegenCode', { squadId: v });
+        state.squadBusy = false;
+        if (res && res.ok) {
+          notifyToast('تم تجديد كود الدعوة ✓');
+          await p1LoadSquadsAll(triggerRender);
+        } else {
+          state.squadError = (res && res.error) || 'تعذر تجديد الكود.';
+          triggerRender();
+        }
+      } else if (act === 'sqToggleInvEnabled' && v) {
+        const en = el.dataset.en === '1';
+        state.squadBusy = true; triggerRender();
+        const res = await p1Call('squadToggleInvites', { squadId: v, enabled: en });
+        state.squadBusy = false;
+        if (res && res.ok) {
+          notifyToast(en ? 'تم تفعيل الانضمام عبر الكود ✓' : 'تم إيقاف الانضمام عبر الكود مؤقتاً ✓');
+          await p1LoadSquadsAll(triggerRender);
+        } else {
+          state.squadError = (res && res.error) || 'تعذر تعديل الحالة.';
+          triggerRender();
+        }
+      } else if (act === 'sqSendInviteId' && v) {
+        const cleanId = normId(state.squadInviteIdDraft);
+        if (!cleanId) {
+          state.squadError = 'أدخل الرقم الجامعي.';
+          triggerRender();
+          return;
+        }
+        state.squadBusy = true; state.squadError = ''; state.squadNotice = ''; triggerRender();
+        const res = await p1Call('squadInviteById', { squadId: v, universityId: cleanId });
+        state.squadBusy = false;
+        if (res && res.ok) {
+          state.squadInviteIdDraft = '';
+          state.squadNotice = res.message || 'تم إرسال الدعوة إذا كان الحساب مفعّلاً ومطابقاً للدفعة';
+        } else {
+          state.squadError = (res && res.error) || 'تعذر إرسال الدعوة.';
+        }
+        triggerRender();
+      } else if (act === 'sqLeave' && v) {
+        if (typeof global.confirm === 'function' && !global.confirm('هل تريد مغادرة الجروب؟ ستختفي درجاتك فوراً من الجروب.')) return;
+        state.squadBusy = true; triggerRender();
+        const res = await p1Call('squadLeave', { squadId: v });
+        state.squadBusy = false;
+        if (res && res.ok) {
+          state.activeSquadId = '';
+          state.squadLeaderboard = null;
+          notifyToast('تمت مغادرة الجروب بنجاح ✓');
+          await p1LoadSquadsAll(triggerRender);
+        } else {
+          state.squadError = (res && res.error) || 'تعذر مغادرة الجروب.';
+          triggerRender();
+        }
+      } else if (act === 'sqDelete' && v) {
+        if (typeof global.confirm === 'function' && !global.confirm('هل تريد حذف الجروب نهائياً لجميع الأعضاء؟')) return;
+        state.squadBusy = true; triggerRender();
+        const res = await p1Call('squadDelete', { squadId: v });
+        state.squadBusy = false;
+        if (res && res.ok) {
+          state.activeSquadId = '';
+          state.squadLeaderboard = null;
+          notifyToast('تم حذف الجروب بنجاح ✓');
+          await p1LoadSquadsAll(triggerRender);
+        } else {
+          state.squadError = (res && res.error) || 'تعذر حذف الجروب.';
+          triggerRender();
+        }
+      } else if (act === 'sqRemoveMember' && v) {
+        const tid = el.dataset.t || '';
+        if (typeof global.confirm === 'function' && !global.confirm('إزالة هذا العضو من الجروب؟')) return;
+        state.squadBusy = true; triggerRender();
+        const res = await p1Call('squadRemoveMember', { squadId: v, targetIdentityId: tid });
+        state.squadBusy = false;
+        if (res && res.ok) {
+          notifyToast('تمت إزالة العضو ✓');
+          await p1LoadSquadsAll(triggerRender);
+        } else {
+          state.squadError = (res && res.error) || 'تعذر إزالة العضو.';
+          triggerRender();
+        }
+      } else if (act === 'setScope' || act === 'jumpCourse') {
         const nextScope = (!v || v === 'overall') ? 'overall' : slugCourse(v);
         if (nextScope) {
           state.scope = nextScope;
@@ -1669,6 +2196,9 @@
         state.p1BindDraft = t.value;
         return;
       }
+      if (t.dataset.lbSqCreate === '1') { state.squadCreateName = t.value; return; }
+      if (t.dataset.lbSqJoin === '1') { state.squadJoinCodeDraft = t.value; return; }
+      if (t.dataset.lbSqInviteId === '1') { state.squadInviteIdDraft = t.value; return; }
       if (t.dataset.lbSearch !== '1') return;
       state.searchQuery = t.value;
       state.page = 1;

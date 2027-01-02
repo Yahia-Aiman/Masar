@@ -1034,6 +1034,10 @@ def phase1_update_app_settings(db: dict, settings_id: str, cohort_id: str, updat
             body = {
                 "default_leaderboard_mode": mode,
                 "min_courses_for_official_rank": min_courses,
+                "squads_enabled": bool(updates.get("squads_enabled", True)),
+                "max_squad_members": max(2, min(100, int(updates.get("max_squad_members") or 15))),
+                "max_squads_per_student": max(1, min(50, int(updates.get("max_squads_per_student") or 5))),
+                "max_pending_invites_per_squad": max(1, min(100, int(updates.get("max_pending_invites_per_squad") or 20))),
                 "updated_by": my_uid or None,
                 "updated_at": utc_now_iso(),
             }
@@ -1152,3 +1156,78 @@ def phase1_publish_grade_batch(db: dict, batch_id: str) -> dict:
 
 def phase1_rollback_grade_batch(db: dict, batch_id: str) -> dict:
     return _call_phase1_rpc(db, "admin_rollback_grade_batch", {"p_batch_id": str(batch_id or "")})
+
+
+# ---------------------------------------------------------------------------
+# Private Friend Squads RPC Helpers (Dual Invite: Code/Link + Blind ID)
+# ---------------------------------------------------------------------------
+def phase1_squad_create(db: dict, name: str, term_id: str) -> dict:
+    return _call_phase1_rpc(db, "create_friend_squad", {"p_name": str(name or ""), "p_term_id": str(term_id or "")})
+
+
+def phase1_squad_preview(db: dict, invite_code: str) -> dict:
+    return _call_phase1_rpc(db, "preview_friend_squad_by_code", {"p_invite_code": str(invite_code or "")})
+
+
+def phase1_squad_join(db: dict, invite_code: str) -> dict:
+    return _call_phase1_rpc(db, "join_friend_squad", {"p_invite_code": str(invite_code or "")})
+
+
+def phase1_squad_invite_by_id(db: dict, squad_id: str, target_university_id: str) -> dict:
+    return _call_phase1_rpc(
+        db,
+        "send_squad_invite_by_id",
+        {"p_squad_id": str(squad_id or ""), "p_target_university_id": str(target_university_id or "")},
+    )
+
+
+def phase1_squad_my_invites(db: dict) -> dict:
+    return _call_phase1_rpc(db, "get_my_squad_invites", {})
+
+
+def phase1_squad_respond_invite(db: dict, invite_id: str, action: str) -> dict:
+    return _call_phase1_rpc(
+        db,
+        "respond_squad_invite",
+        {"p_invite_id": str(invite_id or ""), "p_action": str(action or "")},
+    )
+
+
+def phase1_squad_leave(db: dict, squad_id: str) -> dict:
+    return _call_phase1_rpc(db, "leave_friend_squad", {"p_squad_id": str(squad_id or "")})
+
+
+def phase1_squad_remove_member(db: dict, squad_id: str, target_identity_id: str) -> dict:
+    return _call_phase1_rpc(
+        db,
+        "remove_squad_member",
+        {"p_squad_id": str(squad_id or ""), "p_target_identity_id": str(target_identity_id or "")},
+    )
+
+
+def phase1_squad_regen_code(db: dict, squad_id: str) -> dict:
+    return _call_phase1_rpc(db, "regenerate_squad_invite_code", {"p_squad_id": str(squad_id or "")})
+
+
+def phase1_squad_toggle_invites(db: dict, squad_id: str, enabled: bool) -> dict:
+    return _call_phase1_rpc(
+        db,
+        "toggle_squad_invites",
+        {"p_squad_id": str(squad_id or ""), "p_enabled": bool(enabled)},
+    )
+
+
+def phase1_squad_delete(db: dict, squad_id: str) -> dict:
+    return _call_phase1_rpc(db, "delete_friend_squad", {"p_squad_id": str(squad_id or "")})
+
+
+def phase1_squad_list_mine(db: dict, term_id: str) -> dict:
+    return _call_phase1_rpc(db, "get_my_friend_squads", {"p_term_id": str(term_id or "")})
+
+
+def phase1_squad_leaderboard(db: dict, squad_id: str, term_id: str, offering_id: str = None) -> dict:
+    return _call_phase1_rpc(
+        db,
+        "get_squad_leaderboard",
+        {"p_squad_id": str(squad_id or ""), "p_term_id": str(term_id or ""), "p_offering_id": offering_id or None},
+    )
