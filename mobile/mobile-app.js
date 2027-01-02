@@ -1593,8 +1593,8 @@ async function initFirebase() {
       const applySbUser = async (rawUser) => {
         const u = sbAdapter.normalizeSupabaseUser(rawUser);
         currentUser = u;
-        resetAdminState();
         if (!u) {
+          resetAdminState();
           lastSignedInUid = '';
           initialCloudExtrasUid = '';
           await clearUserSessionCaches();
@@ -1602,9 +1602,10 @@ async function initFirebase() {
           render();
           return;
         }
-        if (lastSignedInUid && lastSignedInUid !== u.uid) {
+        if (lastSignedInUid !== u.uid) {
+          resetAdminState();
           initialCloudExtrasUid = '';
-          await clearUserSessionCaches();
+          if (lastSignedInUid) await clearUserSessionCaches();
         }
         lastSignedInUid = u.uid;
         updateSyncPill('live', 'متزامن ✓');
@@ -3538,7 +3539,6 @@ function specialListView(kind) {
       '<button type="button" data-act="gradesSubTab" data-v="official" class="tab ' + (gradesSubTab === 'official' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'official') + '">درجاتي الرسمية</button>' +
       '<button type="button" data-act="gradesSubTab" data-v="leaderboard" class="tab ' + (gradesSubTab === 'leaderboard' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'leaderboard') + '">الليدربورد</button>' +
       '<button type="button" data-act="gradesSubTab" data-v="tracker" class="tab ' + (gradesSubTab === 'tracker' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'tracker') + '">حاسبة الفاينال والمنشورات</button>' +
-      (window.MASAR_IS_MOBILE_ADMIN && window.MasarPhase1Admin ? '<button type="button" data-act="openPhase1Admin" class="tab">مركز التحكم</button>' : '') +
       '</div></div>';
     if (gradesSubTab === 'leaderboard' && window.MasarLeaderboardHub) {
       return topBanners() + subTabsHtml + window.MasarLeaderboardHub.renderHub({
@@ -4259,15 +4259,6 @@ async function action(a, v) {
       if (gradesSubTab === 'official' && window.MasarPersonalGrades) void window.MasarPersonalGrades.refreshFromServer(() => render());
       else if (gradesSubTab === 'leaderboard' && window.MasarLeaderboardHub) void window.MasarLeaderboardHub.refreshFromServer(() => render());
       break;
-    case 'openPhase1Admin': {
-      if (!window.MASAR_IS_MOBILE_ADMIN || !window.MasarPhase1Admin) break;
-      const rerenderAdminModal = () => {
-        show('مركز التحكم — Supabase', window.MasarPhase1Admin.render({ onRender: rerenderAdminModal, onToast: (m) => toast(m) }));
-      };
-      rerenderAdminModal();
-      void window.MasarPhase1Admin.loadAll({ onRender: rerenderAdminModal, onToast: (m) => toast(m) });
-      break;
-    }
     case 'matKind': matKindFilter = v || 'all'; render(); break;
     case 'matSource':
       matSourceFilter = v || 'all';

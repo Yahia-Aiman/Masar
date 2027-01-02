@@ -225,7 +225,7 @@
 
   function p1RenderBindCard() {
     const viewer = (state.p1Context && state.p1Context.viewer) || {};
-    if (viewer.university_id || viewer.has_batch_admin_scope) return '';
+    if (viewer.university_id) return '';
     return '<div class="lb-bind-card" role="region" aria-label="ربط الرقم الجامعي">' +
       '<div class="lb-bind-head">' +
       '<strong>اربط رقمك الجامعي لعرض درجاتك وترتيبك</strong>' +
