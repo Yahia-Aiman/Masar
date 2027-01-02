@@ -677,23 +677,11 @@ def admin_unlink_student_grade_claim(db: dict, student_id: str) -> dict:
         return {"ok": False, "error": "الرقم الجامعي غير صالح."}
     try:
         def _run(u, k, _uid, tok):
-            q_sid = urllib.parse.quote(sid, safe="")
-            si_rows = _rest_select(
-                u, k, tok, "student_identities",
-                f"select=id,bound_user_id&university_id=eq.{q_sid}&limit=1",
+            res = _rpc(
+                u, k, tok, "admin_unbind_student",
+                {"p_target_user_id": None, "p_university_id": sid, "p_reason": "Desktop Grade Claim Reset"},
             )
-            si_id = str(si_rows[0].get("id") or "") if isinstance(si_rows, list) and si_rows else ""
-            if si_id:
-                res_p1 = _rpc(
-                    u, k, tok, "admin_unbind_student_identity",
-                    {"p_student_identity_id": si_id, "p_reason": "Desktop Grade Claim Reset"},
-                )
-                if isinstance(res_p1, dict) and res_p1.get("ok"):
-                    out = dict(res_p1)
-                    out["studentId"] = sid
-                    return out
-            res_leg = _rpc(u, k, tok, "admin_unlink_student_grade", {"p_university_id": sid})
-            out = dict(res_leg) if isinstance(res_leg, dict) else {"ok": True}
+            out = dict(res) if isinstance(res, dict) else {"ok": True}
             out["studentId"] = sid
             return out
 

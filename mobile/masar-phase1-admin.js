@@ -606,12 +606,22 @@
         if (u && u.ok) state.users = { profiles: u.profiles || [], identities: u.identities || [] };
         rerender();
       } else if (act === 'unbind' && v) {
+        const ident = ((state.users && state.users.identities) || []).find((x) => String(x.id) === String(v));
+        const prof = ident && ident.bound_user_id
+          ? ((state.users && state.users.profiles) || []).find((p) => String(p.user_id) === String(ident.bound_user_id))
+          : null;
+        const confirmMsg = 'هل تريد فك ربط الرقم الجامعي نهائياً؟\n' +
+          '• الحساب / الإيميل: ' + ((prof && prof.email) || (ident && ident.bound_user_id) || 'غير معروف') + '\n' +
+          '• الرقم الجامعي: ' + ((ident && ident.university_id) || '—') + '\n' +
+          '• الاسم الرسمي: ' + ((ident && (ident.admin_override_name || ident.full_name)) || '—') + '\n' +
+          'سيتم مسح درجات الحساب، إعادة تعيين الوضع المجهول، وإزالة عضويات/دعوات جروبات الصحاب.';
+        if (typeof global.confirm === 'function' && !global.confirm(confirmMsg)) return;
         const reason = typeof global.prompt === 'function' ? (global.prompt('سبب فك الربط (يُسجّل في Audit Log):', 'Manual conflict resolution') || '') : 'Admin unbind';
         state.busy = true; rerender();
         const res = await api('unbind', { student_identity_id: v, reason });
         state.busy = false;
         if (res && res.ok) {
-          toast('تم فك ربط الرقم الجامعي بنجاح ✓');
+          toast('تم فك ربط الرقم الجامعي ومسح ارتباطاته بنجاح ✓');
           const u = await api('users');
           if (u && u.ok) state.users = { profiles: u.profiles || [], identities: u.identities || [] };
         } else toast((res && res.error) || 'تعذر فك الربط.');

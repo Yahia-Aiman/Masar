@@ -4103,9 +4103,9 @@ function settingsDialog(tabOverride) {
       '<div class="settings-card-head"><strong>بياناتي الجامعية (لعرض الدرجات)</strong>' +
       '<span class="settings-badge ' + (s.studentProfile?.universityId ? 'is-good' : '') + '">' + (s.studentProfile?.universityId ? esc(s.studentProfile.universityId) : 'لم يُضبط بعد') + '</span></div>' +
       '<p class="settings-card-desc">' + (s.studentProfile?.universityId
-        ? ('الاسم: ' + esc(s.studentProfile.fullName || '—') + ' · الرقم الجامعي: <bdi dir="ltr">' + esc(s.studentProfile.universityId) + '</bdi>')
-        : 'أدخل اسمك ورقمك الجامعي لتظهر درجاتك الرسمية الخاصة بك فقط بخصوصية تامة.') + '</p>' +
-      '<div class="actions">' + btn('editStudentProfile', s.studentProfile?.universityId ? (window.MASAR_IS_FRIEND_DIST ? 'تعديل الاسم (الرقم مقفول)' : 'تعديل الاسم / الرقم الجامعي') : 'إدخال الرقم الجامعي', 'grades', 'control') + '</div></div>';
+        ? ('الاسم الرسمي: ' + esc(s.studentProfile.fullName || '—') + ' · الرقم الجامعي: <bdi dir="ltr">' + esc(s.studentProfile.universityId) + '</bdi>')
+        : 'أدخل رقمك الجامعي فقط لربط حسابك وعرض درجاتك واسمك الرسمي تلقائياً من كشوف الدرجات.') + '</p>' +
+      '<div class="actions">' + btn('editStudentProfile', s.studentProfile?.universityId ? 'عرض درجاتي الرسمية' : 'إدخال الرقم الجامعي', 'grades', 'control') + '</div></div>';
 
     const adminShortcutPanel = !isFriend
       ? '<div class="panel secondary settings-admin-card">' +
@@ -4599,7 +4599,6 @@ async function action(a, v) {
       gradesSubTab = 'official';
       if (window.MasarPersonalGrades) {
         window.MasarPersonalGrades.state.showAdmin = false;
-        window.MasarPersonalGrades.state.editingProfile = true;
         window.MasarPersonalGrades.state.statusMsg = '';
       }
       render(true);

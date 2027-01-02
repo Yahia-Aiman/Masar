@@ -7430,8 +7430,17 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 self._send_json({"error": "أدخل رقم جامعي صحيح (4 إلى 15 خانة، أرقام أساسية)."}, 400)
                 return
             if not full_name:
-                self._send_json({"error": "أدخل اسمك الكامل."}, 400)
-                return
+                # Resolve official roster name automatically from uploaded grade sheets
+                with DB_LOCK:
+                    best_name = ""
+                    for sh in (DB.get("gradeSheets") or []):
+                        recs = (sh or {}).get("records") or {}
+                        rec = recs.get(uid)
+                        if isinstance(rec, dict):
+                            cand = grades_engine.sanitize_display_name(rec.get("studentName") or "", max_len=80)
+                            if cand and not cand.isdigit() and len(cand) > len(best_name):
+                                best_name = cand
+                    full_name = best_name or f"طالب #{uid}"
             with DB_LOCK:
                 prev_uid = grades_engine.normalize_student_profile(DB["settings"].get("studentProfile"))["universityId"]
             if is_friend_distribution() and prev_uid and prev_uid != uid:

@@ -145,6 +145,25 @@ export async function getLinkedUniversityId(uid) {
   return String(data?.university_id || '').trim().toUpperCase();
 }
 
+export async function getMyBoundGrades() {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('get_my_bound_grades');
+  if (error) return { ok: false, error: error.message || 'تعذر التحقق من الربط الحالي.' };
+  return data || { ok: false, bound: false, university_id: null, official_name: null, grades: [], payload: null };
+}
+
+export async function bindUniversityId(universityId, claimCode = '') {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('bind_university_id', {
+    p_university_id: String(universityId || ''),
+    p_claim_code: String(claimCode || ''),
+  });
+  if (error) return { ok: false, error: error.message || 'تعذر ربط الرقم الجامعي.' };
+  return data || { ok: false, error: 'استجابة فارغة من السحابة.' };
+}
+
 export async function claimAndFetchStudentGrades(universityId, claimCode = '') {
   const sb = await getSupabaseClient();
   if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };

@@ -5,6 +5,8 @@ const IS_SUPABASE_MODE = Boolean(sbAdapter.getSupabaseConfig());
 if (IS_SUPABASE_MODE && typeof window !== 'undefined') {
   window.MasarSupabasePhase1 = {
     getContext: () => sbAdapter.getPhase1Context(),
+    getMyBoundGrades: () => sbAdapter.getMyBoundGrades(),
+    bindUniversityId: (univId, claimCode) => sbAdapter.bindUniversityId(univId, claimCode),
     bindMyStudentId: (progId, univId) => sbAdapter.bindMyStudentId(progId, univId),
     setMyAnonymity: (isAnon) => sbAdapter.setMyAnonymity(isAnon),
     getCourseLeaderboard: (offId, viewScope, secFilter) => sbAdapter.getCourseLeaderboard(offId, viewScope, secFilter),
@@ -39,7 +41,7 @@ if (IS_SUPABASE_MODE && typeof window !== 'undefined') {
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2027.01.02.48';
+const APP_BUILD = '2027.01.02.49';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -677,7 +679,13 @@ function mergeCloudSnapshot(cloudSnap, opts = {}) {
     const keepLocalPhoto = uiPrefs.bg === 'photo';
     const nextPrefs = normalizeUiPrefsSafe(cloudSnap.settings?.uiPrefs || uiPrefs);
     if (keepLocalPhoto && nextPrefs.bg === 'glow' && localPhotoUrl) nextPrefs.bg = 'photo';
-    dbState.settings = { ...dbState.settings, ...cloudSnap.settings, uiPrefs: nextPrefs, focusDuration: normalizeDurSafe(cloudSnap.settings?.focusDuration ?? timerPresetMins) };
+    const prevProf = dbState.settings?.studentProfile;
+    const mergedSettings = { ...dbState.settings, ...cloudSnap.settings, uiPrefs: nextPrefs, focusDuration: normalizeDurSafe(cloudSnap.settings?.focusDuration ?? timerPresetMins) };
+    if (IS_SUPABASE_MODE) {
+      if (prevProf && prevProf.universityId) mergedSettings.studentProfile = prevProf;
+      else delete mergedSettings.studentProfile;
+    }
+    dbState.settings = mergedSettings;
   }
   uiPrefs = normalizeUiPrefsSafe(dbState.settings.uiPrefs);
   timerPresetMins = normalizeDurSafe(dbState.settings.focusDuration);
@@ -740,7 +748,7 @@ function mergeCloudSnapshot(cloudSnap, opts = {}) {
       }
     }
   }
-  if (cloudSnap.myGradesCache && typeof cloudSnap.myGradesCache === 'object') {
+  if (!IS_SUPABASE_MODE && cloudSnap.myGradesCache && typeof cloudSnap.myGradesCache === 'object') {
     const hasPendingLocal = localStorage.getItem(LS_PENDING) === '1';
     const locMgTs = parseTs(dbState.myGradesCache?.syncedAt || dbState.myGradesCache?.profile?.updatedAt || '');
     const cldMgTs = parseTs(cloudSnap.myGradesCache?.syncedAt || cloudSnap.myGradesCache?.profile?.updatedAt || '');
@@ -956,7 +964,7 @@ async function reportUserPresence({ force = false, diagNote = '' } = {}) {
       : [];
     const enrolledNames = enrolledIds.map((cid) => String(catMap.get(cid) || cid).slice(0, 80)).slice(0, 60);
     const email = String(currentUser.email || '').trim().slice(0, 160);
-    const profName = String(dbState.settings?.studentProfile?.fullName || '').trim();
+    const profName = String(dbState.settings?.studentProfile?.universityId ? (dbState.settings?.studentProfile?.fullName || '') : '').trim();
     const displayName = (profName || String(currentUser.displayName || '').trim() || (email.includes('@') ? email.split('@')[0] : 'طالب مسار')).slice(0, 120);
     let appliedFuToken = '';
     try {
@@ -1043,8 +1051,9 @@ async function clearUserSessionCaches() {
   try { localStorage.removeItem(LS_STATE); } catch {}
   try { localStorage.removeItem(LS_PENDING); } catch {}
   try { localStorage.removeItem(LS_SENT_NTF); } catch {}
-  try { localStorage.removeItem('masar.personalGrades.cache.v1'); } catch {}
+  try { localStorage.removeItem('masar.mygrades.cache.v1'); } catch {}
   try { localStorage.removeItem('masar.leaderboard.cache.v1'); } catch {}
+  try { localStorage.removeItem('masar.leaderboard.viewerId.v1'); } catch {}
   try { window.MasarPersonalGrades?.clearCache?.(); } catch {}
   try { await window.MasarIDB?.clearAll?.(); } catch {}
   try { if ('caches' in window) await caches.delete(ALERTS_CACHE_NAME); } catch {}
@@ -1185,41 +1194,96 @@ async function signInAdminWithPassword(username, password) {
   }
 }
 
+function purgeUnboundGradesClientState({ showToast = false } = {}) {
+  const hadBound = Boolean(
+    String(dbState.settings?.studentProfile?.universityId || '').trim() ||
+    dbState.myGradesCache ||
+    window.MasarPersonalGrades?.state?.data?.profile?.universityId
+  );
+  if (dbState.settings && typeof dbState.settings === 'object') {
+    const nextSettings = { ...dbState.settings };
+    delete nextSettings.studentProfile;
+    nextSettings.updatedAt = isoNow();
+    dbState.settings = nextSettings;
+  }
+  dbState.myGradesCache = null;
+  try { localStorage.removeItem('masar.mygrades.cache.v1'); } catch {}
+  try { localStorage.removeItem('masar.leaderboard.cache.v1'); } catch {}
+  try { localStorage.removeItem('masar.leaderboard.viewerId.v1'); } catch {}
+  try { window.MasarPersonalGrades?.clearCache?.(); } catch {}
+  saveLocalState(false);
+  if (showToast && hadBound) {
+    toast('لم يعد هذا الرقم الجامعي مرتبطاً بحسابك — أدخل رقمك الصحيح للربط من جديد.');
+  }
+}
+
+function applyBoundGradesPayload(bg) {
+  if (!bg || !bg.ok || !bg.bound || !bg.university_id) return null;
+  const officialName = String(bg.official_name || ('طالب #' + bg.university_id)).trim();
+  const prof = {
+    fullName: officialName,
+    universityId: String(bg.university_id),
+    locked: true,
+    officialName: true,
+    updatedAt: isoNow(),
+  };
+  dbState.settings = { ...(dbState.settings || {}), studentProfile: prof, updatedAt: isoNow() };
+  const dataObj = (bg.payload && typeof bg.payload === 'object')
+    ? { ...bg.payload, profile: prof }
+    : {
+        ok: true,
+        needsOnboarding: false,
+        profile: prof,
+        courses: Array.isArray(bg.grades) ? bg.grades : [],
+        summary: { totalEarned: 0, totalGradedMax: 0, percentage: 0, assessmentCount: 0, courseCount: 0 },
+      };
+  dbState.myGradesCache = dataObj;
+  saveLocalState(false);
+  try { window.MasarPersonalGrades?.setSyncedData?.(dataObj, false); } catch {}
+  return dataObj;
+}
+
+function normalizeIdInputMobile(raw) {
+  const map = { '٠':'0','١':'1','٢':'2','٣':'3','٤':'4','٥':'5','٦':'6','٧':'7','٨':'8','٩':'9','۰':'0','۱':'1','۲':'2','۳':'3','۴':'4','۵':'5','۶':'6','۷':'7','۸':'8','۹':'9' };
+  return String(raw == null ? '' : raw)
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(/[٠-٩۰-۹]/g, (ch) => map[ch] || ch)
+    .trim();
+}
+
 async function claimAndPullStudentGradesFromCloud(universityId, fullName, { forceServer = true, allowClaim = true, claimCode = '' } = {}) {
   if (!navigator.onLine) {
     return { ok: false, error: 'أنت أوفلاين حالياً — يلزم اتصال بالإنترنت لربط رقمك الجامعي وعرض درجاتك.' };
   }
   if (IS_SUPABASE_MODE) {
     if (!currentUser) return { ok: false, error: 'سجّل الدخول بحساب جوجل أولاً لربط رقمك الجامعي وعرض درجاتك.' };
-    const sidSb = String(universityId || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-    if (!/^[A-Z0-9]{4,15}$/.test(sidSb)) {
-      return { ok: false, error: 'أدخل رقم جامعي صحيح (4 إلى 15 خانة، أرقام أساسية).' };
+    const cleanNum = normalizeIdInputMobile(universityId).replace(/[^0-9]/g, '');
+    if (!allowClaim && window.MASAR_IS_MOBILE_ADMIN) {
+      const sidAdm = normalizeIdInputMobile(universityId).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      if (!/^[A-Z0-9]{4,15}$/.test(sidAdm)) return { ok: false, error: 'رقم جامعي غير صالح.' };
+      const admRes = await sbAdapter.claimAndFetchStudentGrades(sidAdm, '');
+      if (!admRes || !admRes.ok) return { ok: false, error: (admRes && admRes.error) || 'تعذر جلب الدرجات.' };
+      const admObj = (admRes.payload && typeof admRes.payload === 'object') ? { ...admRes.payload } : { ok: true, courses: [] };
+      return { ok: true, data: admObj };
     }
-    const rpcRes = await sbAdapter.claimAndFetchStudentGrades(sidSb, claimCode);
-    if (!rpcRes || !rpcRes.ok) {
-      return { ok: false, error: (rpcRes && rpcRes.error) || 'تعذر جلب الدرجات.' };
+    if (!/^[0-9]{5,10}$/.test(cleanNum)) {
+      return { ok: false, error: 'أدخل رقم جامعي صحيح (أرقام فقط، 5 إلى 10 خانات).' };
     }
-    if (allowClaim && !window.MASAR_IS_MOBILE_ADMIN) {
-      try {
-        const p1Ctx = await sbAdapter.getPhase1Context();
-        const progId = p1Ctx && p1Ctx.ok && p1Ctx.active_term && p1Ctx.active_term.program_id;
-        if (progId) await sbAdapter.bindMyStudentId(progId, String(rpcRes.universityId || sidSb));
-      } catch {}
+    const bindRes = await sbAdapter.bindUniversityId(cleanNum, claimCode);
+    if (!bindRes || !bindRes.ok) {
+      return {
+        ok: false,
+        code: (bindRes && bindRes.code) || '',
+        lockedUniversityId: (bindRes && bindRes.linkedUniversityId) || '',
+        error: (bindRes && bindRes.error) || 'تعذر ربط الرقم الجامعي بحسابك.',
+      };
     }
-    const cleanNameSb = sanitizeStudentDisplayName(fullName || dbState.settings?.studentProfile?.fullName || '', 80);
-    dbState.settings = {
-      ...(dbState.settings || {}),
-      studentProfile: {
-        fullName: cleanNameSb,
-        universityId: String(rpcRes.universityId || sidSb),
-        updatedAt: isoNow(),
-      },
-    };
-    saveLocalState(false);
-    const dataObj = (rpcRes.payload && typeof rpcRes.payload === 'object') ? { ...rpcRes.payload } : { ok: true, courses: [] };
-    dataObj.profile = dbState.settings.studentProfile;
-    try { window.MasarPersonalGrades?.setSyncedData?.(dataObj, false); } catch {}
-    return { ok: true, data: dataObj };
+    const bg = await sbAdapter.getMyBoundGrades();
+    if (bg && bg.ok && bg.bound) {
+      const dataObj = applyBoundGradesPayload(bg);
+      return { ok: true, bound: true, profile: dataObj.profile, data: dataObj };
+    }
+    return { ok: false, error: (bg && bg.error) || 'تم الربط ولكن تعذر جلب الدرجات حالياً — اضغط تحديث.' };
   }
   if (!currentUser || !fbDb || !fbModules) {
     return { ok: false, error: 'سجّل الدخول بحساب جوجل أولاً لربط رقمك الجامعي وعرض درجاتك.' };
@@ -1531,6 +1595,50 @@ async function pullStateFromCloudServer({ forceServer = true, skipRender = false
   if (!navigator.onLine) {
     return { ok: false, error: 'أنت أوفلاين حالياً — تحقق من اتصال الإنترنت.' };
   }
+  if (IS_SUPABASE_MODE) {
+    if (!currentUser) {
+      return { ok: false, error: 'سجّل الدخول بحساب جوجل أولاً لمزامنة أحدث بياناتك.' };
+    }
+    if (activePullPromise) return activePullPromise;
+    activePullPromise = (async () => {
+      try {
+        updateSyncPill('idle', 'جاري سحب التحديثات...');
+        await resolveMobileAdminStatus({ forceServer }).catch(() => null);
+        await pullClaimPolicyFromCloud().catch(() => {});
+        const pubCat = await sbAdapter.pullPublicCatalog().catch(() => null);
+        if (pubCat && Array.isArray(pubCat.courses) && pubCat.courses.length) {
+          dbState.catalog = { version: Number(pubCat.version || 1), updatedAt: pubCat.updatedAt || isoNow(), courses: pubCat.courses.filter((c) => c && c.published !== false) };
+          saveLocalState(false);
+        }
+        const bg = await sbAdapter.getMyBoundGrades();
+        let dataOut = null;
+        if (bg && bg.ok) {
+          if (bg.bound) {
+            dataOut = applyBoundGradesPayload(bg);
+          } else {
+            purgeUnboundGradesClientState({ showToast: true });
+          }
+        } else {
+          syncStatus.error = (bg && bg.error) || 'bound_check_failed';
+          updateSyncPill('err', 'فشل التحديث');
+          return { ok: false, error: (bg && bg.error) || 'تعذر التحقق من حالة الربط حالياً.' };
+        }
+        syncStatus.lastAt = isoNow();
+        syncStatus.error = '';
+        updateSyncPill('live', 'متزامن ✓');
+        void reportUserPresence({ force: false });
+        if (!skipRender) render();
+        return { ok: true, bound: Boolean(bg.bound), data: dataOut };
+      } catch (err) {
+        syncStatus.error = err?.message || String(err || 'network_error');
+        updateSyncPill('err', 'فشل التحديث');
+        return { ok: false, error: 'تعذر سحب أحدث البيانات — تحقق من الاتصال وحاول مجدداً.' };
+      } finally {
+        activePullPromise = null;
+      }
+    })();
+    return activePullPromise;
+  }
   if (!currentUser || !fbDb || !fbModules) {
     return { ok: false, error: 'سجّل الدخول بحساب جوجل أولاً لمزامنة أحدث بياناتك.' };
   }
@@ -1636,10 +1744,13 @@ async function initFirebase() {
           if (cloudSt && typeof cloudSt === 'object') {
             try { mergeCloudSnapshot(cloudSt); } catch {}
           }
-          const linkedSid = await sbAdapter.getLinkedUniversityId(u.uid).catch(() => '');
-          const effSid = linkedSid || dbState.settings?.studentProfile?.universityId || '';
-          if (effSid) {
-            await claimAndPullStudentGradesFromCloud(effSid, dbState.settings?.studentProfile?.fullName || '', { forceServer: true, allowClaim: false });
+          const bg = await sbAdapter.getMyBoundGrades().catch(() => null);
+          if (bg && bg.ok) {
+            if (bg.bound) {
+              applyBoundGradesPayload(bg);
+            } else {
+              purgeUnboundGradesClientState({ showToast: false });
+            }
           }
           try {
             const lbRes = await sbAdapter.pullLeaderboard(Boolean(admRes.isAdmin));
@@ -5296,8 +5407,8 @@ window.MasarPersonalGrades?.bindEvents(() => ({
   render: () => render(),
   onToast: (msg) => toast(msg),
   onMobileRefresh: () => pullStateFromCloudServer({ forceServer: true, skipRender: true }),
-  onClaimProfile: async (fullName, universityId, claimCode = '') => {
-    const res = await claimAndPullStudentGradesFromCloud(universityId, fullName, { forceServer: true, allowClaim: true, claimCode });
+  onClaimProfile: async (universityId, claimCode = '') => {
+    const res = await claimAndPullStudentGradesFromCloud(universityId, '', { forceServer: true, allowClaim: true, claimCode });
     if (res && res.ok) {
       scheduleCloudPush();
       void reportUserPresence({ force: true });

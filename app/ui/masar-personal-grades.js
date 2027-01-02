@@ -27,16 +27,39 @@
     '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9',
   };
 
+  function stripDirectionalAndNormalizeDigits(raw) {
+    return String(raw == null ? '' : raw)
+      .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+      .replace(/[٠-٩۰-۹]/g, (ch) => ARABIC_DIGIT_MAP[ch] || ch)
+      .trim();
+  }
+
   function toAsciiDigits(raw) {
-    return String(raw == null ? '' : raw).replace(/[٠-٩۰-۹]/g, (ch) => ARABIC_DIGIT_MAP[ch] || ch);
+    return stripDirectionalAndNormalizeDigits(raw);
   }
 
   function normalizeClientUniversityId(raw) {
-    let s = toAsciiDigits(raw).trim();
+    let s = stripDirectionalAndNormalizeDigits(raw);
     if (/^\d+\.0+$/.test(s)) s = s.split('.')[0];
     const cleaned = s.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
     if (cleaned.length < 4 || cleaned.length > 15) return '';
     if (cleaned.replace(/\D/g, '').length < 4) return '';
+    return cleaned;
+  }
+
+  function normalizeStrictNumericUniversityId(raw) {
+    let s = stripDirectionalAndNormalizeDigits(raw);
+    if (/^\d+\.0+$/.test(s)) s = s.split('.')[0];
+    const digits = s.replace(/\s+/g, '');
+    if (!/^[0-9]{5,10}$/.test(digits)) return '';
+    return digits;
+  }
+
+  function resolveOfficialDisplayName(rawName, universityId) {
+    const cleaned = sanitizeDisplayName(rawName || '', 80);
+    if (!cleaned || /^[0-9]+$/.test(cleaned)) {
+      return universityId ? ('طالب #' + universityId) : 'طالب مسار';
+    }
     return cleaned;
   }
 
@@ -327,34 +350,25 @@
     }
   }
 
-  function renderOnboardingCard(profile, isEdit) {
-    const fullName = String((profile && profile.fullName) || '');
+  function renderOnboardingCard(profile) {
     const uid = String((profile && profile.universityId) || '');
-    const idLocked = Boolean(isEdit && isUniversityIdLocked(profile));
     return '<section class="pg-onboard-card" aria-label="إدخال الرقم الجامعي">' +
       '<span class="pg-onboard-badge">خصوصية تامة — درجاتك أنت فقط</span>' +
-      '<h2>' + (idLocked ? 'تعديل الاسم فقط' : (isEdit ? 'تعديل بياناتك الجامعية' : 'اعرض درجاتك تلقائياً')) + '</h2>' +
-      '<p>' + (idLocked
-        ? 'الرقم الجامعي مرتبط بحسابك نهائياً ولا يمكن تغييره لحماية خصوصية الطلاب. يمكنك تعديل الاسم فقط، أو التواصل مع الأدمن إذا أردت فك الربط.'
-        : (isEdit
-          ? 'يمكنك تصحيح الاسم أو الرقم الجامعي في أي وقت. يتم تحديث درجاتك المطابقة فوراً.'
-          : 'أدخل اسمك بالكامل ورقمك الجامعي مرة واحدة فقط لعرض درجاتك بشكل خاص وآمن. تنبيه: سيتم ربط هذا الرقم بحسابك نهائياً ولا يمكن تغييره لاحقاً إلا عبر الأدمن — تأكد من كتابة رقمك الصحيح.')) + '</p>' +
+      '<h2>ربط الرقم الجامعي وعرض درجاتك</h2>' +
+      '<p>لا يوجد رقم جامعي مرتبط بحسابك حالياً — أدخل رقمك الجامعي الصحيح للربط وعرض درجاتك.</p>' +
+      '<p style="color:var(--sub);font-size:.82rem;margin-top:-6px">يظهر اسمك الرسمي تلقائياً من كشوف الدرجات بعد الربط. بعد الربط لا يمكن تغيير الرقم إلا عن طريق الأدمن.</p>' +
       (state.statusMsg ? '<div class="pg-alert ' + esc(state.statusKind) + '">' + esc(state.statusMsg) + '</div>' : '') +
       '<form class="pg-form-grid" data-pg-form="profile">' +
-      '<div class="pg-field"><label for="pgFullNameInput">الاسم بالكامل</label>' +
-      '<input id="pgFullNameInput" name="fullName" type="text" dir="auto" required maxlength="80" value="' + esc(fullName) + '" placeholder="مثال: أحمد محمد علي" /></div>' +
       '<div class="pg-field"><label for="pgUnivIdInput">الرقم الجامعي (University ID)</label>' +
-      '<input id="pgUnivIdInput" name="universityId" type="text" dir="ltr" required maxlength="15" value="' + esc(uid) + '" placeholder="مثال: 2505065"' + (idLocked ? ' readonly disabled aria-readonly="true"' : '') + ' />' +
-      (idLocked ? '<small style="color:var(--sub);font-size:.76rem">الرقم الجامعي مقفول ومرتبط بحسابك نهائياً</small>' : '') +
+      '<input id="pgUnivIdInput" name="universityId" type="text" inputmode="numeric" dir="ltr" required maxlength="20" value="' + esc(uid) + '" placeholder="مثال: 2605540" autocomplete="off" />' +
       '</div>' +
-      ((!isDesktopServerMode() && !idLocked && !global.MASAR_IS_MOBILE_ADMIN && global.MASAR_REQUIRE_CLAIM_CODE)
+      ((!isDesktopServerMode() && !global.MASAR_IS_MOBILE_ADMIN && global.MASAR_REQUIRE_CLAIM_CODE)
         ? '<div class="pg-field"><label for="pgClaimCodeInput">كود التفعيل السري (Claim Code)</label>' +
           '<input id="pgClaimCodeInput" name="claimCode" type="text" dir="ltr" required minlength="6" maxlength="12" autocomplete="one-time-code" placeholder="مثال: A7K9M2P4" />' +
           '<small style="color:var(--sub);font-size:.76rem">احصل على كود التفعيل الخاص بك من الأدمن لحماية رقمك الجامعي</small></div>'
         : '') +
       '<div class="pg-btn-row">' +
-      '<button type="submit" class="pg-btn pg-btn-primary"' + (state.busy ? ' disabled' : '') + '>' + (state.busy ? 'جاري الحفظ...' : (idLocked ? 'حفظ الاسم' : (isEdit ? 'حفظ التعديل وعرض درجاتي' : 'ربط وعرض درجاتي'))) + '</button>' +
-      (isEdit ? '<button type="button" class="pg-btn" data-pg-act="cancelEditProfile">إلغاء</button>' : '') +
+      '<button type="submit" class="pg-btn pg-btn-primary"' + (state.busy ? ' disabled' : '') + '>' + (state.busy ? 'جاري الربط...' : 'ربط وعرض درجاتي') + '</button>' +
       (isDesktopServerMode() ? '<button type="button" class="pg-btn" data-pg-act="toggleAdmin">رفع شيت درجات (Admin)</button>' : '') +
       '</div></form></section>';
   }
@@ -1028,13 +1042,15 @@
       return '<div class="pg-wrap">' + renderAdminPanel(courses) + '</div>';
     }
 
-    if (!profile.universityId || state.editingProfile) {
-      return '<div class="pg-wrap">' + renderOnboardingCard(profile, Boolean(profile.universityId && state.editingProfile)) + '</div>';
+    if (!profile.universityId) {
+      return '<div class="pg-wrap">' + renderOnboardingCard(profile) + '</div>';
     }
 
     const cards = (activeData && Array.isArray(activeData.courses)) ? activeData.courses : [];
     const summary = (activeData && activeData.summary) || { totalEarned: 0, totalGradedMax: 0, percentage: 0, assessmentCount: 0, courseCount: 0 };
-    const initial = (profile.fullName || 'م').trim().charAt(0).toUpperCase();
+    const officialName = resolveOfficialDisplayName(profile.fullName, profile.universityId);
+    const firstChar = officialName.trim().charAt(0).toUpperCase();
+    const initial = (!firstChar || /^[0-9#]$/.test(firstChar)) ? 'ط' : firstChar;
 
     const idLocked = isUniversityIdLocked(profile);
     const editableGrading = canEditGradingConfig();
@@ -1042,13 +1058,12 @@
     const idBar = '<div class="pg-id-bar">' +
       '<div class="pg-id-info">' +
       '<span class="pg-avatar" aria-hidden="true">' + esc(initial) + '</span>' +
-      '<div class="pg-id-meta"><strong><bdi>' + esc(profile.fullName || 'طالب مسار') + '</bdi></strong>' +
+      '<div class="pg-id-meta"><strong><bdi>' + esc(officialName) + '</bdi></strong>' +
       '<span><bdi dir="ltr" class="tabular-nums">ID: ' + esc(profile.universityId) + '</bdi>' +
       (state.offlineUsed ? '<span class="pg-pill-offline">أوفلاين — آخر نسخة محفوظة</span>' : (idLocked ? '<span class="pg-pill-offline">مرتبط بحسابك 🔒</span>' : '<span class="pg-pill-offline">خاص بك فقط</span>')) +
       '</span></div></div>' +
       '<div class="pg-btn-row" style="margin-top:0">' +
       (hasAnyOverrides ? '<button type="button" class="pg-btn" data-pg-act="resetAllSplits">إعادة ضبط التقسيمات</button>' : '') +
-      '<button type="button" class="pg-btn" data-pg-act="editProfile">' + (idLocked ? 'تعديل الاسم' : 'تعديل البيانات') + '</button>' +
       '<button type="button" class="pg-btn" data-pg-act="refresh"' + (state.loading ? ' disabled aria-busy="true"' : '') + '>' +
       (state.loading ? '<span class="pg-spin" aria-hidden="true"></span> جاري التحديث...' : 'تحديث') + '</button>' +
       (isDesktopServerMode() ? '<button type="button" class="pg-btn pg-btn-primary" data-pg-act="toggleAdmin">رفع شيت درجات (Admin)</button>' : '') +
@@ -1221,11 +1236,7 @@
       const act = el.dataset.pgAct;
       const v = el.dataset.v || '';
 
-      if (act === 'editProfile') {
-        state.editingProfile = true; state.statusMsg = ''; triggerRender();
-      } else if (act === 'cancelEditProfile') {
-        state.editingProfile = false; state.statusMsg = ''; triggerRender();
-      } else if (act === 'toggleSplitEditor' && v) {
+      if (act === 'toggleSplitEditor' && v) {
         if (!canEditGradingConfig()) return;
         if (state.openSplitEditorCid === v) {
           state.openSplitEditorCid = '';
@@ -1706,14 +1717,23 @@
       const ctx = (getCtx && getCtx()) || {};
 
       if (kind === 'profile') {
-        const activeProfile = (state.data && state.data.profile) || (loadOfflineCache() && loadOfflineCache().profile) || {};
-        const idLocked = isUniversityIdLocked(activeProfile);
-        const fullName = sanitizeDisplayName(form.fullName ? form.fullName.value : '', 80);
-        const universityId = idLocked
-          ? String(activeProfile.universityId || '').trim()
-          : String(form.universityId ? form.universityId.value : '').trim();
+        const rawUnivInput = form.universityId ? form.universityId.value : '';
+        const cleanId = isDesktopServerMode()
+          ? normalizeClientUniversityId(rawUnivInput)
+          : normalizeStrictNumericUniversityId(rawUnivInput);
         const claimCode = form.claimCode ? String(form.claimCode.value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12) : '';
-        if (!fullName || !universityId) return;
+        if (!cleanId) {
+          state.statusMsg = isDesktopServerMode()
+            ? 'أدخل رقم جامعي صحيح (4 إلى 15 خانة، أرقام أساسية).'
+            : 'أدخل رقم جامعي صحيح (أرقام فقط، 5 إلى 10 خانات).';
+          state.statusKind = 'err';
+          triggerRender();
+          return;
+        }
+        // Anti-scraping guard: confirm ONLY the typed number (NEVER preview official name before binding completes!)
+        if (typeof global.confirm === 'function' && !global.confirm('تأكد من صحة الرقم ' + cleanId + ' — بعد الربط لا يمكن تغييره إلا عن طريق الأدمن')) {
+          return;
+        }
         state.busy = true;
         state.statusMsg = '';
         triggerRender();
@@ -1722,7 +1742,7 @@
             const resp = await fetch('/api/profile/student', {
               method: 'POST',
               headers: apiHeaders(),
-              body: JSON.stringify({ fullName, universityId }),
+              body: JSON.stringify({ universityId: cleanId }),
             });
             const data = await resp.json().catch(() => ({}));
             if (resp.ok && data.ok) {
@@ -1730,21 +1750,15 @@
               saveOfflineCache(data.personalGrades);
               if (ctx.onProfileSaved) ctx.onProfileSaved(data.profile, data.personalGrades);
               state.editingProfile = false;
-              state.statusMsg = idLocked ? 'تم تحديث الاسم بنجاح ✓' : 'تم حفظ بياناتك الجامعية بنجاح ✓';
+              state.statusMsg = 'تم ربط رقمك الجامعي بنجاح ✓';
               state.statusKind = 'ok';
             } else {
               state.statusMsg = data.error || 'بيانات غير صالحة.';
               state.statusKind = 'err';
             }
           } else {
-            const cleanId = normalizeClientUniversityId(universityId);
-            if (!cleanId) {
-              state.statusMsg = 'أدخل رقم جامعي صحيح (4 إلى 15 خانة، أرقام أساسية).';
-              state.statusKind = 'err';
-              return;
-            }
             if (typeof ctx.onClaimProfile === 'function') {
-              const claimRes = await ctx.onClaimProfile(fullName, cleanId, claimCode);
+              const claimRes = await ctx.onClaimProfile(cleanId, claimCode);
               if (!claimRes || !claimRes.ok) {
                 if (claimRes && claimRes.lockedUniversityId) {
                   state.editingProfile = false;
@@ -1757,7 +1771,13 @@
                 state.statusKind = 'err';
                 return;
               }
-              const prof = claimRes.profile || { fullName, universityId: cleanId, locked: true, updatedAt: new Date().toISOString() };
+              const prof = claimRes.profile || {
+                fullName: resolveOfficialDisplayName(claimRes.officialName || '', cleanId),
+                universityId: cleanId,
+                locked: true,
+                officialName: true,
+                updatedAt: new Date().toISOString(),
+              };
               const next = claimRes.data || {
                 ok: true,
                 needsOnboarding: false,
@@ -1768,7 +1788,7 @@
               state.data = next;
               saveOfflineCache(next);
               state.editingProfile = false;
-              state.statusMsg = idLocked ? 'تم تحديث الاسم بنجاح ✓' : 'تم ربط رقمك الجامعي بحسابك بنجاح ✓';
+              state.statusMsg = 'تم ربط رقمك الجامعي بحسابك بنجاح ✓';
               state.statusKind = 'ok';
             } else {
               state.statusMsg = 'تعذر التحقق من ربط الرقم الجامعي — حدّث التطبيق وسجّل الدخول بحساب جوجل.';

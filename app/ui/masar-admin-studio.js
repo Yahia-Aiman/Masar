@@ -3405,7 +3405,15 @@
     else if (act === 'resetGradeClaim') {
       const sid = String(state.claimStudentId || '').trim();
       if (!sid) { showToast('اكتب الرقم الجامعي أولاً.'); return; }
-      if (!global.confirm('هل تريد فك ربط الرقم الجامعي ' + sid + ' من حساب Google المرتبط به حالياً ليتمكن صاحبه الحقيقي من الدخول به؟')) return;
+      const cr = state.claimResult && state.claimResult.studentId === sid ? state.claimResult : null;
+      const emailTxt = (cr && (cr.claimedEmail || cr.claimedUid)) || 'غير محدّد (اضغط فحص الربط أولاً للتأكد)';
+      const nameTxt = (cr && (cr.claimedName || cr.officialName)) || '—';
+      const msg = 'هل تريد فك ربط الرقم الجامعي نهائياً؟\n' +
+        '• الحساب / الإيميل: ' + emailTxt + '\n' +
+        '• الرقم الجامعي: ' + sid + '\n' +
+        '• الاسم الرسمي: ' + nameTxt + '\n' +
+        'سيتم إزالة درجات الحساب وإعادة تعيين الوضع المجهول وجروبات الصحاب.';
+      if (!global.confirm(msg)) return;
       state.claimBusy = true;
       render();
       try {
