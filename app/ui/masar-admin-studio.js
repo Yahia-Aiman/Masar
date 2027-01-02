@@ -2083,19 +2083,15 @@
       }
       return 0;
     };
-    const wvc = state.webVersionCheck || null;
-    const hostingNeedsDeploy = Boolean(wvc && wvc.status === 'outdated');
     const fuBanner = activeFu
-      ? '<div class="mas-card-panel" style="padding:12px 14px;border-color:' + (hostingNeedsDeploy ? 'rgba(255,193,94,.45)' : 'rgba(187,166,255,.35)') + ';display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
+      ? '<div class="mas-card-panel" style="padding:12px 14px;border-color:rgba(187,166,255,.35);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
         '<div><strong style="color:var(--mas-accent)">أمر تحديث إجباري نشط ← <bdi dir="ltr">' + esc(activeFu.targetBuild || latestBuild || 'الأحدث') + '</bdi></strong>' +
         '<br><small class="muted">' +
         (activeFu.mode === 'uids'
           ? ('مستهدف: ' + (Array.isArray(activeFu.targetUids) ? activeFu.targetUids.length : 0) + ' مستخدم محدد')
           : (activeFu.mode === 'all' ? 'مستهدف: جميع مستخدمي الموبايل' : 'مستهدف: كل النسخ القديمة تلقائياً فور فتح التطبيق')) +
         (activeFu.issuedAt ? (' · أُرسل: ' + esc(fmtDateTime(activeFu.issuedAt))) : '') +
-        (hostingNeedsDeploy ? ' · <span style="color:var(--mas-warn)">تنبيه: اضغط «نشر أحدث نسخة للموبايل» أولاً حتى يسحب الأصدقاء البناء الجديد عند الفتح</span>' : '') +
         '</small></div>' +
-        '<button type="button" class="' + (hostingNeedsDeploy ? 'primary' : 'outline') + '" style="height:30px;padding:0 10px;font-size:12px" data-mas="deployWeb">نشر أحدث نسخة للموبايل (Hosting)</button>' +
         '</div>'
       : '';
 
@@ -2153,7 +2149,7 @@
       '</div><div class="row tight wrap">' +
       '<button type="button" class="' + (outdated > 0 ? 'primary' : 'soft') + '" style="height:36px;padding:0 13px;font-size:12.5px" data-mas="forceUpdateOutdated"' + (state.usersForceBusy ? ' disabled' : '') + '>' +
       (state.usersForceBusy ? 'جاري إرسال أمر التحديث...' : (outdated > 0 ? ('فرض تحديث للنسخ القديمة (' + outdated + ')') : 'فرض تحديث للجميع')) + '</button>' +
-      '<button type="button" class="outline" style="height:36px;padding:0 12px;font-size:12.5px" data-mas="copyRulesFromStudio">نسخ قواعد Firestore</button>' +
+      (String((state.supabaseStatus && state.supabaseStatus.cloudProvider) || '').toLowerCase() === 'supabase' ? '' : '<button type="button" class="outline" style="height:36px;padding:0 12px;font-size:12.5px" data-mas="copyRulesFromStudio">نسخ قواعد Firestore</button>') +
       '<button type="button" class="outline" style="height:36px;padding:0 12px;font-size:12.5px" data-mas="refreshUsers"' + (state.usersLoading ? ' disabled' : '') + '>' + (state.usersLoading ? 'جاري التحديث...' : 'تحديث القائمة') + '</button>' +
       '</div></div>' + rowsHtml;
   }
@@ -2488,7 +2484,7 @@
         '<div class="row tight wrap">' +
         '<button type="button" class="primary" data-mas="buildFriendsRelease">نسخة Windows للأصدقاء (.zip)</button>' +
         '<button type="button" class="outline" data-mas="buildUbuntuRelease">نسخة Ubuntu / Linux (.tar.gz)</button>' +
-        '<button type="button" class="outline" data-mas="copyRulesFromStudio">نسخ قواعد Firestore المحصّنة</button>' +
+        (String((state.supabaseStatus && state.supabaseStatus.cloudProvider) || '').toLowerCase() === 'supabase' ? '' : '<button type="button" class="outline" data-mas="copyRulesFromStudio">نسخ قواعد Firestore المحصّنة</button>') +
         '<button type="button" class="outline" data-mas="openOnboardingFromStudio">معاينة معالج البداية</button>' +
         '</div></section>' +
 
@@ -2501,7 +2497,6 @@
         (wvc && wvc.status === 'outdated' ? ' (يحتاج تحديث)' : (wvc && wvc.status === 'up_to_date' ? ' ✓' : '')) + '</strong></div>' +
         (cm.email ? '<div class="mas-diff-row"><span class="muted">حساب Google</span><strong dir="ltr">' + esc(cm.email) + '</strong></div>' : '') +
         '<div class="row tight wrap">' +
-        '<button type="button" class="primary" data-mas="deployWeb">نشر وتحديث موقع الموبايل</button>' +
         '<button type="button" class="soft" data-mas="checkWebVersion">مقارنة الإصدار</button>' +
         '<button type="button" class="outline" data-mas="verifyAuth">اختبار الاتصال</button>' +
         '<button type="button" class="outline" data-mas="switchGoogleAccount">تبديل الحساب</button>' +

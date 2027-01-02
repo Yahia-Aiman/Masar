@@ -2749,17 +2749,8 @@ function whatsappView() {
 }
 
 function webUpdateBannerHTML() {
-  if (dbState.system?.isFriendDistribution) return '';
-  const chk = dbState.system?.webVersionCheck;
-  if (!chk || chk.status !== 'outdated') return '';
-  const locV = chk.local?.version || dbState.system?.localVersion?.version || '3.5.0';
-  const webV = chk.web?.version || 'قديـم';
-  return '<div class="ver-banner">' +
-    '<div><strong>موقع الموبايل متأخر عن الكمبيوتر:</strong> إصدار الجهاز <bdi dir="ltr">v' + esc(locV) + '</bdi> — إصدار الويب <bdi dir="ltr">' + esc(webV) + '</bdi></div>' +
-    '<div class="ver-banner-acts">' +
-    btn('deployWebNow', 'نشر التحديث على الويب الآن', 'bolt', 'primary') +
-    btn('cloudSync', 'مقارنة الإصدارين', '', 'control') +
-    '</div></div>';
+  // Retired Firebase Hosting deploy banner — mobile now auto-deploys via Cloudflare Workers on git push.
+  return '';
 }
 
 function render(top = false) {
@@ -3805,22 +3796,17 @@ function cloudSyncDialog() {
     } catch {}
   }
 
+  const isSupabase = String(s.cloudProvider || '').toLowerCase() === 'supabase';
+  const sbConnected = Boolean(s.supabaseUid || s.supabaseEmail || (isSupabase && connected));
   const ownerDeployPanel = isFriend ? '' : (
     '<div class="panel secondary">' +
-    '<div class="between"><strong>مقارنة الإصدار والنشر المباشر على الويب</strong>' + statusBadge + '</div>' +
+    '<div class="between"><strong>مقارنة إصدار الكمبيوتر والويب</strong>' + statusBadge + '</div>' +
     '<div class="ver-grid">' +
     '<div class="ver-box"><small>إصدار الكمبيوتر (الجهاز)</small><strong dir="ltr">v' + esc(locVer.version) + '</strong><small dir="ltr">' + esc(locVer.build || '') + '</small></div>' +
     '<div class="ver-box"><small>إصدار الويب / الموبايل</small><strong dir="ltr">' + esc(webVerLabel) + '</strong><small dir="ltr">' + esc(chk?.web?.build || (hostUrl ? hostUrl.replace(/^https?:\/\//, '') : '')) + '</small></div>' +
     '</div>' +
-    (isOutdated && (locVer.changes || []).length
-      ? '<div><strong style="font-size:.83rem">الجديد الموجود على الكمبيوتر ولم يُرفع للموبايل بعد:</strong><ul class="ver-changes">' +
-        locVer.changes.map((c) => '<li>' + esc(c) + '</li>').join('') + '</ul></div>'
-      : (isUpToDate ? '<p class="good" style="font-size:.83rem">الكمبيوتر وموقع الموبايل (' + esc(hostUrl) + ') يعملان على نفس الإصدار تماماً ✓</p>' : '')) +
-    '<div class="setting-row"><div><strong>رفع تلقائي للويب عند تحديث الكمبيوتر</strong><small>يرفع التحديث تلقائياً بمجرد توفر جلسة جوجل النشطة</small></div>' +
-    btn('toggleAutoDeployWeb', autoDeployOn ? 'مفعّل' : 'متوقف', '', 'control pill-toggle ' + (autoDeployOn ? 'on' : '')) + '</div>' +
-    (s.lastWebDeployAt ? '<p class="quiet" style="font-size:.8rem">آخر نشر على الويب: ' + new Date(s.lastWebDeployAt).toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }) + '</p>' : '') +
+    '<p class="quiet" style="font-size:.82rem">موقع الموبايل بيتنشر تلقائياً عبر <strong>Cloudflare Workers</strong> بعد كل رفع على GitHub — مش محتاج زر نشر يدوي.</p>' +
     '<div class="actions">' +
-    (cfg ? btn('deployWebNow', isOutdated ? 'نشر التحديث على الويب الآن (ثانيتين)' : 'إعادة نشر نسخة الويب الآن', 'bolt', isOutdated ? 'primary' : 'control') : '') +
     btn('checkWebVersion', 'فحص الإصدار الآن', 'reset', 'control') +
     '</div></div>'
   );
@@ -3831,17 +3817,21 @@ function cloudSyncDialog() {
     ownerDeployPanel +
 
     '<div class="panel secondary">' +
-    '<div class="between"><strong>' + (isFriend ? 'حسابك السحابي (Google)' : 'حالة الربط مع Firebase (جوجل)') + '</strong><span class="' + (connected ? 'good' : 'quiet') + '" style="font-size:.84rem">' +
-    (connected ? 'متصل ✓ (' + esc(s.firebaseEmail || 'Google') + ')' : 'غير مربوط بعد') + '</span></div>' +
+    '<div class="between"><strong>' + (isFriend ? 'حسابك السحابي (Google)' : (isSupabase ? 'حالة الربط مع Supabase' : 'حالة الربط مع Firebase (جوجل)')) + '</strong><span class="' + ((isSupabase ? sbConnected : connected) ? 'good' : 'quiet') + '" style="font-size:.84rem">' +
+    (isSupabase
+      ? (sbConnected ? 'متصل ✓ (' + esc(s.supabaseEmail || 'Supabase') + ')' : 'غير مربوط بعد')
+      : (connected ? 'متصل ✓ (' + esc(s.firebaseEmail || 'Google') + ')' : 'غير مربوط بعد')) + '</span></div>' +
     (isFriend ? '<p class="quiet" style="font-size:.82rem;line-height:1.55">بياناتك معزولة تماماً داخل حساب جوجل الخاص بك — لا يحتاج أي إعداد قاعدة بيانات.</p>' : '') +
     (s.lastCloudSyncAt ? '<p class="quiet" style="font-size:.82rem">آخر مزامنة للبيانات: ' + new Date(s.lastCloudSyncAt).toLocaleString('ar-EG', { dateStyle: 'short', timeStyle: 'short' }) + '</p>' : '') +
     (s.lastCloudSyncError ? '<p class="warn" style="font-size:.82rem">' + esc(s.lastCloudSyncError) + '</p>' : '') +
     '<div class="actions">' +
-    (cfg
-      ? (connected
-        ? btn('cloudSyncNow', 'مزامنة البيانات الآن', 'reset', 'primary') + btn('cloudDisconnect', 'فصل الحساب', '', 'control warn')
-        : btn('cloudGoogleLogin', 'تسجيل الدخول بحساب جوجل وبدء المزامنة', 'bolt', 'primary'))
-      : '<p class="quiet" style="font-size:.84rem">الصق إعدادات Firebase بالأسفل أولاً ثم اضغط تسجيل الدخول بجوجل.</p>') +
+    (isSupabase
+      ? (sbConnected ? btn('cloudSyncNow', 'مزامنة البيانات الآن', 'reset', 'primary') : '<p class="quiet" style="font-size:.84rem">سجّل الدخول إلى Supabase من إعدادات الإدارة.</p>')
+      : (cfg
+        ? (connected
+          ? btn('cloudSyncNow', 'مزامنة البيانات الآن', 'reset', 'primary') + btn('cloudDisconnect', 'فصل الحساب', '', 'control warn')
+          : btn('cloudGoogleLogin', 'تسجيل الدخول بحساب جوجل وبدء المزامنة', 'bolt', 'primary'))
+        : '<p class="quiet" style="font-size:.84rem">إعدادات Firebase غير مفعلة.</p>')) +
     '</div></div>' +
 
     '<div class="panel secondary">' +
