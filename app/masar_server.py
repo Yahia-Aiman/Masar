@@ -6171,7 +6171,7 @@ if (!cfg.apiKey || !cfg.projectId) {{
             student_id = str((qs.get("studentId") or [""])[0]).strip()
             with DB_LOCK:
                 db_copy = {"settings": dict(DB.get("settings") or {})}
-            res = firebase_sync.inspect_student_grade_claim(db_copy, student_id)
+            res = cloud_backend.get_cloud_backend(db_copy).inspect_student_grade_claim(db_copy, student_id)
             self._send_json(res, 200 if res.get("ok") else 400)
             return
 
@@ -7266,12 +7266,56 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     return
             with DB_LOCK:
                 s = DB.get("settings") or {}
+                use_sb = cloud_backend.is_supabase_active(DB)
                 cfg = dict(s.get("firebaseConfig") or {})
                 api_key = str(cfg.get("apiKey") or "").strip()
                 project_id = str(cfg.get("projectId") or "").strip()
-                uid = str(s.get("firebaseUid") or "").strip()
-                refresh_token = str(s.get("firebaseRefreshToken") or "").strip()
-                db_copy = json.loads(json.dumps(DB)) if (push_local or include_grades) else None
+                uid = str(s.get("supabaseUid") if use_sb else s.get("firebaseUid") or "").strip()
+                refresh_token = str(s.get("supabaseRefreshToken") if use_sb else s.get("firebaseRefreshToken") or "").strip()
+                db_copy = json.loads(json.dumps(DB)) if (use_sb or push_local or include_grades) else None
+            if use_sb:
+                if not (uid and refresh_token):
+                    self._send_json({"ok": False, "skipped": True, "error": "سجّل الدخول بحساب Supabase أولاً لمزامنة الكتالوج المشترك."}, 200)
+                    return
+                if push_local:
+                    cat_push_res = supabase_sync.push_public_catalog(db_copy)
+                    grades_res = supabase_sync.push_student_grades_to_cloud(db_copy, include_leaderboard=True) if include_grades else None
+                    if grades_res and int(grades_res.get("pushedCount") or 0) > 0:
+                        with DB_LOCK:
+                            DB.setdefault("settings", {})["lastGradesPushAt"] = supabase_sync.utc_now_iso()
+                            DB["settings"]["lastGradesPushCount"] = int(grades_res["pushedCount"])
+                            save_db(DB)
+                    ok_all = bool(cat_push_res.get("ok")) and (grades_res is None or bool(grades_res.get("ok") or grades_res.get("skipped")))
+                    self._send_json({
+                        "ok": ok_all,
+                        "pushed": True,
+                        "version": cat_push_res.get("version", 0),
+                        "courseCount": cat_push_res.get("courseCount", 0),
+                        "gradesResult": grades_res,
+                        "error": cat_push_res.get("error") or ((grades_res or {}).get("error") if grades_res and not grades_res.get("ok") else ""),
+                    }, 200 if ok_all else 502)
+                    return
+                try:
+                    sb_url, sb_key = supabase_sync._supabase_creds(db_copy)
+                    sb_tok = supabase_sync.exchange_refresh_token(sb_url, sb_key, refresh_token)
+                    pub_cat, _owner = supabase_sync.pull_public_catalog(sb_url, sb_key, sb_tok)
+                except Exception:
+                    self._send_json({"ok": False, "error": "تعذر الاتصال بكتالوج Supabase الآن."}, 502)
+                    return
+                with DB_LOCK:
+                    pulled = False
+                    if pub_cat and pub_cat.get("courses"):
+                        merged_cat, pulled = firebase_sync.merge_public_catalog_into_local(DB.get("catalog"), pub_cat)
+                        if pulled:
+                            DB["catalog"] = merged_cat
+                            SYNC_VERSION += 1
+                            save_db(DB)
+                    cat_now = DB.get("catalog") or catalog_engine.default_catalog()
+                    ver = int(cat_now.get("version") or 1)
+                    cnt = len([c for c in (cat_now.get("courses") or []) if isinstance(c, dict) and c.get("published", True)])
+                grades_res = supabase_sync.push_student_grades_to_cloud(db_copy, include_leaderboard=True) if include_grades else None
+                self._send_json({"ok": True, "pulled": pulled, "version": ver, "courseCount": cnt, "gradesResult": grades_res})
+                return
             if not (api_key and project_id and uid and refresh_token):
                 self._send_json({"ok": False, "skipped": True, "error": "سجّل الدخول بحساب Google أولاً لمزامنة الكتالوج المشترك."}, 200)
                 return
@@ -7942,9 +7986,9 @@ if (!cfg.apiKey || !cfg.projectId) {{
                         "catalog": dict(cat_obj),
                     }
                     save_db(DB, trigger_cloud=False)
-                push_res = firebase_sync.push_public_catalog(db_push_snap)
+                push_res = cloud_backend.get_cloud_backend(db_push_snap).push_public_catalog(db_push_snap)
                 if not push_res.get("ok"):
-                    self._send_json({"ok": False, "error": push_res.get("error") or "Failed to push force update to Firestore"}, 502)
+                    self._send_json({"ok": False, "error": push_res.get("error") or "Failed to push force update to cloud"}, 502)
                     return
                 web_deploy_triggered = False
                 needs_web_deploy = False
@@ -8322,9 +8366,10 @@ if (!cfg.apiKey || !cfg.projectId) {{
                     "studentClaimCodes": dict(DB.get("studentClaimCodes") or {}),
                 }
                 save_db(DB, trigger_cloud=False)
-            pol_res = firebase_sync.push_claim_policy(snap)
+            backend = cloud_backend.get_cloud_backend(snap)
+            pol_res = backend.push_claim_policy(snap)
             if req_flag and snap["studentClaimCodes"]:
-                firebase_sync.push_student_claim_secrets(snap, list(snap["studentClaimCodes"].keys()))
+                backend.push_student_claim_secrets(snap, list(snap["studentClaimCodes"].keys()))
             self._send_json({
                 "ok": True,
                 "requireClaimCode": req_flag,
@@ -10834,9 +10879,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
         if p == "/api/cloud/manifest/push":
             with DB_LOCK:
                 manifest = cloud_storage_engine.build_private_cloud_manifest(DB)
-                s_cur = DB.get("settings") or {}
-                fb_snap = {"settings": {"firebaseConfig": dict(s_cur.get("firebaseConfig") or {}), "firebaseUid": str(s_cur.get("firebaseUid") or ""), "firebaseRefreshToken": str(s_cur.get("firebaseRefreshToken") or "")}}
-            res = firebase_sync.push_private_cloud_manifest(fb_snap, manifest)
+                fb_snap = {"settings": dict(DB.get("settings") or {})}
+            res = cloud_backend.get_cloud_backend(fb_snap).push_private_cloud_manifest(fb_snap, manifest)
             if res.get("ok"):
                 with DB_LOCK:
                     prev_mm = dict(DB.get("cloudManifestMeta") or {})
@@ -10849,9 +10893,8 @@ if (!cfg.apiKey || !cfg.projectId) {{
 
         if p == "/api/cloud/manifest/recover":
             with DB_LOCK:
-                s_cur = DB.get("settings") or {}
-                fb_snap = {"settings": {"firebaseConfig": dict(s_cur.get("firebaseConfig") or {}), "firebaseUid": str(s_cur.get("firebaseUid") or ""), "firebaseRefreshToken": str(s_cur.get("firebaseRefreshToken") or "")}}
-            pulled = firebase_sync.pull_private_cloud_manifest(fb_snap)
+                fb_snap = {"settings": dict(DB.get("settings") or {})}
+            pulled = cloud_backend.get_cloud_backend(fb_snap).pull_private_cloud_manifest(fb_snap)
             if not pulled.get("ok"):
                 self._send_json(pulled, 404 if pulled.get("notFound") else 502)
                 return
@@ -11314,16 +11357,20 @@ def sync_queue_worker_loop():
 
 
 def _trigger_private_cloud_manifest_push_async() -> None:
-    """Best-effort push of private recoverable cloud manifest to users/{uid}/masar/drive_manifest."""
+    """Best-effort push of private recoverable cloud manifest to active cloud backend."""
     def _run():
         try:
             with DB_LOCK:
                 s = DB.get("settings") or {}
-                if not (s.get("firebaseUid") and s.get("firebaseRefreshToken") and (s.get("firebaseConfig") or {}).get("projectId")):
+                use_sb = cloud_backend.is_supabase_active(DB)
+                if use_sb:
+                    if not (s.get("supabaseUid") and s.get("supabaseRefreshToken")):
+                        return
+                elif not (s.get("firebaseUid") and s.get("firebaseRefreshToken") and (s.get("firebaseConfig") or {}).get("projectId")):
                     return
                 manifest = cloud_storage_engine.build_private_cloud_manifest(DB)
-                snap = {"settings": {"firebaseConfig": dict(s.get("firebaseConfig") or {}), "firebaseUid": str(s.get("firebaseUid") or ""), "firebaseRefreshToken": str(s.get("firebaseRefreshToken") or "")}}
-            res = firebase_sync.push_private_cloud_manifest(snap, manifest)
+                snap = {"settings": dict(s)}
+            res = cloud_backend.get_cloud_backend(snap).push_private_cloud_manifest(snap, manifest)
             if res.get("ok"):
                 with DB_LOCK:
                     prev_mm = dict(DB.get("cloudManifestMeta") or {})

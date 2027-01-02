@@ -610,18 +610,97 @@ def push_student_grades_to_cloud(db: dict, target_student_ids=None, include_lead
         }
 
 
+def inspect_student_grade_claim(db: dict, student_id: str) -> dict:
+    """Admin-only lookup in Supabase (`student_identities` + legacy `student_grades`), privacy-safe (no scores)."""
+    sid = str(student_id or "").strip().upper()
+    if not STUDENT_ID_DOC_RE.match(sid):
+        return {"ok": False, "error": "الرقم الجامعي غير صالح (4 إلى 15 خانة)."}
+    try:
+        def _run(u, k, _uid, tok):
+            q_sid = urllib.parse.quote(sid, safe="")
+            si_rows = _rest_select(
+                u, k, tok, "student_identities",
+                f"select=id,university_id,full_name,bound_user_id,bound_at,updated_at&university_id=eq.{q_sid}&limit=1",
+            )
+            sg_rows = _rest_select(
+                u, k, tok, "student_grades",
+                f"select=university_id,claimed_uid,claimed_at,synced_at&university_id=eq.{q_sid}&limit=1",
+            )
+            si = si_rows[0] if isinstance(si_rows, list) and si_rows else None
+            sg = sg_rows[0] if isinstance(sg_rows, list) and sg_rows else None
+            if not si and not sg:
+                return {
+                    "ok": True,
+                    "exists": False,
+                    "studentId": sid,
+                    "claimed": False,
+                    "claimedUid": "",
+                    "claimedEmail": "",
+                    "claimedName": "",
+                    "claimedAt": "",
+                    "syncedAt": "",
+                    "studentIdentityId": "",
+                }
+            bound_uid = str((si or {}).get("bound_user_id") or (sg or {}).get("claimed_uid") or "").strip()
+            claimed_email = ""
+            claimed_name = ""
+            if bound_uid:
+                prof_rows = _rest_select(
+                    u, k, tok, "user_profiles",
+                    f"select=email,display_name&user_id=eq.{urllib.parse.quote(bound_uid, safe='')}&limit=1",
+                )
+                if isinstance(prof_rows, list) and prof_rows:
+                    claimed_email = str(prof_rows[0].get("email") or "").strip()
+                    claimed_name = str(prof_rows[0].get("display_name") or "").strip()
+            return {
+                "ok": True,
+                "exists": True,
+                "studentId": sid,
+                "claimed": bool(bound_uid),
+                "claimedUid": bound_uid,
+                "claimedEmail": claimed_email,
+                "claimedName": claimed_name,
+                "claimedAt": str((si or {}).get("bound_at") or (sg or {}).get("claimed_at") or ""),
+                "syncedAt": str((sg or {}).get("synced_at") or (si or {}).get("updated_at") or ""),
+                "studentIdentityId": str((si or {}).get("id") or ""),
+            }
+
+        res, err = _with_token(db, "", _run)
+        return res if err == "" else {"ok": False, "error": err}
+    except Exception as exc:
+        return {"ok": False, "error": f"تعذر فحص حالة الربط: {str(exc)[:200]}"}
+
+
 def admin_unlink_student_grade_claim(db: dict, student_id: str) -> dict:
     sid = str(student_id or "").strip().upper()
     if not STUDENT_ID_DOC_RE.match(sid):
         return {"ok": False, "error": "الرقم الجامعي غير صالح."}
     try:
         def _run(u, k, _uid, tok):
-            return _rpc(u, k, tok, "admin_unlink_student_grade", {"p_university_id": sid})
+            q_sid = urllib.parse.quote(sid, safe="")
+            si_rows = _rest_select(
+                u, k, tok, "student_identities",
+                f"select=id,bound_user_id&university_id=eq.{q_sid}&limit=1",
+            )
+            si_id = str(si_rows[0].get("id") or "") if isinstance(si_rows, list) and si_rows else ""
+            if si_id:
+                res_p1 = _rpc(
+                    u, k, tok, "admin_unbind_student_identity",
+                    {"p_student_identity_id": si_id, "p_reason": "Desktop Grade Claim Reset"},
+                )
+                if isinstance(res_p1, dict) and res_p1.get("ok"):
+                    out = dict(res_p1)
+                    out["studentId"] = sid
+                    return out
+            res_leg = _rpc(u, k, tok, "admin_unlink_student_grade", {"p_university_id": sid})
+            out = dict(res_leg) if isinstance(res_leg, dict) else {"ok": True}
+            out["studentId"] = sid
+            return out
 
         res, err = _with_token(db, "", _run)
         if err:
             return {"ok": False, "error": err}
-        return res if isinstance(res, dict) else {"ok": True, "universityId": sid}
+        return res if isinstance(res, dict) else {"ok": True, "studentId": sid}
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:240]}
 
