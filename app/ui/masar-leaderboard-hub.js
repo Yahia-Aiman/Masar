@@ -76,6 +76,17 @@
     pageSize: 25,
     expandedKeys: new Set(),
     expandedGraphsCids: new Set(),
+    // Phase 1 Supabase-Native RPC state
+    p1Context: null,
+    p1CourseData: null,
+    p1OverallData: null,
+    p1ViewScope: '', // '' | 'bound' | 'all'
+    p1BindDraft: '',
+    p1BindBusy: false,
+    p1BindError: '',
+    p1Active: false,
+    p1ForceLegacy: false,
+    p1RequestSeq: 0,
     _onToast: null,
     _onMobileRefresh: null,
   };
@@ -126,6 +137,489 @@
     return typeof location !== 'undefined'
       && (location.hostname === '127.0.0.1' || location.hostname === 'localhost')
       && Boolean(getSessionToken());
+  }
+
+  function hasPhase1Transport() {
+    if (state.p1ForceLegacy) return false;
+    if (isDesktopServerMode()) return true;
+    return Boolean(global.MasarSupabasePhase1 && typeof global.MasarSupabasePhase1.getContext === 'function');
+  }
+
+  async function p1Call(op, args) {
+    const a = args || {};
+    if (isDesktopServerMode()) {
+      let url = '';
+      let method = 'GET';
+      let body = null;
+      if (op === 'getContext') {
+        url = '/api/phase1/context?t=' + Date.now();
+      } else if (op === 'getCourse') {
+        const sp = new URLSearchParams({ offeringId: a.offeringId || '', t: String(Date.now()) });
+        if (a.viewScope) sp.set('viewScope', a.viewScope);
+        if (a.sectionFilter) sp.set('sectionFilter', a.sectionFilter);
+        url = '/api/phase1/leaderboard/course?' + sp.toString();
+      } else if (op === 'getOverall') {
+        const sp = new URLSearchParams({ termId: a.termId || '', t: String(Date.now()) });
+        if (a.viewScope) sp.set('viewScope', a.viewScope);
+        if (a.sectionFilter) sp.set('sectionFilter', a.sectionFilter);
+        url = '/api/phase1/leaderboard/overall?' + sp.toString();
+      } else if (op === 'bindId') {
+        url = '/api/phase1/bind';
+        method = 'POST';
+        body = { program_id: a.programId, university_id: a.universityId };
+      } else if (op === 'setAnonymity') {
+        url = '/api/phase1/anonymity';
+        method = 'POST';
+        body = { is_anonymous: Boolean(a.isAnonymous) };
+      } else {
+        return { ok: false, error: 'Unsupported Phase 1 op' };
+      }
+      const resp = await fetch(url, {
+        method,
+        cache: 'no-store',
+        headers: apiHeaders(),
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      return await resp.json().catch(() => ({ ok: false, error: 'تعذر قراءة الاستجابة.' }));
+    }
+    const bridge = global.MasarSupabasePhase1;
+    if (!bridge) return { ok: false, error: 'غير متصل بـ Supabase.' };
+    if (op === 'getContext') return bridge.getContext();
+    if (op === 'getCourse') return bridge.getCourseLeaderboard(a.offeringId, a.viewScope, a.sectionFilter);
+    if (op === 'getOverall') return bridge.getOverallLeaderboard(a.termId, a.viewScope, a.sectionFilter);
+    if (op === 'bindId') return bridge.bindMyStudentId(a.programId, a.universityId);
+    if (op === 'setAnonymity') return bridge.setMyAnonymity(Boolean(a.isAnonymous));
+    return { ok: false, error: 'Unsupported Phase 1 op' };
+  }
+
+  function p1OfferingByCanonical(canonicalId) {
+    const offs = (state.p1Context && Array.isArray(state.p1Context.offerings)) ? state.p1Context.offerings : [];
+    const target = slugCourse(canonicalId);
+    return offs.find((o) => slugCourse(o.canonical_id || o.course_code) === target) || null;
+  }
+
+  function p1ModeLabel(mode) {
+    if (mode === 'rank_only') return 'ترتيبك فقط (Rank-Only)';
+    if (mode === 'bound_only') return 'المسجلين بالـ ID فقط';
+    if (mode === 'all_graded') return 'الدفعة كلها';
+    if (mode === 'both_student_toggle') return 'مرن (تبديل الطالب)';
+    return 'ترتيبك فقط';
+  }
+
+  function p1BuildShareableSummary(courseData) {
+    const st = courseData.stats || {};
+    const n = Number(st.n_course || 0);
+    const cwMax = Number(courseData.official_coursework_max || 60);
+    const fnMax = Number(courseData.official_final_max || 0);
+    const lines = [
+      String(courseData.course_title || courseData.course_code || 'مادة') + ' (' + fmtNum(cwMax) + ' / ' + fmtNum(fnMax) + ')',
+      'عدد الطلاب المرصودين: ' + n,
+      'المتوسط: ' + fmtNum(st.effective_avg) + ' / ' + fmtNum(cwMax),
+      'الوسيط: ' + fmtNum(st.effective_median) + ' / ' + fmtNum(cwMax),
+    ];
+    if (n >= 5) {
+      lines.push('الأعلى: ' + fmtNum(st.raw_max) + ' | الأدنى: ' + fmtNum(st.raw_min));
+    }
+    return lines.join('\n');
+  }
+
+  function p1RenderBindCard() {
+    const viewer = (state.p1Context && state.p1Context.viewer) || {};
+    if (viewer.university_id || viewer.has_batch_admin_scope) return '';
+    return '<div class="lb-bind-card" role="region" aria-label="ربط الرقم الجامعي">' +
+      '<div class="lb-bind-head">' +
+      '<strong>اربط رقمك الجامعي لعرض درجاتك وترتيبك</strong>' +
+      '<small>الربط فوري ومقفول 1:1 لحماية خصوصيتك. لا يُكشف لأي طالب آخر.</small>' +
+      '</div>' +
+      '<div class="lb-bind-form">' +
+      '<input type="text" class="lb-search" dir="ltr" data-lb-p1-bind-input="1" maxlength="32" value="' + esc(state.p1BindDraft) + '" placeholder="مثال: 2605560" aria-label="الرقم الجامعي" />' +
+      '<button type="button" class="lb-btn lb-btn-sm lb-btn-primary" data-lb-act="p1BindId"' + (state.p1BindBusy ? ' disabled' : '') + '>' + (state.p1BindBusy ? 'جاري الربط...' : 'ربط الرقم الجامعي') + '</button>' +
+      '</div>' +
+      (state.p1BindError ? '<div class="lb-bind-err" role="alert">' + esc(state.p1BindError) + '</div>' : '') +
+      '</div>';
+  }
+
+  function p1RenderScopeToggle(data) {
+    if (!data || !data.can_toggle_scope) return '';
+    const cur = data.view_scope === 'all' ? 'all' : 'bound';
+    return '<div class="lb-seg" role="group" aria-label="نطاق العرض">' +
+      '<button type="button" class="lb-seg-btn' + (cur === 'bound' ? ' active' : '') + '" data-lb-act="p1SetViewScope" data-v="bound" aria-pressed="' + (cur === 'bound') + '">المسجلين بالـ ID فقط</button>' +
+      '<button type="button" class="lb-seg-btn' + (cur === 'all' ? ' active' : '') + '" data-lb-act="p1SetViewScope" data-v="all" aria-pressed="' + (cur === 'all') + '">الدفعة كلها</button>' +
+      '</div>';
+  }
+
+  function p1RenderBreakdown(row) {
+    const rowKey = 'p1:' + String(row.university_id || row.opaque_tag || row.true_rank || 'self');
+    if (!state.expandedKeys.has(rowKey)) return '';
+    const items = (Array.isArray(row.breakdown) ? row.breakdown : []).map((b) => {
+      const ovChip = Number(b.overflow_bonus || 0) > 0
+        ? '<span class="lb-ov-chip"><bdi dir="ltr" class="tabular-nums">+' + esc(fmtNum(b.overflow_bonus)) + '</bdi> فائض — لا يُرحّل</span>'
+        : '';
+      const finTxt = b.final_score == null
+        ? (Number(b.official_final_max || 0) === 0 ? '<span class="lb-bd-fin">بدون فاينال</span>' : '<span class="lb-bd-fin">الفاينال: قيد الرصد</span>')
+        : '<span class="lb-bd-fin">الفاينال: <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(b.final_score)) + ' / ' + esc(fmtNum(b.official_final_max)) + '</bdi></span>';
+      return '<button type="button" class="lb-bd-card" data-lb-act="jumpCourse" data-v="' + esc(slugCourse(b.canonical_id || b.course_code)) + '">' +
+        '<div class="lb-bd-top"><strong><bdi>' + esc(b.course_title || b.course_code) + '</bdi></strong>' +
+        '<span class="lb-bd-rank"><bdi dir="ltr" class="tabular-nums">#' + esc(b.course_rank) + ' / ' + esc(b.course_cohort_size) + '</bdi></span></div>' +
+        '<div class="lb-bd-bot">' +
+        '<span class="lb-split-chip"><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(b.official_coursework_max)) + ' / ' + esc(fmtNum(b.official_final_max)) + '</bdi></span>' +
+        '<span class="lb-bd-score"><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(b.effective_score)) + ' / ' + esc(fmtNum(b.official_coursework_max)) + '</bdi></span>' +
+        overChip + finTxt + '</div>' +
+        '<span class="lb-bd-go">فتح ليدربورد المادة ←</span>' +
+        '</button>';
+    }).join('');
+    return '<div class="lb-breakdown"><div class="lb-bd-grid">' + items + '</div></div>';
+  }
+
+  function p1RenderRowIdentity(row) {
+    const isSelf = Boolean(row.is_self);
+    const isAnon = Boolean(row.is_anonymous && !isSelf);
+    if (isAnon) {
+      return {
+        name: 'طالب مجهول',
+        id: row.opaque_tag ? String(row.opaque_tag) : '••••',
+        isAnon: true,
+      };
+    }
+    return {
+      name: String(row.display_name || 'طالب'),
+      id: String(row.university_id || '••••'),
+      isAnon: false,
+    };
+  }
+
+  function p1RenderCourseView(data) {
+    const st = data.stats || {};
+    const cwMax = Number(data.official_coursework_max || 60);
+    const fnMax = Number(data.official_final_max != null ? data.official_final_max : 40);
+    const nCourse = Number(st.n_course || 0);
+    const boundCount = Number(st.bound_count || 0);
+    const anonCount = Number(st.anonymous_count || 0);
+    const overMaxAmt = (st.raw_max != null && Number(st.raw_max) > cwMax)
+      ? Math.round(((Number(st.raw_max) - cwMax) + Number.EPSILON) * 100) / 100
+      : 0;
+    const isBoundView = data.view_scope === 'bound';
+    const isRankOnly = data.view_scope === 'rank_only';
+    const myRow = data.my_row || null;
+
+    const headHtml = '<div class="lb-course-head">' +
+      '<div class="lb-course-title-wrap">' +
+      '<h3><bdi>' + esc(data.course_title || data.course_code) + '</bdi>' + (data.course_code ? ' <small><bdi>' + esc(data.course_code) + '</bdi></small>' : '') + '</h3>' +
+      '<div class="lb-course-chips">' +
+      '<span class="lb-split-chip"><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(cwMax)) + ' / ' + esc(fmtNum(fnMax)) + '</bdi></span>' +
+      (data.is_default_fallback ? '<span class="lb-warn-chip">تقسيمة افتراضية — راجعها</span>' : '') +
+      '<span class="lb-stat-chip"><bdi dir="ltr" class="tabular-nums">' + esc(nCourse) + '</bdi> طالب</span>' +
+      '<span class="lb-stat-chip"><bdi dir="ltr" class="tabular-nums">' + esc(boundCount) + '</bdi> مسجل</span>' +
+      (anonCount > 0 ? '<span class="lb-muted-chip"><bdi dir="ltr" class="tabular-nums">' + esc(anonCount) + '</bdi> مجهول</span>' : '') +
+      '<span class="lb-mode-chip">' + esc(p1ModeLabel(data.effective_mode)) + '</span>' +
+      '</div></div>' +
+      '<div class="lb-course-actions">' +
+      p1RenderScopeToggle(data) +
+      '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="p1CopyCourseSummary">نسخ الملخص</button>' +
+      '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="setScope" data-v="overall">الترتيب العام</button>' +
+      '</div></div>';
+
+    let pinnedHtml = '';
+    if (myRow) {
+      const ovNote = Number(myRow.overflow_bonus || 0) > 0
+        ? '<small class="lb-ov-txt"><span aria-hidden="true">⚠</span> الأصلية: <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(myRow.raw_score)) + '</bdi> | <bdi dir="ltr" class="tabular-nums">+' + esc(fmtNum(myRow.overflow_bonus)) + '</bdi> فائض — لا يُرحّل للفاينال</small>'
+        : '';
+      const finTxt = myRow.final_score == null
+        ? (fnMax === 0 ? ' · بدون فاينال' : ' · الفاينال: قيد الرصد')
+        : (' · الفاينال: <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(myRow.final_score)) + ' / ' + esc(fmtNum(fnMax)) + '</bdi>');
+      const boundLine = (isBoundView && myRow.bound_rank != null)
+        ? ' · بين المسجلين: <bdi dir="ltr" class="tabular-nums">#' + esc(myRow.bound_rank) + ' / ' + esc(boundCount) + '</bdi>'
+        : '';
+      pinnedHtml = '<div class="lb-pinned">' +
+        '<div class="lb-pinned-main">' +
+        '<span class="lb-rank ' + rankClass(myRow.true_rank) + '"><bdi dir="ltr" class="tabular-nums">#' + esc(myRow.true_rank) + '</bdi></span>' +
+        '<div class="lb-pinned-meta">' +
+        '<strong>ترتيبك في المادة' + (myRow.is_anonymous ? ' <span class="lb-muted-chip">مجهول للزملاء</span>' : '') + '</strong>' +
+        '<span><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(myRow.effective_score)) + ' / ' + esc(fmtNum(cwMax)) + '</bdi> · ' + renderDelta(myRow.delta_from_avg) + finTxt + '</span>' +
+        ovNote +
+        '<small>' + esc(formatPercentileLabel(myRow.percentile, nCourse, myRow.true_rank)) + ' · <bdi dir="ltr" class="tabular-nums">#' + esc(myRow.true_rank) + ' / ' + esc(nCourse) + '</bdi>' + boundLine + '</small>' +
+        '</div></div></div>';
+    }
+
+    const statsStrip = '<div class="lb-stats-strip">' +
+      '<div class="lb-st-box"><small>الأعلى</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(st.raw_max)) + '</bdi></strong>' +
+      (overMaxAmt > 0 ? '<span>سقف <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(cwMax)) + '</bdi> | <bdi dir="ltr" class="tabular-nums">+' + esc(fmtNum(overMaxAmt)) + '</bdi> بدون ترحيل</span>' : '') + '</div>' +
+      '<div class="lb-st-box"><small>الأدنى</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(st.raw_min)) + '</bdi></strong></div>' +
+      '<div class="lb-st-box"><small>المتوسط</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(st.effective_avg)) + '</bdi></strong></div>' +
+      '<div class="lb-st-box"><small>الوسيط</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(st.effective_median)) + '</bdi></strong></div>' +
+      '</div>';
+
+    let histHtml = '';
+    const bins = Array.isArray(data.histogram) ? data.histogram : [];
+    if (bins.length) {
+      const maxCnt = bins.reduce((m, b) => Math.max(m, Number(b.count) || 0), 1);
+      const myRaw = myRow ? Number(myRow.raw_score) : null;
+      histHtml = '<div class="lb-hist">' + bins.map((b) => {
+        const cnt = Number(b.count) || 0;
+        const hPct = cnt > 0 ? Math.max(10, Math.round((cnt / maxCnt) * 100)) : 4;
+        const isOv = Boolean(b.is_overflow);
+        const bMin = Number(b.bin_min || 0);
+        const bMax = b.bin_max != null ? Number(b.bin_max) : null;
+        const isMine = myRaw != null && (isOv ? myRaw > cwMax : (myRaw <= cwMax && myRaw >= bMin && (bMax == null || myRaw <= bMax)));
+        const lbl = isOv ? ('>' + fmtNum(cwMax)) : String(b.label || '');
+        if (isOv && cnt === 0) return '';
+        return '<div class="lb-hcol' + (isOv ? ' is-ov' : '') + (isMine ? ' is-mine' : '') + '">' +
+          '<span class="lb-hcnt"><bdi dir="ltr" class="tabular-nums">' + esc(cnt) + '</bdi></span>' +
+          '<div class="lb-htrack"><div class="lb-hbar" style="height:' + hPct + '%"></div></div>' +
+          '<span class="lb-hlbl"><bdi dir="ltr" class="tabular-nums">' + esc(lbl) + '</bdi></span></div>';
+      }).join('') + '</div>';
+    }
+
+    const clarify = '<div class="lb-clarify">ملاحظة: قد يفضّ الترتيب داخل المادة التعادل باستخدام الدرجة الأصلية فوق السقف، بينما تظل أعمال السنة الرسمية والمتوسط والترتيب العام مسقّفة عند <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(cwMax)) + '</bdi> بدون ترحيل للفاينال.</div>';
+
+    let listHtml = '';
+    if (isRankOnly) {
+      listHtml = '<div class="lb-empty">وضع <strong>ترتيبك فقط</strong> مُفعّل من الأدمن — لا يتم إرسال أو عرض صفوف الزملاء، بينما ترى ترتيبك وإحصائيات المادة والمدرج كاملاً.</div>';
+    } else {
+      const q = String(state.searchQuery || '').trim().toLowerCase();
+      const rawRows = Array.isArray(data.rows) ? data.rows : [];
+      const filtered = rawRows.filter((r) => {
+        if (state.privacyMode && !r.is_self) return false;
+        if (!q) return true;
+        if (r.is_anonymous && !r.is_self) return 'طالب مجهول'.includes(q) || String(r.opaque_tag || '').toLowerCase().includes(q);
+        return String(r.display_name || '').toLowerCase().includes(q) || String(r.university_id || '').toLowerCase().includes(q);
+      });
+      const totalPages = Math.max(1, Math.ceil(filtered.length / state.pageSize));
+      const safePage = Math.max(1, Math.min(state.page, totalPages));
+      state.page = safePage;
+      const pageRows = filtered.slice((safePage - 1) * state.pageSize, safePage * state.pageSize);
+
+      if (!pageRows.length) {
+        listHtml = state.privacyMode
+          ? '<div class="lb-empty">تم إخفاء جميع الزملاء محلياً (وضع الخصوصية مُفعّل).</div>'
+          : '<div class="lb-empty">لا توجد نتائج مطابقة للبحث في هذه المادة.</div>';
+      } else {
+        listHtml = '<div class="lb-list" role="list" aria-label="ترتيب طلاب المادة">' + pageRows.map((row) => {
+          const isSelf = Boolean(row.is_self);
+          const ident = p1RenderRowIdentity(row);
+          const overChip = Number(row.overflow_bonus || 0) > 0
+            ? '<span class="lb-ov-chip"><bdi dir="ltr" class="tabular-nums">+' + esc(fmtNum(row.overflow_bonus)) + '</bdi> فائض</span>'
+            : '';
+          const finChip = row.final_score == null
+            ? (fnMax === 0 ? '<span class="lb-row-sub">بدون فاينال</span>' : '<span class="lb-row-sub">الفاينال: قيد الرصد</span>')
+            : '<span class="lb-row-sub">الفاينال: <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(row.final_score)) + ' / ' + esc(fmtNum(fnMax)) + '</bdi></span>';
+          const boundTag = (isBoundView && row.bound_rank != null)
+            ? '<span class="lb-bound-chip"><bdi dir="ltr" class="tabular-nums">#' + esc(row.bound_rank) + '</bdi> مسجل · إجمالي <bdi dir="ltr" class="tabular-nums">#' + esc(row.true_rank) + ' / ' + esc(nCourse) + '</bdi></span>'
+            : '';
+          return '<div class="lb-row-card' + (isSelf ? ' is-self' : '') + '" role="listitem">' +
+            '<div class="lb-row-main">' +
+            '<span class="lb-rank ' + rankClass(row.true_rank) + '"><bdi dir="ltr" class="tabular-nums">#' + esc(row.true_rank) + '</bdi></span>' +
+            '<div class="lb-row-ident">' +
+            '<strong><bdi>' + esc(ident.name) + '</bdi>' + (isSelf ? ' <span class="lb-self-chip">أنت</span>' : '') + (ident.isAnon ? ' <span class="lb-muted-chip">مجهول</span>' : '') + '</strong>' +
+            '<span class="lb-row-id"><bdi dir="ltr" class="tabular-nums">' + esc(ident.id) + '</bdi>' + (row.section_group ? ' · ' + esc(row.section_group) : '') + '</span>' +
+            boundTag +
+            '</div>' +
+            '<div class="lb-row-metrics">' +
+            '<strong class="lb-row-pct"><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(row.effective_score)) + ' / ' + esc(fmtNum(cwMax)) + '</bdi></strong>' +
+            overChip + finChip +
+            '</div>' +
+            '<div class="lb-row-side">' +
+            renderDelta(row.delta_from_avg) +
+            '<span class="lb-row-pctile">' + esc(formatPercentileLabel(row.percentile, nCourse, row.true_rank)) + '</span>' +
+            '</div></div></div>';
+        }).join('') + '</div>' + renderPagination(filtered.length, safePage, state.pageSize);
+      }
+    }
+
+    return headHtml + pinnedHtml + statsStrip + histHtml + clarify + listHtml;
+  }
+
+  function p1RenderOverallView(data) {
+    const st = data.stats || {};
+    const hasFinals = Boolean(st.has_any_finals);
+    const isBoundView = data.view_scope === 'bound';
+    const isRankOnly = data.view_scope === 'rank_only';
+    const rawRows = Array.isArray(data.rows) ? data.rows : [];
+    const tierFilter = state.overallTier === 'provisional' ? 'provisional' : 'official';
+    const tierRows = rawRows.filter((r) => (r.load_status === 'provisional' ? 'provisional' : 'official') === tierFilter);
+    const tierTotal = tierFilter === 'provisional' ? Number(st.provisional_count || tierRows.length) : Number(st.official_count || tierRows.length);
+    const myRow = data.my_row || null;
+
+    const modeBar = '<div class="lb-mode-row">' +
+      '<div class="lb-seg" role="group" aria-label="نطاق الحساب">' +
+      '<button type="button" class="lb-seg-btn' + (state.viewMode === 'coursework_only' ? ' active' : '') + '" data-lb-act="setViewMode" data-v="coursework_only">أعمال السنة فقط</button>' +
+      '<button type="button" class="lb-seg-btn' + (state.viewMode === 'with_finals' ? ' active' : '') + '" data-lb-act="setViewMode" data-v="with_finals"' + (!hasFinals ? ' disabled' : '') + '>الإجمالي بالفاينال</button>' +
+      '</div>' +
+      '<div class="lb-seg" role="group" aria-label="تصنيف الحمل الدراسي">' +
+      '<button type="button" class="lb-seg-btn' + (tierFilter === 'official' ? ' active' : '') + '" data-lb-act="setTier" data-v="official">الترتيب الرسمي <span class="lb-cnt"><bdi dir="ltr" class="tabular-nums">' + esc(st.official_count || 0) + '</bdi></span></button>' +
+      '<button type="button" class="lb-seg-btn' + (tierFilter === 'provisional' ? ' active' : '') + '" data-lb-act="setTier" data-v="provisional">رصد جزئي <span class="lb-cnt"><bdi dir="ltr" class="tabular-nums">' + esc(st.provisional_count || 0) + '</bdi></span></button>' +
+      '</div>' +
+      p1RenderScopeToggle(data) +
+      '</div>';
+
+    const tierInfo = '<div class="lb-tier-note' + (tierFilter === 'provisional' ? ' is-prov' : '') + '">' +
+      (tierFilter === 'official'
+        ? 'الترتيب الرسمي: طلاب مرصودين في <bdi dir="ltr" class="tabular-nums">≥ ' + esc(st.min_courses_for_official_rank || 1) + '</bdi> من <bdi dir="ltr" class="tabular-nums">' + esc(st.max_courses_in_cohort || 1) + '</bdi> مواد.'
+        : 'ترتيب مؤقت (حمل جزئي): طلاب بأقل من <bdi dir="ltr" class="tabular-nums">' + esc(st.min_courses_for_official_rank || 1) + '</bdi> مواد — مفصولون عن الترتيب الرسمي.') +
+      ' · <span class="lb-mode-chip">' + esc(p1ModeLabel(data.effective_mode)) + '</span>' +
+      '</div>';
+
+    let pinnedHtml = '';
+    if (myRow) {
+      const mKey = 'p1:' + String(myRow.university_id || myRow.opaque_tag || myRow.true_rank || 'self');
+      const exp = state.expandedKeys.has(mKey);
+      const useFin = state.viewMode === 'with_finals' && hasFinals && myRow.with_finals_pct != null;
+      const pctVal = useFin ? myRow.with_finals_pct : myRow.weighted_pct;
+      const sumVal = useFin ? myRow.sum_official_total : myRow.sum_effective;
+      const maxVal = useFin ? myRow.sum_total_max : myRow.sum_effective_max;
+      const boundLine = (isBoundView && myRow.bound_rank != null)
+        ? ' · بين المسجلين: <bdi dir="ltr" class="tabular-nums">#' + esc(myRow.bound_rank) + '</bdi>'
+        : '';
+      pinnedHtml = '<div class="lb-pinned">' +
+        '<div class="lb-pinned-main">' +
+        '<span class="lb-rank ' + rankClass(myRow.true_rank) + '"><bdi dir="ltr" class="tabular-nums">#' + esc(myRow.true_rank) + '</bdi></span>' +
+        '<div class="lb-pinned-meta">' +
+        '<strong>ترتيبك العام ' + (myRow.load_status === 'provisional' ? '<span class="lb-prov-chip">رصد جزئي</span>' : '<span class="lb-off-chip">رسمي</span>') + '</strong>' +
+        '<span><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(pctVal)) + '%</bdi> · <bdi dir="ltr" class="tabular-nums">' + esc(myRow.graded_course_count) + '</bdi> مواد · <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(sumVal)) + ' / ' + esc(fmtNum(maxVal)) + '</bdi></span>' +
+        '<small>' + esc(formatPercentileLabel(myRow.percentile, tierTotal, myRow.true_rank)) + ' · <bdi dir="ltr" class="tabular-nums">#' + esc(myRow.true_rank) + ' / ' + esc(tierTotal) + '</bdi>' + boundLine + '</small>' +
+        '</div>' +
+        '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="toggleExpand" data-v="' + esc(mKey) + '">' + (exp ? 'إخفاء التفاصيل' : 'تفاصيل المواد') + '</button>' +
+        '</div>' + p1RenderBreakdown(myRow) + '</div>';
+    }
+
+    let listHtml = '';
+    if (isRankOnly) {
+      listHtml = '<div class="lb-empty">وضع <strong>ترتيبك فقط</strong> مُفعّل من الأدمن — ترى ترتيبك العام وتفصيل موادك فقط بدون بيانات الزملاء.</div>';
+    } else {
+      const q = String(state.searchQuery || '').trim().toLowerCase();
+      const filtered = tierRows.filter((r) => {
+        if (state.privacyMode && !r.is_self) return false;
+        if (!q) return true;
+        if (r.is_anonymous && !r.is_self) return 'طالب مجهول'.includes(q) || String(r.opaque_tag || '').toLowerCase().includes(q);
+        return String(r.display_name || '').toLowerCase().includes(q) || String(r.university_id || '').toLowerCase().includes(q);
+      });
+      const totalPages = Math.max(1, Math.ceil(filtered.length / state.pageSize));
+      const safePage = Math.max(1, Math.min(state.page, totalPages));
+      state.page = safePage;
+      const pageRows = filtered.slice((safePage - 1) * state.pageSize, safePage * state.pageSize);
+
+      if (!pageRows.length) {
+        listHtml = state.privacyMode
+          ? '<div class="lb-empty">تم إخفاء جميع الزملاء محلياً (وضع الخصوصية مُفعّل).</div>'
+          : '<div class="lb-empty">لا توجد نتائج مطابقة في هذا التصنيف.</div>';
+      } else {
+        listHtml = '<div class="lb-list" role="list" aria-label="الترتيب العام">' + pageRows.map((row) => {
+          const isSelf = Boolean(row.is_self);
+          const ident = p1RenderRowIdentity(row);
+          const rKey = 'p1:' + String(row.university_id || row.opaque_tag || row.true_rank || 'self');
+          const exp = state.expandedKeys.has(rKey);
+          const useFin = state.viewMode === 'with_finals' && hasFinals && row.with_finals_pct != null;
+          const pctVal = useFin ? row.with_finals_pct : row.weighted_pct;
+          const sumVal = useFin ? row.sum_official_total : row.sum_effective;
+          const maxVal = useFin ? row.sum_total_max : row.sum_effective_max;
+          const boundTag = (isBoundView && row.bound_rank != null)
+            ? '<span class="lb-bound-chip"><bdi dir="ltr" class="tabular-nums">#' + esc(row.bound_rank) + '</bdi> مسجل · إجمالي <bdi dir="ltr" class="tabular-nums">#' + esc(row.true_rank) + '</bdi></span>'
+            : '';
+          return '<div class="lb-row-card' + (isSelf ? ' is-self' : '') + '" role="listitem">' +
+            '<div class="lb-row-main">' +
+            '<span class="lb-rank ' + rankClass(row.true_rank) + '"><bdi dir="ltr" class="tabular-nums">#' + esc(row.true_rank) + '</bdi></span>' +
+            '<div class="lb-row-ident">' +
+            '<strong><bdi>' + esc(ident.name) + '</bdi>' + (isSelf ? ' <span class="lb-self-chip">أنت</span>' : '') + (ident.isAnon ? ' <span class="lb-muted-chip">مجهول</span>' : '') + '</strong>' +
+            '<span class="lb-row-id"><bdi dir="ltr" class="tabular-nums">' + esc(ident.id) + '</bdi> · <bdi dir="ltr" class="tabular-nums">' + esc(row.graded_course_count) + '</bdi> مواد</span>' +
+            boundTag +
+            '</div>' +
+            '<div class="lb-row-metrics">' +
+            '<strong class="lb-row-pct"><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(pctVal)) + '%</bdi></strong>' +
+            '<span class="lb-row-sub"><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(sumVal)) + ' / ' + esc(fmtNum(maxVal)) + '</bdi></span>' +
+            '<span class="lb-row-pctile">' + esc(formatPercentileLabel(row.percentile, tierTotal, row.true_rank)) + '</span>' +
+            '</div>' +
+            '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="toggleExpand" data-v="' + esc(rKey) + '" aria-expanded="' + (exp ? 'true' : 'false') + '">' + (exp ? 'إخفاء ▲' : 'تفاصيل المواد ▼') + '</button>' +
+            '</div>' + p1RenderBreakdown(row) + '</div>';
+        }).join('') + '</div>' + renderPagination(filtered.length, safePage, state.pageSize);
+      }
+    }
+
+    return modeBar + tierInfo + pinnedHtml + listHtml;
+  }
+
+  function p1RenderHub() {
+    const ctx = state.p1Context;
+    const viewer = (ctx && ctx.viewer) || {};
+    const offs = (ctx && Array.isArray(ctx.offerings)) ? ctx.offerings : [];
+    const gradedOffs = offs.filter((o) => Number(o.graded_count || 0) > 0);
+    const pillOffs = gradedOffs.length ? gradedOffs : offs;
+    const activeOff = state.scope !== 'overall' ? p1OfferingByCanonical(state.scope) : null;
+
+    const scopePills = '<nav class="lb-scopes" aria-label="اختيار نطاق الليدربورد">' +
+      '<button type="button" class="lb-scope-pill' + (state.scope === 'overall' ? ' active' : '') + '" data-lb-act="setScope" data-v="overall" aria-pressed="' + (state.scope === 'overall') + '">التوتال (Overall)</button>' +
+      pillOffs.map((o) => {
+        const slug = slugCourse(o.canonical_id || o.course_code);
+        return '<button type="button" class="lb-scope-pill' + (state.scope === slug ? ' active' : '') + '" data-lb-act="setScope" data-v="' + esc(slug) + '" aria-pressed="' + (state.scope === slug) + '">' +
+          '<bdi>' + esc(o.title) + '</bdi> <span class="lb-cnt"><bdi dir="ltr" class="tabular-nums">' + esc(o.graded_count || 0) + '</bdi></span></button>';
+      }).join('') +
+      '</nav>';
+
+    const anonActive = Boolean(viewer.is_anonymous);
+    const anonDisabled = Boolean(state.anonBusy || !viewer.student_identity_id);
+    const togglesRow = '<div class="lb-toggles-row">' +
+      '<button type="button" class="lb-toggle-btn' + (state.privacyMode ? ' is-on' : '') + '" data-lb-act="togglePrivacyMode" aria-pressed="' + (state.privacyMode ? 'true' : 'false') + '">وضع الخصوصية (محلي)</button>' +
+      '<button type="button" class="lb-toggle-btn' + (anonActive ? ' is-on' : '') + '" data-lb-act="p1ToggleAnon" aria-pressed="' + (anonActive ? 'true' : 'false') + '"' + (anonDisabled ? ' disabled' : '') + '>' +
+      (anonActive ? 'الوضع المجهول: مفعّل ✓' : 'الوضع المجهول (إخفاء هويتي)') +
+      '</button>' +
+      (viewer.university_id ? '<span class="lb-stat-chip"><bdi dir="ltr" class="tabular-nums">ID: ' + esc(viewer.university_id) + '</bdi></span>' : '') +
+      '</div>';
+
+    const anonNote = viewer.student_identity_id
+      ? '<div class="lb-honest-note">الوضع المجهول يخفي اسمك ورقمك الجامعي فقط — يظل صفّك وترتيبك ظاهرين في الليدربورد.</div>'
+      : '';
+
+    const activeData = activeOff ? state.p1CourseData : state.p1OverallData;
+    const hideSearch = Boolean(activeData && activeData.view_scope === 'rank_only');
+    const toolbar = '<div class="lb-toolbar">' +
+      (hideSearch ? '' : '<input type="search" class="lb-search" data-lb-search="1" value="' + esc(state.searchQuery) + '" placeholder="بحث بالاسم أو الرقم الجامعي..." aria-label="بحث في الليدربورد" />') +
+      (hideSearch ? '' : '<select class="lb-select" data-lb-pagesize="1" aria-label="عدد الصفوف في الصفحة"><option value="25"' + (state.pageSize === 25 ? ' selected' : '') + '>25 صف</option><option value="50"' + (state.pageSize === 50 ? ' selected' : '') + '>50 صف</option></select>') +
+      '<div class="lb-toolbar-actions">' +
+      '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="copyDeepLink">نسخ الرابط</button>' +
+      '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="refresh"' + (state.loading ? ' disabled' : '') + '>' + (state.loading ? 'جاري التحديث...' : 'تحديث') + '</button>' +
+      '</div></div>';
+
+    const errBar = state.errorMsg ? '<div class="pg-alert err">' + esc(state.errorMsg) + '</div>' : '';
+    let bodyHtml = '';
+    if (state.loading && !activeData) {
+      bodyHtml = '<div class="lb-empty">جاري تحميل الليدربورد من Supabase...</div>';
+    } else if (activeOff) {
+      bodyHtml = state.p1CourseData ? p1RenderCourseView(state.p1CourseData) : '<div class="lb-empty">لا توجد بيانات درجات منشورة لهذه المادة بعد.</div>';
+    } else {
+      bodyHtml = state.p1OverallData ? p1RenderOverallView(state.p1OverallData) : '<div class="lb-empty">لا توجد بيانات ترتيب عام بعد.</div>';
+    }
+
+    return '<div class="lb-wrap">' + scopePills + p1RenderBindCard() + togglesRow + anonNote + toolbar + errBar + bodyHtml + '</div>';
+  }
+
+  async function p1LoadActiveScope(onUpdate) {
+    if (!state.p1Context || !state.p1Context.ok) return;
+    const seq = ++state.p1RequestSeq;
+    state.loading = true;
+    state.errorMsg = '';
+    if (onUpdate) onUpdate();
+    try {
+      const termId = state.p1Context.active_term && state.p1Context.active_term.id;
+      const off = state.scope !== 'overall' ? p1OfferingByCanonical(state.scope) : null;
+      if (off) {
+        const res = await p1Call('getCourse', { offeringId: off.id, viewScope: state.p1ViewScope || null });
+        if (seq !== state.p1RequestSeq) return;
+        if (res && res.ok) state.p1CourseData = res;
+        else state.errorMsg = (res && res.error) || 'تعذر جلب ليدربورد المادة.';
+      } else if (termId) {
+        const res = await p1Call('getOverall', { termId, viewScope: state.p1ViewScope || null });
+        if (seq !== state.p1RequestSeq) return;
+        if (res && res.ok) state.p1OverallData = res;
+        else state.errorMsg = (res && res.error) || 'تعذر جلب الترتيب العام.';
+      }
+    } catch {
+      if (seq === state.p1RequestSeq) state.errorMsg = 'تعذر الاتصال بـ Supabase.';
+    } finally {
+      if (seq === state.p1RequestSeq) {
+        state.loading = false;
+        state.initialized = true;
+        if (onUpdate) onUpdate();
+      }
+    }
   }
 
   function apiHeaders() {
@@ -689,6 +1183,9 @@
   }
 
   function renderHub(opts) {
+    if (state.p1Active && state.p1Context && state.p1Context.ok) {
+      return p1RenderHub();
+    }
     if (!state.unpacked) {
       const cached = loadCache();
       if (cached) {
@@ -842,6 +1339,22 @@
     state.errorMsg = '';
     if (onUpdate) onUpdate();
 
+    if (hasPhase1Transport()) {
+      try {
+        const ctx = await p1Call('getContext');
+        if (ctx && ctx.ok && ctx.active_term) {
+          state.p1Context = ctx;
+          state.p1Active = true;
+          if (state.scope !== 'overall' && !p1OfferingByCanonical(state.scope)) {
+            state.scope = 'overall';
+          }
+          await p1LoadActiveScope(onUpdate);
+          if (manual) notifyToast('تم تحديث الليدربورد من Supabase ✓');
+          return;
+        }
+      } catch {}
+    }
+
     try {
       if (isDesktopServerMode()) {
         const resp = await fetch('/api/grades/leaderboard?t=' + Date.now(), { cache: 'no-store', headers: apiHeaders() });
@@ -934,6 +1447,67 @@
           state.page = 1;
           state.groupFilter = '';
           syncDeepLinkToUrl(nextScope);
+          if (state.p1Active) {
+            await p1LoadActiveScope(triggerRender);
+          } else {
+            triggerRender();
+          }
+        }
+      } else if (act === 'p1SetViewScope') {
+        state.p1ViewScope = v === 'all' ? 'all' : 'bound';
+        state.page = 1;
+        await p1LoadActiveScope(triggerRender);
+      } else if (act === 'p1CopyCourseSummary' && state.p1CourseData) {
+        await copyText(p1BuildShareableSummary(state.p1CourseData), 'تم نسخ ملخص المادة ✓');
+      } else if (act === 'p1BindId') {
+        const progId = state.p1Context && state.p1Context.active_term && state.p1Context.active_term.program_id;
+        const cleanId = normId(state.p1BindDraft);
+        if (!cleanId || cleanId.length < 4) {
+          state.p1BindError = 'أدخل رقم جامعي صحيح (4 إلى 15 خانة).';
+          triggerRender();
+          return;
+        }
+        state.p1BindBusy = true;
+        state.p1BindError = '';
+        triggerRender();
+        try {
+          const res = await p1Call('bindId', { programId: progId, universityId: cleanId });
+          if (res && res.ok) {
+            state.p1BindDraft = '';
+            notifyToast('تم ربط رقمك الجامعي بنجاح ✓');
+            await refreshFromServer(triggerRender, { manual: false });
+          } else if (res && res.code === 'ID_ALREADY_BOUND') {
+            state.p1BindError = 'هذا الرقم الجامعي مرتبط بحساب آخر بالفعل — تواصل مع الأدمن لحل التعارض.';
+          } else {
+            state.p1BindError = (res && res.error) || 'تعذر ربط الرقم الجامعي.';
+          }
+        } catch {
+          state.p1BindError = 'تعذر الاتصال بـ Supabase.';
+        } finally {
+          state.p1BindBusy = false;
+          triggerRender();
+        }
+      } else if (act === 'p1ToggleAnon') {
+        if (!state.p1Context || !state.p1Context.viewer || !state.p1Context.viewer.student_identity_id) {
+          notifyToast('اربط رقمك الجامعي أولاً لتفعيل الوضع المجهول.');
+          return;
+        }
+        const nextAnon = !Boolean(state.p1Context.viewer.is_anonymous);
+        state.anonBusy = true;
+        triggerRender();
+        try {
+          const res = await p1Call('setAnonymity', { isAnonymous: nextAnon });
+          if (res && res.ok) {
+            state.p1Context.viewer.is_anonymous = Boolean(res.is_anonymous);
+            notifyToast(res.is_anonymous ? 'تم تفعيل الوضع المجهول على السيرفر ✓' : 'تم إلغاء الوضع المجهول ✓');
+            await p1LoadActiveScope(triggerRender);
+          } else {
+            notifyToast((res && res.error) || 'تعذر تحديث الوضع المجهول.');
+          }
+        } catch {
+          notifyToast('تعذر الاتصال بـ Supabase.');
+        } finally {
+          state.anonBusy = false;
           triggerRender();
         }
       } else if (act === 'setTier') {
@@ -1089,6 +1663,10 @@
       if (!t || !t.dataset) return;
       if (t.dataset.lbLookupInput === '1') {
         state.lookupDraft = t.value;
+        return;
+      }
+      if (t.dataset.lbP1BindInput === '1') {
+        state.p1BindDraft = t.value;
         return;
       }
       if (t.dataset.lbSearch !== '1') return;

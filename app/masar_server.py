@@ -5852,6 +5852,101 @@ if (!cfg.apiKey || !cfg.projectId) {{
             )
             return
 
+        # --- Phase 1 Supabase-Native Endpoints ---
+        if p == "/api/phase1/context":
+            with DB_LOCK:
+                snap = {"settings": dict(DB.get("settings") or {})}
+            res = supabase_sync.phase1_get_context(snap)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/phase1/leaderboard/course":
+            qs = parse_qs(parsed.query)
+            offering_id = str(qs.get("offeringId", [""])[0] or "").strip()
+            view_scope = str(qs.get("viewScope", [""])[0] or "").strip() or None
+            sec_filter = str(qs.get("sectionFilter", [""])[0] or "").strip() or None
+            with DB_LOCK:
+                snap = {"settings": dict(DB.get("settings") or {})}
+            res = supabase_sync.phase1_get_course_leaderboard(snap, offering_id, view_scope, sec_filter)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/phase1/leaderboard/overall":
+            qs = parse_qs(parsed.query)
+            term_id = str(qs.get("termId", [""])[0] or "").strip()
+            view_scope = str(qs.get("viewScope", [""])[0] or "").strip() or None
+            sec_filter = str(qs.get("sectionFilter", [""])[0] or "").strip() or None
+            with DB_LOCK:
+                snap = {"settings": dict(DB.get("settings") or {})}
+            res = supabase_sync.phase1_get_overall_leaderboard(snap, term_id, view_scope, sec_filter)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/phase1/admin/users":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "متاح للأدمن فقط."}, 403)
+                return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            res = supabase_sync.phase1_list_users_and_identities(db_snap)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/phase1/admin/audit-logs":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "متاح للأدمن فقط."}, 403)
+                return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            qs = parse_qs(parsed.query)
+            act_f = str(qs.get("action", [""])[0] or "").strip()
+            tbl_f = str(qs.get("table", [""])[0] or "").strip()
+            res = supabase_sync.phase1_list_audit_logs(db_snap, act_f, tbl_f)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/phase1/admin/batches":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "متاح للأدمن فقط."}, 403)
+                return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            qs = parse_qs(parsed.query)
+            off_id = str(qs.get("offeringId", [""])[0] or "").strip()
+            res = supabase_sync.phase1_list_grade_batches(db_snap, off_id)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/phase1/admin/backup":
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "متاح للأدمن فقط."}, 403)
+                return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+            res = supabase_sync.phase1_export_backup_json(db_snap)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
         if p == "/api/cloud/supabase/status":
             with DB_LOCK:
                 s = DB.get("settings") or {}
@@ -9884,6 +9979,98 @@ if (!cfg.apiKey || !cfg.projectId) {{
                 "viewerTokenMap": viewer_tok_map,
                 "payload": payload,
             })
+            return
+
+        # --- Phase 1 Supabase-Native Write Endpoints ---
+        if p == "/api/phase1/bind":
+            prog_id = str(body.get("programId") or body.get("program_id") or "").strip()
+            univ_id = str(body.get("universityId") or body.get("university_id") or "").strip()
+            with DB_LOCK:
+                snap = {"settings": dict(DB.get("settings") or {})}
+            res = supabase_sync.phase1_bind_student_id(snap, prog_id, univ_id)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p == "/api/phase1/anonymity":
+            is_anon = bool(body.get("isAnonymous") if "isAnonymous" in body else body.get("is_anonymous"))
+            with DB_LOCK:
+                snap = {"settings": dict(DB.get("settings") or {})}
+            res = supabase_sync.phase1_set_anonymity(snap, is_anon)
+            self._send_json(res, 200 if res.get("ok") else 400)
+            return
+
+        if p.startswith("/api/phase1/admin/"):
+            if is_friend_distribution():
+                self._send_json({"ok": False, "error": "متاح للأدمن فقط."}, 403)
+                return
+            client_ip = str(self.client_address[0] if self.client_address else "local")
+            with DB_LOCK:
+                db_snap = {"settings": dict(DB.get("settings") or {})}
+            ok_adm, st_code, err_body = _check_admin_auth(self.headers, db_snap, client_ip)
+            if not ok_adm:
+                self._send_json(err_body, st_code)
+                return
+
+            if p == "/api/phase1/admin/course-config":
+                off_id = str(body.get("course_offering_id") or body.get("offeringId") or "").strip()
+                res = supabase_sync.phase1_update_course_config(db_snap, off_id, body)
+                canon = re.sub(r"[^a-z0-9_-]+", "-", str(body.get("canonical_id") or "").lower()).strip("-")[:80]
+                if res.get("ok") and canon:
+                    try:
+                        cw_m = float(body.get("official_coursework_max"))
+                        fn_m = float(body.get("official_final_max"))
+                        with DB_LOCK:
+                            cur = _sanitize_course_grade_configs(DB["settings"].get("courseGradeConfigs"))
+                            cur[canon] = {"officialCourseworkMax": cw_m, "officialFinalMax": fn_m}
+                            DB["settings"]["courseGradeConfigs"] = cur
+                            DB["settings"]["updatedAt"] = iso_now()
+                            save_db(DB, trigger_cloud=False)
+                    except (TypeError, ValueError):
+                        pass
+                self._send_json(res, 200 if res.get("ok") else 400)
+                return
+
+            if p == "/api/phase1/admin/app-settings":
+                sid = str(body.get("id") or "").strip()
+                cid = str(body.get("cohort_id") or "").strip()
+                res = supabase_sync.phase1_update_app_settings(db_snap, sid, cid, body)
+                self._send_json(res, 200 if res.get("ok") else 400)
+                return
+
+            if p == "/api/phase1/admin/unbind":
+                si_id = str(body.get("student_identity_id") or body.get("studentIdentityId") or "").strip()
+                reason = str(body.get("reason") or "").strip()
+                res = supabase_sync.phase1_unbind_student_identity(db_snap, si_id, reason)
+                self._send_json(res, 200 if res.get("ok") else 400)
+                return
+
+            if p == "/api/phase1/admin/inspect":
+                si_id = str(body.get("target_identity_id") or body.get("studentIdentityId") or "").strip()
+                term_id = str(body.get("term_id") or body.get("termId") or "").strip()
+                res = supabase_sync.phase1_inspect_student(db_snap, si_id, term_id)
+                self._send_json(res, 200 if res.get("ok") else 400)
+                return
+
+            if p == "/api/phase1/admin/stage-batch":
+                off_id = str(body.get("course_offering_id") or body.get("offeringId") or "").strip()
+                rows = body.get("rows") if isinstance(body.get("rows"), list) else []
+                res = supabase_sync.phase1_stage_grade_batch(db_snap, off_id, rows)
+                self._send_json(res, 200 if res.get("ok") else 400)
+                return
+
+            if p == "/api/phase1/admin/publish-batch":
+                bid = str(body.get("batch_id") or body.get("batchId") or "").strip()
+                res = supabase_sync.phase1_publish_grade_batch(db_snap, bid)
+                self._send_json(res, 200 if res.get("ok") else 400)
+                return
+
+            if p == "/api/phase1/admin/rollback-batch":
+                bid = str(body.get("batch_id") or body.get("batchId") or "").strip()
+                res = supabase_sync.phase1_rollback_grade_batch(db_snap, bid)
+                self._send_json(res, 200 if res.get("ok") else 400)
+                return
+
+            self._send_json({"ok": False, "error": "Unknown Phase 1 admin endpoint"}, 404)
             return
 
         # --- Supabase Cloud Provider & Migration Endpoints ---

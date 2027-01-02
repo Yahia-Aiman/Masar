@@ -837,3 +837,95 @@ html.light .lb-graphs-toggle {
   border-color: rgba(15, 23, 42, 0.12);
   color: #334155;
 }
+
+/* Phase 1 — Instant 1:1 ID Binding, Mode Chips & Bound+True Rank Badges */
+.lb-bind-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 13px 14px;
+  border-radius: 13px;
+  background: rgba(91, 99, 211, 0.12);
+  border: 1px solid rgba(123, 131, 235, 0.45);
+  min-width: 0;
+}
+
+.lb-bind-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lb-bind-head strong {
+  font-size: 0.88rem;
+  color: var(--text, #f5f7ff);
+}
+
+.lb-bind-head small {
+  font-size: 0.75rem;
+  color: var(--sub, #cbd5e1);
+}
+
+.lb-bind-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.lb-bind-err {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  border-radius: 9px;
+  padding: 7px 10px;
+}
+
+.lb-mode-chip,
+.lb-bound-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  border: 1px solid rgba(123, 131, 235, 0.35);
+  background: rgba(91, 99, 211, 0.16);
+  color: #c7d2fe;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.lb-bound-chip {
+  margin-top: 3px;
+  border-color: rgba(16, 185, 129, 0.38);
+  background: rgba(16, 185, 129, 0.14);
+  color: #a7f3d0;
+}
+
+@media (max-width: 420px) {
+  .lb-row-main,
+  .lb-pinned-main,
+  .lb-course-head,
+  .lb-mode-row,
+  .lb-toolbar,
+  .lb-toggles-row {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .lb-row-ident,
+  .lb-row-metrics,
+  .lb-row-side,
+  .lb-bd-card {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .lb-stats-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

@@ -712,6 +712,9 @@
     } else if (state.page === 'grades') {
       if (state.subTabs.grades === 'users' && !state.usersData) await loadUsersPresence();
       else if (state.subTabs.grades === 'sheets') await loadAdminGradeSheets();
+      else if (state.subTabs.grades === 'control' && global.MasarPhase1Admin?.loadAll) {
+        await global.MasarPhase1Admin.loadAll({ onRender: render, onToast: showToast });
+      }
     } else if (state.page === 'system') {
       if (state.subTabs.system === 'health' && !state.health) await loadHealth();
       else if (state.subTabs.system === 'log') await loadActivityLogs();
@@ -1859,6 +1862,7 @@
     html += '<div class="mas-subtabs" role="tablist">' +
       [
         ['sheets', 'كشوف الدرجات', totalSheetsCount],
+        ['control', 'مركز التحكم (Supabase)', null],
         ['claims', 'فك ربط الرقم الجامعي', null],
         ['users', 'المستخدمون والتشخيص', totalUsers || null],
       ].map(([id, lbl, cnt]) => (
@@ -2026,6 +2030,10 @@
         '<button type="button" class="' + (state.requireClaimCode ? 'outline' : 'primary') + '" data-mas="toggleClaimPolicy">' + (state.requireClaimCode ? 'إيقاف اشتراط كود التفعيل' : 'تفعيل اشتراط كود التفعيل') + '</button>' +
         '<button type="button" class="outline" data-mas="downloadClaimCodesCsv">تصدير الأكواد (CSV للتوزيع الخاص)</button>' +
         '</div></section>';
+    } else if (sub === 'control') {
+      html += global.MasarPhase1Admin
+        ? global.MasarPhase1Admin.render({ onRender: render, onToast: showToast })
+        : '<div class="mas-card-panel"><small class="muted">وحدة مركز التحكم غير محمّلة.</small></div>';
     } else {
       html += renderUsersSubTab();
     }

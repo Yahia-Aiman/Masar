@@ -2,11 +2,31 @@
 
 import * as sbAdapter from './masar-supabase-adapter.js';
 const IS_SUPABASE_MODE = Boolean(sbAdapter.getSupabaseConfig());
+if (IS_SUPABASE_MODE && typeof window !== 'undefined') {
+  window.MasarSupabasePhase1 = {
+    getContext: () => sbAdapter.getPhase1Context(),
+    bindMyStudentId: (progId, univId) => sbAdapter.bindMyStudentId(progId, univId),
+    setMyAnonymity: (isAnon) => sbAdapter.setMyAnonymity(isAnon),
+    getCourseLeaderboard: (offId, viewScope, secFilter) => sbAdapter.getCourseLeaderboard(offId, viewScope, secFilter),
+    getOverallLeaderboard: (termId, viewScope, secFilter) => sbAdapter.getOverallLeaderboard(termId, viewScope, secFilter),
+    adminUpdateCourseGradeConfig: (offId, cfg) => sbAdapter.adminUpdateCourseGradeConfig(offId, cfg),
+    adminUpdateAppSettings: (id, cohortId, updates) => sbAdapter.adminUpdateAppSettings(id, cohortId, updates),
+    adminFetchUsersAndIdentities: () => sbAdapter.adminFetchUsersAndIdentities(),
+    adminUnbindStudentIdentity: (siId, reason) => sbAdapter.adminUnbindStudentIdentity(siId, reason),
+    adminInspectStudent: (siId, termId) => sbAdapter.adminInspectStudent(siId, termId),
+    adminFetchAuditLogs: (act, tbl) => sbAdapter.adminFetchAuditLogs(act, tbl),
+    adminExportBackupJson: () => sbAdapter.adminExportBackupJson(),
+    adminFetchGradeBatches: (offId) => sbAdapter.adminFetchGradeBatches(offId),
+    adminStageGradeBatch: (offId, rows) => sbAdapter.adminStageGradeBatch(offId, rows),
+    adminPublishGradeBatch: (batchId) => sbAdapter.adminPublishGradeBatch(batchId),
+    adminRollbackGradeBatch: (batchId) => sbAdapter.adminRollbackGradeBatch(batchId),
+  };
+}
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2027.01.02.45';
+const APP_BUILD = '2027.01.02.46';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -1165,6 +1185,13 @@ async function claimAndPullStudentGradesFromCloud(universityId, fullName, { forc
     const rpcRes = await sbAdapter.claimAndFetchStudentGrades(sidSb, claimCode);
     if (!rpcRes || !rpcRes.ok) {
       return { ok: false, error: (rpcRes && rpcRes.error) || 'تعذر جلب الدرجات.' };
+    }
+    if (allowClaim && !window.MASAR_IS_MOBILE_ADMIN) {
+      try {
+        const p1Ctx = await sbAdapter.getPhase1Context();
+        const progId = p1Ctx && p1Ctx.ok && p1Ctx.active_term && p1Ctx.active_term.program_id;
+        if (progId) await sbAdapter.bindMyStudentId(progId, String(rpcRes.universityId || sidSb));
+      } catch {}
     }
     const cleanNameSb = sanitizeStudentDisplayName(fullName || dbState.settings?.studentProfile?.fullName || '', 80);
     dbState.settings = {
@@ -3511,6 +3538,7 @@ function specialListView(kind) {
       '<button type="button" data-act="gradesSubTab" data-v="official" class="tab ' + (gradesSubTab === 'official' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'official') + '">درجاتي الرسمية</button>' +
       '<button type="button" data-act="gradesSubTab" data-v="leaderboard" class="tab ' + (gradesSubTab === 'leaderboard' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'leaderboard') + '">الليدربورد</button>' +
       '<button type="button" data-act="gradesSubTab" data-v="tracker" class="tab ' + (gradesSubTab === 'tracker' ? 'active' : '') + '" aria-pressed="' + (gradesSubTab === 'tracker') + '">حاسبة الفاينال والمنشورات</button>' +
+      (window.MASAR_IS_MOBILE_ADMIN && window.MasarPhase1Admin ? '<button type="button" data-act="openPhase1Admin" class="tab">مركز التحكم</button>' : '') +
       '</div></div>';
     if (gradesSubTab === 'leaderboard' && window.MasarLeaderboardHub) {
       return topBanners() + subTabsHtml + window.MasarLeaderboardHub.renderHub({
@@ -4231,6 +4259,15 @@ async function action(a, v) {
       if (gradesSubTab === 'official' && window.MasarPersonalGrades) void window.MasarPersonalGrades.refreshFromServer(() => render());
       else if (gradesSubTab === 'leaderboard' && window.MasarLeaderboardHub) void window.MasarLeaderboardHub.refreshFromServer(() => render());
       break;
+    case 'openPhase1Admin': {
+      if (!window.MASAR_IS_MOBILE_ADMIN || !window.MasarPhase1Admin) break;
+      const rerenderAdminModal = () => {
+        show('مركز التحكم — Supabase', window.MasarPhase1Admin.render({ onRender: rerenderAdminModal, onToast: (m) => toast(m) }));
+      };
+      rerenderAdminModal();
+      void window.MasarPhase1Admin.loadAll({ onRender: rerenderAdminModal, onToast: (m) => toast(m) });
+      break;
+    }
     case 'matKind': matKindFilter = v || 'all'; render(); break;
     case 'matSource':
       matSourceFilter = v || 'all';

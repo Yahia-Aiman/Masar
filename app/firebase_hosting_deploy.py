@@ -80,6 +80,8 @@ ALLOWED_DEPLOY_FILES = {
     "masar-personal-grades.css",
     "masar-leaderboard-hub.js",
     "masar-leaderboard-hub.css",
+    "masar-phase1-admin.js",
+    "masar-phase1-admin.css",
     "masar-timeline-planner.js",
     "masar-timeline-planner.css",
     "ar.ttf",

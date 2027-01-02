@@ -211,3 +211,203 @@ export async function downloadUserFile(uid, fileId) {
     mimeType: meta?.mime_type || blob.type || 'application/octet-stream',
   };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 1 — Supabase-Native RPCs & Admin Control Center Helpers
+// ---------------------------------------------------------------------------
+
+export async function getPhase1Context() {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('get_my_phase1_context');
+  if (error) return { ok: false, error: error.message || 'تعذر جلب سياق Phase 1.' };
+  return data || { ok: false, error: 'استجابة فارغة من السحابة.' };
+}
+
+export async function bindMyStudentId(programId, universityId) {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('bind_my_student_id', {
+    p_program_id: String(programId || ''),
+    p_university_id: String(universityId || '').trim(),
+  });
+  if (error) return { ok: false, error: error.message || 'تعذر ربط الرقم الجامعي.' };
+  return data || { ok: false, error: 'استجابة فارغة.' };
+}
+
+export async function setMyAnonymity(isAnonymous) {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('set_my_anonymity', {
+    p_is_anonymous: Boolean(isAnonymous),
+  });
+  if (error) return { ok: false, error: error.message || 'تعذر تحديث الوضع المجهول.' };
+  return data || { ok: false, error: 'استجابة فارغة.' };
+}
+
+export async function getCourseLeaderboard(offeringId, viewScope = null, sectionFilter = null) {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('get_course_leaderboard', {
+    p_offering_id: String(offeringId || ''),
+    p_view_scope: viewScope || null,
+    p_section_filter: sectionFilter || null,
+  });
+  if (error) return { ok: false, error: error.message || 'تعذر جلب ليدربورد المادة.' };
+  return data || { ok: false, error: 'استجابة فارغة.' };
+}
+
+export async function getOverallLeaderboard(termId, viewScope = null, sectionFilter = null) {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('get_overall_leaderboard', {
+    p_term_id: String(termId || ''),
+    p_view_scope: viewScope || null,
+    p_section_filter: sectionFilter || null,
+  });
+  if (error) return { ok: false, error: error.message || 'تعذر جلب الليدربورد العام.' };
+  return data || { ok: false, error: 'استجابة فارغة.' };
+}
+
+export async function adminUpdateCourseGradeConfig(offeringId, config) {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data: userRes } = await sb.auth.getUser();
+  const payload = {
+    course_offering_id: String(offeringId || ''),
+    official_coursework_max: Number(config?.official_coursework_max),
+    official_final_max: Number(config?.official_final_max),
+    bonus_input_mode: config?.bonus_input_mode === 'separate' ? 'separate' : 'merged',
+    course_rank_metric: config?.course_rank_metric === 'effective' ? 'effective' : 'raw',
+    leaderboard_mode_override: config?.leaderboard_mode_override || null,
+    is_default_fallback: Boolean(config?.is_default_fallback),
+    coursework_components_json: Array.isArray(config?.coursework_components_json) ? config.coursework_components_json : [],
+    updated_by: userRes?.user?.id || null,
+    updated_at: new Date().toISOString(),
+  };
+  const { data, error } = await sb
+    .from('course_grade_configs')
+    .upsert(payload, { onConflict: 'course_offering_id' })
+    .select('*')
+    .single();
+  if (error) return { ok: false, error: error.message || 'تعذر حفظ إعدادات المادة.' };
+  return { ok: true, config: data };
+}
+
+export async function adminUpdateAppSettings(settingsId, cohortId, updates) {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data: userRes } = await sb.auth.getUser();
+  const mode = String(updates?.default_leaderboard_mode || 'rank_only');
+  const minRaw = updates?.min_courses_for_official_rank;
+  const minCourses = (minRaw === null || minRaw === undefined || minRaw === '') ? null : Math.max(1, parseInt(minRaw, 10) || 1);
+  const body = {
+    default_leaderboard_mode: mode,
+    min_courses_for_official_rank: minCourses,
+    updated_by: userRes?.user?.id || null,
+    updated_at: new Date().toISOString(),
+  };
+  let q;
+  if (settingsId) {
+    q = sb.from('app_settings').update(body).eq('id', settingsId).select('*').single();
+  } else {
+    q = sb.from('app_settings').insert({ ...body, cohort_id: cohortId || null }).select('*').single();
+  }
+  const { data, error } = await q;
+  if (error) return { ok: false, error: error.message || 'تعذر حفظ سياسة الليدربورد.' };
+  return { ok: true, app_settings: data };
+}
+
+export async function adminFetchUsersAndIdentities() {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const [profRes, idRes] = await Promise.all([
+    sb.from('user_profiles').select('user_id,email,display_name,cohort_id,section_group,last_seen_at,created_at').order('last_seen_at', { ascending: false }).limit(200),
+    sb.from('student_identities').select('id,university_id,full_name,section_group,cohort_id,bound_user_id,bound_at,is_anonymous').order('university_id', { ascending: true }).limit(1200),
+  ]);
+  if (profRes.error) return { ok: false, error: profRes.error.message || 'تعذر جلب المستخدمين.' };
+  if (idRes.error) return { ok: false, error: idRes.error.message || 'تعذر جلب الهويات.' };
+  return { ok: true, profiles: profRes.data || [], identities: idRes.data || [] };
+}
+
+export async function adminUnbindStudentIdentity(studentIdentityId, reason = '') {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('admin_unbind_student_identity', {
+    p_student_identity_id: String(studentIdentityId || ''),
+    p_reason: String(reason || ''),
+  });
+  if (error) return { ok: false, error: error.message || 'تعذر فك الربط.' };
+  return data || { ok: false, error: 'استجابة فارغة.' };
+}
+
+export async function adminInspectStudent(targetIdentityId, termId) {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('admin_inspect_student', {
+    p_target_identity_id: String(targetIdentityId || ''),
+    p_term_id: String(termId || ''),
+  });
+  if (error) return { ok: false, error: error.message || 'تعذر معاينة الطالب.' };
+  return data || { ok: false, error: 'استجابة فارغة.' };
+}
+
+export async function adminFetchAuditLogs(actionFilter = '', tableFilter = '') {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  let q = sb.from('audit_logs').select('id,actor_user_id,action,target_table,target_id,before_json,after_json,created_at').order('created_at', { ascending: false }).limit(100);
+  if (actionFilter) q = q.eq('action', String(actionFilter).trim());
+  if (tableFilter) q = q.eq('target_table', String(tableFilter).trim());
+  const { data, error } = await q;
+  if (error) return { ok: false, error: error.message || 'تعذر جلب سجل التدقيق.' };
+  return { ok: true, logs: data || [] };
+}
+
+export async function adminExportBackupJson() {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('admin_export_backup_json');
+  if (error) return { ok: false, error: error.message || 'تعذر تصدير النسخة الاحتياطية.' };
+  return { ok: true, snapshot: data };
+}
+
+export async function adminFetchGradeBatches(offeringId = '') {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  let q = sb.from('grade_upload_batches').select('id,course_offering_id,status,uploaded_by,published_by,published_at,anomalies_json,created_at').order('created_at', { ascending: false }).limit(40);
+  if (offeringId) q = q.eq('course_offering_id', String(offeringId));
+  const { data, error } = await q;
+  if (error) return { ok: false, error: error.message || 'تعذر جلب دفعات الرفع.' };
+  return { ok: true, batches: data || [] };
+}
+
+export async function adminStageGradeBatch(offeringId, rows) {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('admin_stage_grade_batch', {
+    p_offering_id: String(offeringId || ''),
+    p_rows: Array.isArray(rows) ? rows : [],
+  });
+  if (error) return { ok: false, error: error.message || 'تعذر تجهيز المسودة.' };
+  return data || { ok: false, error: 'استجابة فارغة.' };
+}
+
+export async function adminPublishGradeBatch(batchId) {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('admin_publish_grade_batch', {
+    p_batch_id: String(batchId || ''),
+  });
+  if (error) return { ok: false, error: error.message || 'تعذر نشر الدفعة.' };
+  return data || { ok: false, error: 'استجابة فارغة.' };
+}
+
+export async function adminRollbackGradeBatch(batchId) {
+  const sb = await getSupabaseClient();
+  if (!sb) return { ok: false, error: 'غير متصل بـ Supabase.' };
+  const { data, error } = await sb.rpc('admin_rollback_grade_batch', {
+    p_batch_id: String(batchId || ''),
+  });
+  if (error) return { ok: false, error: error.message || 'تعذر التراجع عن الدفعة.' };
+  return data || { ok: false, error: 'استجابة فارغة.' };
+}

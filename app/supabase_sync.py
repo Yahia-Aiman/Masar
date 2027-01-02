@@ -241,6 +241,22 @@ def _rest_upsert(url: str, api_key: str, access_token: str, table: str, rows, on
     )
 
 
+def _rest_patch(url: str, api_key: str, access_token: str, table: str, query: str, body_obj: dict):
+    qs = f"?{query}" if query else ""
+    return _http_json(
+        f"{url}/rest/v1/{table}{qs}",
+        method="PATCH",
+        headers=_base_headers(
+            api_key,
+            access_token,
+            extra={"Prefer": "return=representation"},
+        ),
+        body_obj=body_obj,
+        timeout=25,
+        allow_empty=True,
+    )
+
+
 def _rpc(url: str, api_key: str, access_token: str, fn_name: str, payload: dict = None):
     return _http_json(
         f"{url}/rest/v1/rpc/{urllib.parse.quote(fn_name, safe='')}",
@@ -923,3 +939,216 @@ def pull_private_cloud_manifest(db: dict) -> dict:
         return res if err == "" else {"ok": False, "error": err, "manifest": None}
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:240], "manifest": None}
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 — Supabase-Native RPC & Admin Control Center Proxy Helpers
+# ---------------------------------------------------------------------------
+
+def _call_phase1_rpc(db: dict, fn_name: str, payload: dict = None) -> dict:
+    try:
+        def _run(u, k, _uid, tok):
+            out = _rpc(u, k, tok, fn_name, payload or {})
+            return out if isinstance(out, dict) else {"ok": True, "data": out}
+
+        res, err = _with_token(db, "", _run)
+        if err:
+            return {"ok": False, "error": err}
+        return res if isinstance(res, dict) else {"ok": False, "error": "Empty RPC response"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:240]}
+
+
+def phase1_get_context(db: dict) -> dict:
+    return _call_phase1_rpc(db, "get_my_phase1_context", {})
+
+
+def phase1_bind_student_id(db: dict, program_id: str, university_id: str) -> dict:
+    return _call_phase1_rpc(
+        db,
+        "bind_my_student_id",
+        {"p_program_id": str(program_id or ""), "p_university_id": str(university_id or "").strip()},
+    )
+
+
+def phase1_set_anonymity(db: dict, is_anonymous: bool) -> dict:
+    return _call_phase1_rpc(db, "set_my_anonymity", {"p_is_anonymous": bool(is_anonymous)})
+
+
+def phase1_get_course_leaderboard(db: dict, offering_id: str, view_scope: str = None, section_filter: str = None) -> dict:
+    return _call_phase1_rpc(
+        db,
+        "get_course_leaderboard",
+        {
+            "p_offering_id": str(offering_id or ""),
+            "p_view_scope": view_scope or None,
+            "p_section_filter": section_filter or None,
+        },
+    )
+
+
+def phase1_get_overall_leaderboard(db: dict, term_id: str, view_scope: str = None, section_filter: str = None) -> dict:
+    return _call_phase1_rpc(
+        db,
+        "get_overall_leaderboard",
+        {
+            "p_term_id": str(term_id or ""),
+            "p_view_scope": view_scope or None,
+            "p_section_filter": section_filter or None,
+        },
+    )
+
+
+def phase1_update_course_config(db: dict, offering_id: str, config: dict) -> dict:
+    try:
+        def _run(u, k, my_uid, tok):
+            body = {
+                "course_offering_id": str(offering_id or ""),
+                "official_coursework_max": float(config.get("official_coursework_max")),
+                "official_final_max": float(config.get("official_final_max")),
+                "bonus_input_mode": "separate" if config.get("bonus_input_mode") == "separate" else "merged",
+                "course_rank_metric": "effective" if config.get("course_rank_metric") == "effective" else "raw",
+                "leaderboard_mode_override": config.get("leaderboard_mode_override") or None,
+                "is_default_fallback": bool(config.get("is_default_fallback", False)),
+                "coursework_components_json": config.get("coursework_components_json") if isinstance(config.get("coursework_components_json"), list) else [],
+                "updated_by": my_uid or None,
+                "updated_at": utc_now_iso(),
+            }
+            _rest_upsert(u, k, tok, "course_grade_configs", [body], on_conflict="course_offering_id")
+            return {"ok": True, "config": body}
+
+        res, err = _with_token(db, "", _run)
+        return res if err == "" else {"ok": False, "error": err}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:240]}
+
+
+def phase1_update_app_settings(db: dict, settings_id: str, cohort_id: str, updates: dict) -> dict:
+    try:
+        def _run(u, k, my_uid, tok):
+            mode = str(updates.get("default_leaderboard_mode") or "rank_only")
+            if mode not in ("rank_only", "bound_only", "all_graded", "both_student_toggle"):
+                return {"ok": False, "error": "Invalid leaderboard mode"}
+            raw_min = updates.get("min_courses_for_official_rank")
+            min_courses = None if raw_min in (None, "", "null") else max(1, int(raw_min))
+            body = {
+                "default_leaderboard_mode": mode,
+                "min_courses_for_official_rank": min_courses,
+                "updated_by": my_uid or None,
+                "updated_at": utc_now_iso(),
+            }
+            if settings_id:
+                rows = _rest_patch(u, k, tok, "app_settings", f"id=eq.{urllib.parse.quote(settings_id)}", body)
+                return {"ok": True, "app_settings": rows[0] if isinstance(rows, list) and rows else body}
+            ins = dict(body)
+            ins["cohort_id"] = cohort_id or None
+            _rest_upsert(u, k, tok, "app_settings", [ins])
+            return {"ok": True, "app_settings": ins}
+
+        res, err = _with_token(db, "", _run)
+        return res if err == "" else {"ok": False, "error": err}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:240]}
+
+
+def phase1_list_users_and_identities(db: dict) -> dict:
+    try:
+        def _run(u, k, _uid, tok):
+            profiles = _rest_select(
+                u, k, tok, "user_profiles",
+                "select=user_id,email,display_name,cohort_id,section_group,last_seen_at,created_at&order=last_seen_at.desc&limit=200",
+            )
+            identities = _rest_select(
+                u, k, tok, "student_identities",
+                "select=id,university_id,full_name,section_group,cohort_id,bound_user_id,bound_at,is_anonymous&order=university_id.asc&limit=1200",
+            )
+            return {"ok": True, "profiles": profiles, "identities": identities}
+
+        res, err = _with_token(db, "", _run)
+        return res if err == "" else {"ok": False, "error": err}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:240]}
+
+
+def phase1_unbind_student_identity(db: dict, student_identity_id: str, reason: str = "") -> dict:
+    return _call_phase1_rpc(
+        db,
+        "admin_unbind_student_identity",
+        {"p_student_identity_id": str(student_identity_id or ""), "p_reason": str(reason or "")[:500]},
+    )
+
+
+def phase1_inspect_student(db: dict, target_identity_id: str, term_id: str) -> dict:
+    return _call_phase1_rpc(
+        db,
+        "admin_inspect_student",
+        {"p_target_identity_id": str(target_identity_id or ""), "p_term_id": str(term_id or "")},
+    )
+
+
+def phase1_list_audit_logs(db: dict, action_filter: str = "", table_filter: str = "") -> dict:
+    try:
+        def _run(u, k, _uid, tok):
+            parts = [
+                "select=id,actor_user_id,action,target_table,target_id,before_json,after_json,created_at",
+                "order=created_at.desc",
+                "limit=100",
+            ]
+            if action_filter:
+                parts.append(f"action=eq.{urllib.parse.quote(action_filter.strip())}")
+            if table_filter:
+                parts.append(f"target_table=eq.{urllib.parse.quote(table_filter.strip())}")
+            logs = _rest_select(u, k, tok, "audit_logs", "&".join(parts))
+            return {"ok": True, "logs": logs}
+
+        res, err = _with_token(db, "", _run)
+        return res if err == "" else {"ok": False, "error": err}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:240]}
+
+
+def phase1_export_backup_json(db: dict) -> dict:
+    try:
+        def _run(u, k, _uid, tok):
+            snap = _rpc(u, k, tok, "admin_export_backup_json", {})
+            return {"ok": True, "snapshot": snap}
+
+        res, err = _with_token(db, "", _run)
+        return res if err == "" else {"ok": False, "error": err}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:240]}
+
+
+def phase1_list_grade_batches(db: dict, offering_id: str = "") -> dict:
+    try:
+        def _run(u, k, _uid, tok):
+            parts = [
+                "select=id,course_offering_id,status,uploaded_by,published_by,published_at,anomalies_json,created_at",
+                "order=created_at.desc",
+                "limit=40",
+            ]
+            if offering_id:
+                parts.append(f"course_offering_id=eq.{urllib.parse.quote(offering_id.strip())}")
+            batches = _rest_select(u, k, tok, "grade_upload_batches", "&".join(parts))
+            return {"ok": True, "batches": batches}
+
+        res, err = _with_token(db, "", _run)
+        return res if err == "" else {"ok": False, "error": err}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:240]}
+
+
+def phase1_stage_grade_batch(db: dict, offering_id: str, rows: list) -> dict:
+    return _call_phase1_rpc(
+        db,
+        "admin_stage_grade_batch",
+        {"p_offering_id": str(offering_id or ""), "p_rows": rows if isinstance(rows, list) else []},
+    )
+
+
+def phase1_publish_grade_batch(db: dict, batch_id: str) -> dict:
+    return _call_phase1_rpc(db, "admin_publish_grade_batch", {"p_batch_id": str(batch_id or "")})
+
+
+def phase1_rollback_grade_batch(db: dict, batch_id: str) -> dict:
+    return _call_phase1_rpc(db, "admin_rollback_grade_batch", {"p_batch_id": str(batch_id or "")})
