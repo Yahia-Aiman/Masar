@@ -313,6 +313,66 @@ class TestGradingLeaderboardEngine(unittest.TestCase):
         self.assertEqual(pkg["s"]["2605132"][1], "محمد هشام محمد حسن سليم")
         self.assertEqual(pkg["s"]["2605999"][1], "سيف خالد محمد عبدالحليم سيف الدين")
 
+    def test_12_placeholder_status_names_never_leak_or_overwrite_arabic_names(self):
+        sheets = [
+            {
+                "id": "s_mid",
+                "courseName": "Intro to Data Science",
+                "assessmentName": "Mid",
+                "maxScore": 25,
+                "records": {
+                    "2605001": {"studentId": "2605001", "studentName": "Present", "score": 20},
+                    "2605002": {"studentId": "2605002", "studentName": "Absent", "score": 0},
+                    "2605003": {"studentId": "2605003", "studentName": "WRONG ID", "score": 15},
+                    "2605004": {"studentId": "2605004", "studentName": "Present", "score": 22},
+                },
+            },
+            {
+                "id": "s_quiz",
+                "courseName": "Intro to Data Science",
+                "assessmentName": "Quiz 1",
+                "maxScore": 10,
+                "records": {
+                    "2605001": {"studentId": "2605001", "studentName": "أحمد محمد علي", "score": 9},
+                    "2605002": {"studentId": "2605002", "studentName": "سارة خالد حسن", "score": 8},
+                    "2605003": {"studentId": "2605003", "studentName": "يوسف إبراهيم عمر", "score": 7},
+                },
+            },
+        ]
+        pkg = gle.build_compact_leaderboard_payload(sheets)
+        self.assertEqual(pkg["s"]["2605001"][1], "أحمد محمد علي")
+        self.assertEqual(pkg["s"]["2605002"][1], "سارة خالد حسن")
+        self.assertEqual(pkg["s"]["2605003"][1], "يوسف إبراهيم عمر")
+        self.assertEqual(pkg["s"]["2605004"][1], "ID 2605004")
+
+    def test_13_rounded_tie_bucket_preserves_exact_metric_monotonicity(self):
+        # 219.5 / 305 = 71.967213% (rounds to 71.97)
+        # 255.5 / 355 = 71.971831% (rounds to 71.97)
+        # Build two courses so student B has max 355 and student A has max 305
+        # Try multiple ID pairs to guarantee ordering holds regardless of FNV-1a hash order
+        for pair_idx in range(10):
+            id_a = f"9000{pair_idx}1"
+            id_b = f"9000{pair_idx}2"
+            c1_cfg = gle.resolve_course_grade_config("c1", "C1", user_overrides={"c1": {"officialCourseworkMax": 305, "officialFinalMax": 0}})
+            c2_cfg = gle.resolve_course_grade_config("c2", "C2", user_overrides={"c2": {"officialCourseworkMax": 50, "officialFinalMax": 0}})
+            c1 = gle.compute_course_leaderboard("c1", [
+                {"studentId": id_a, "studentName": "A", "rawScore": 219.5},
+                {"studentId": id_b, "studentName": "B", "rawScore": 219.5},
+            ], c1_cfg)
+            c2 = gle.compute_course_leaderboard("c2", [
+                {"studentId": id_b, "studentName": "B", "rawScore": 36.0},
+            ], c2_cfg)
+            ov = gle.compute_overall_leaderboard([c1, c2], official_min_courses=1)
+            off = ov["official"]
+            self.assertEqual(len(off), 2)
+            self.assertEqual(off[0]["rank"], 1)
+            self.assertEqual(off[1]["rank"], 1)
+            self.assertEqual(off[0]["overallPctDisplay"], 71.97)
+            self.assertEqual(off[1]["overallPctDisplay"], 71.97)
+            self.assertEqual(off[0]["studentKey"], id_b)
+            self.assertEqual(off[1]["studentKey"], id_a)
+            self.assertGreaterEqual(off[0]["overallPct"], off[1]["overallPct"])
+
 
 if __name__ == "__main__":
     unittest.main()

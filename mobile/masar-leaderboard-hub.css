@@ -10,6 +10,12 @@
   min-width: 0;
 }
 
+.lb-admin-privacy-btn.is-danger {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(248, 113, 113, 0.65);
+  color: #fecaca;
+}
+
 .lb-scopes {
   display: flex;
   align-items: center;

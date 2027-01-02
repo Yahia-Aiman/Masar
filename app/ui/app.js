@@ -2531,6 +2531,7 @@ function gradesView() {
   if (gradesSubTab === 'leaderboard' && window.MasarLeaderboardHub) {
     return subTabsHtml + window.MasarLeaderboardHub.renderHub({
       studentProfile: dbState.settings?.studentProfile,
+      personalData: window.MasarPersonalGrades?.state?.data || null,
     });
   }
   if (gradesSubTab === 'official' && pgMod) {

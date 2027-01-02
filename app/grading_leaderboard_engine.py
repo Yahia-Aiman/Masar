@@ -510,14 +510,15 @@ def _assign_competition_ranks_and_percentiles(entries: list, metric_getter, key_
     for e in entries:
         m = float(metric_getter(e))
         rm = round2(m)
+        em = round(m, 6)
         tb = _fnv1a_32(key_getter(e))
-        decorated.append((rm, tb, e))
-    decorated.sort(key=lambda x: (-x[0], x[1]))
+        decorated.append((rm, em, tb, e))
+    decorated.sort(key=lambda x: (-x[0], -x[1], x[2]))
 
     rounded_vals = [x[0] for x in decorated]
     prev_val = None
     rank = 0
-    for idx, (rm, tb, e) in enumerate(decorated):
+    for idx, (rm, _em, tb, e) in enumerate(decorated):
         if prev_val is None or rm != prev_val:
             rank = idx + 1
             prev_val = rm
@@ -528,7 +529,7 @@ def _assign_competition_ranks_and_percentiles(entries: list, metric_getter, key_
         e["_cohortSize"] = n
         e["_tieBreakerOrder"] = tb
         e["_strictlyBelow"] = strictly_below
-    return [x[2] for x in decorated]
+    return [x[3] for x in decorated]
 
 
 def compute_course_leaderboard(
@@ -608,7 +609,8 @@ def compute_course_leaderboard(
             if is_anon:
                 anon_count += 1
 
-        real_name = _clean_text(row.get("studentName") or row.get("displayName") or "")
+        raw_disp = _clean_text(row.get("studentName") or row.get("displayName") or "")
+        real_name = "" if _is_placeholder_student_name(raw_disp) else raw_disp
         records.append({
             "canonicalCourseId": canonical_course_id,
             "studentKey": skey,
@@ -1030,6 +1032,17 @@ def _score_arabic_direction(s: str) -> tuple:
     return rv, nm
 
 
+_PLACEHOLDER_STUDENT_NAMES = frozenset({
+    "present", "absent", "wrong id", "wrong_id", "wrongid",
+    "n/a", "na", "none", "null", "غائب", "حاضر", "-", "—",
+})
+
+
+def _is_placeholder_student_name(raw: str) -> bool:
+    s = re.sub(r"\s+", " ", _clean_text(raw)).strip().lower()
+    return (not s) or (s in _PLACEHOLDER_STUDENT_NAMES)
+
+
 def fix_reversed_arabic_name(raw: str, force_if_ambiguous: bool = False) -> str:
     """Reverses visual-order Arabic PDF names to logical order with PDF ligature cleanup."""
     s = _clean_text(raw)
@@ -1102,7 +1115,7 @@ def compute_leaderboard_from_masar_sheets(
                     continue
                 sid = rec.get("studentId") or raw_sid
                 raw_name = _clean_text(rec.get("studentName") or "")
-                if not raw_name:
+                if _is_placeholder_student_name(raw_name):
                     continue
                 skey, _, _ = normalize_student_key(sid, raw_name)
                 if not skey:
@@ -1141,10 +1154,12 @@ def compute_leaderboard_from_masar_sheets(
                     continue
                 sid = rec.get("studentId") or raw_sid
                 raw_name = _clean_text(rec.get("studentName") or "")
+                if _is_placeholder_student_name(raw_name):
+                    raw_name = ""
                 skey, _, _ = normalize_student_key(sid, raw_name)
                 if not skey:
                     continue
-                preferred = clean_name_by_skey.get(skey) or fix_reversed_arabic_name(raw_name, force_if_ambiguous=sh_rev)
+                preferred = clean_name_by_skey.get(skey) or (fix_reversed_arabic_name(raw_name, force_if_ambiguous=sh_rev) if raw_name else "")
                 bucket = students_map.setdefault(skey, {
                     "studentId": sid,
                     "studentName": preferred,
@@ -1382,3 +1397,107 @@ def build_compact_leaderboard_payload(
         "c": compact_courses,
         "overall": overall_pkg,
     }
+
+
+def build_student_overall_rank_summary(lb: dict, student_id: str) -> dict | None:
+    """
+    Extracts strictly the target student's own overall rank summary (ZERO peer data)
+    so students still see their own rank, percentile, and breakdown even when the admin
+    enables global peer-hiding (`leaderboardPeersHidden`).
+    """
+    sid = normalize_student_id(student_id)
+    if not sid or not isinstance(lb, dict):
+        return None
+    ov = lb.get("overall") or {}
+    found_entry = None
+    found_tier = ""
+    tier_total = 0
+    for tier_name in ("official", "provisional"):
+        pool = ov.get(tier_name) or []
+        for e in pool:
+            rid = normalize_student_id(e.get("_realId") or e.get("studentId") or e.get("studentKey") or "")
+            if rid == sid:
+                found_entry = e
+                found_tier = tier_name
+                tier_total = len(pool)
+                break
+        if found_entry is not None:
+            break
+    if found_entry is None:
+        return None
+    breakdown = [
+        {
+            "canonicalCourseId": b.get("canonicalCourseId"),
+            "displayName": b.get("displayName"),
+            "effectiveScore": b.get("effectiveScore"),
+            "effectiveMax": b.get("effectiveMax"),
+            "overflowBonus": b.get("overflowBonus"),
+            "courseRank": b.get("courseRank"),
+            "courseCohortSize": b.get("courseCohortSize"),
+            "finalScore": b.get("finalScore"),
+            "officialFinalScore": b.get("officialFinalScore"),
+            "officialFinalMax": b.get("officialFinalMax"),
+        }
+        for b in (found_entry.get("breakdown") or [])
+    ]
+    return {
+        "tier": found_tier,
+        "tierTotal": int(tier_total),
+        "rank": found_entry.get("rank"),
+        "percentile": found_entry.get("percentile"),
+        "overallPctDisplay": found_entry.get("overallPctDisplay"),
+        "overallEffectiveSum": found_entry.get("overallEffectiveSum"),
+        "overallEffectiveMaxSum": found_entry.get("overallEffectiveMaxSum"),
+        "gradedCourseCount": int(found_entry.get("gradedCourseCount") or 0),
+        "officialMinCourses": int(ov.get("officialMinCourses") or 1),
+        "maxCoursesInCohort": int(ov.get("maxCoursesInCohort") or 0),
+        "viewMode": str(ov.get("viewMode") or "coursework_only"),
+        "breakdown": breakdown,
+    }
+
+
+def strip_peers_from_leaderboard_payload(payload: dict) -> dict:
+    """
+    Admin Global Privacy Mode scrubber:
+    Physically removes EVERY peer name, ID, and peer row from the published leaderboard payload
+    while preserving per-course cohort stats, histograms, and overall tier counts.
+    """
+    if not isinstance(payload, dict):
+        return {"v": 1, "peersHidden": True, "s": {}, "c": [], "overall": {}}
+    stripped_courses = []
+    for c in (payload.get("c") or []):
+        if not isinstance(c, dict):
+            continue
+        stripped_courses.append({
+            "id": c.get("id"),
+            "cfg": dict(c.get("cfg") or {}),
+            "st": dict(c.get("st") or {}),
+            "rows": [],
+        })
+    ov = payload.get("overall") if isinstance(payload.get("overall"), dict) else {}
+    cw = ov.get("coursework_only") if isinstance(ov.get("coursework_only"), dict) else {}
+    fin = ov.get("with_finals") if isinstance(ov.get("with_finals"), dict) else None
+    new_ov = {
+        "hasAnyFinals": bool(ov.get("hasAnyFinals")),
+        "maxCoursesInCohort": int(ov.get("maxCoursesInCohort") or 0),
+        "officialMinCourses": int(ov.get("officialMinCourses") or 1),
+        "weightMode": str(ov.get("weightMode") or "weighted"),
+        "officialCount": len(cw.get("official") or []),
+        "provisionalCount": len(cw.get("provisional") or []),
+        "coursework_only": {"official": [], "provisional": []},
+    }
+    if fin is not None:
+        new_ov["with_finals"] = {"official": [], "provisional": []}
+        new_ov["finalsOfficialCount"] = len(fin.get("official") or [])
+        new_ov["finalsProvisionalCount"] = len(fin.get("provisional") or [])
+    out = {
+        "v": int(payload.get("v") or 1),
+        "peersHidden": True,
+        "courseGradeConfigs": dict(payload.get("courseGradeConfigs") or {}),
+        "s": {},
+        "c": stripped_courses,
+        "overall": new_ov,
+    }
+    if payload.get("generatedAt"):
+        out["generatedAt"] = payload["generatedAt"]
+    return out

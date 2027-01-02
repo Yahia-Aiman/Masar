@@ -61,6 +61,10 @@
     privacyMode: loadBool(LS_PRIVACY_MODE, false),
     viewerIsAnonymous: false,
     viewerTokenMap: {},
+    peersHidden: false,
+    canTogglePeersHidden: false,
+    privacyBusy: false,
+    overallRankSummary: null,
     localAnonPreview: loadBool(LS_LOCAL_ANON_PREVIEW, false),
     anonBusy: false,
     scope: 'overall', // 'overall' | canonicalCourseId
@@ -246,6 +250,8 @@
         maxCoursesInCohort: Number(ovRaw.maxCoursesInCohort || 0),
         officialMinCourses: Number(ovRaw.officialMinCourses || 1),
         weightMode: String(ovRaw.weightMode || 'weighted'),
+        officialCount: Number(ovRaw.officialCount != null ? ovRaw.officialCount : (cwRaw.official || []).length),
+        provisionalCount: Number(ovRaw.provisionalCount != null ? ovRaw.provisionalCount : (cwRaw.provisional || []).length),
         coursework_only: {
           official: unpackOverallList(cwRaw.official),
           provisional: unpackOverallList(cwRaw.provisional),
@@ -255,6 +261,7 @@
           provisional: unpackOverallList(finRaw.provisional),
         } : null,
       },
+      peersHidden: Boolean(pkg.peersHidden),
     };
   }
 
@@ -274,6 +281,17 @@
     }
     if (opts && opts.viewerTokenMap && typeof opts.viewerTokenMap === 'object') {
       state.viewerTokenMap = opts.viewerTokenMap;
+    }
+    if (opts && opts.peersHidden != null) {
+      state.peersHidden = Boolean(opts.peersHidden);
+    } else {
+      state.peersHidden = Boolean(unpacked.peersHidden);
+    }
+    if (opts && opts.canTogglePeersHidden != null) {
+      state.canTogglePeersHidden = Boolean(opts.canTogglePeersHidden);
+    }
+    if (opts && opts.overallRankSummary !== undefined) {
+      state.overallRankSummary = opts.overallRankSummary || null;
     }
     if (state.scope !== 'overall' && !unpacked.coursesById[state.scope]) {
       state.scope = 'overall';
@@ -703,32 +721,50 @@
       '</nav>';
 
     const activeCourse = state.scope !== 'overall' ? u.coursesById[state.scope] : null;
-    const groupOpts = (activeCourse && activeCourse.groups && activeCourse.groups.length)
+    const personalData = (opts && opts.personalData && typeof opts.personalData === 'object') ? opts.personalData : null;
+    const globalHiddenForStudent = Boolean(state.peersHidden && !state.canTogglePeersHidden);
+    const adminPeersBtn = state.canTogglePeersHidden
+      ? '<button type="button" class="lb-toggle-btn lb-admin-privacy-btn' + (state.peersHidden ? ' is-danger' : '') + '" data-lb-act="toggleGlobalPeersHidden" aria-pressed="' + (state.peersHidden ? 'true' : 'false') + '"' + (state.privacyBusy ? ' disabled' : '') + '>' +
+        (state.peersHidden ? 'الزملاء مخفيّون عن الطلاب (إظهار للجميع)' : 'إخفاء الزملاء عن الطلاب (وضع الخصوصية العام)') +
+        '</button>'
+      : '';
+    const adminHiddenNote = (state.canTogglePeersHidden && state.peersHidden)
+      ? '<div class="lb-honest-note">وضع الخصوصية العام مُفعّل للطلاب: كل طالب يرى ترتيبه ومكانه فقط، بينما أنت كأدمن ترى ترتيب الجميع هنا.</div>'
+      : '';
+
+    const groupOpts = (!globalHiddenForStudent && activeCourse && activeCourse.groups && activeCourse.groups.length)
       ? '<select class="lb-select" data-lb-group="1" aria-label="تصفية حسب المجموعة">' +
         '<option value="">كل المجموعات</option>' +
         activeCourse.groups.map((g) => '<option value="' + esc(g) + '"' + (g === state.groupFilter ? ' selected' : '') + '>' + esc(g) + '</option>').join('') +
         '</select>'
       : '';
 
-    const toolbar = '<div class="lb-toolbar">' +
-      '<input type="search" class="lb-search" data-lb-search="1" value="' + esc(state.searchQuery) + '" placeholder="بحث بالاسم أو الرقم الجامعي..." aria-label="بحث في الليدربورد" />' +
-      groupOpts +
-      '<select class="lb-select" data-lb-pagesize="1" aria-label="عدد الصفوف في الصفحة">' +
-      '<option value="25"' + (state.pageSize === 25 ? ' selected' : '') + '>25 صف</option>' +
-      '<option value="50"' + (state.pageSize === 50 ? ' selected' : '') + '>50 صف</option>' +
-      '</select>' +
-      '<div class="lb-toolbar-actions">' +
-      '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="copyDeepLink">نسخ الرابط</button>' +
-      '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="refresh"' + (state.loading ? ' disabled' : '') + '>' + (state.loading ? 'جاري التحديث...' : 'تحديث') + '</button>' +
-      '</div></div>';
+    const toolbar = globalHiddenForStudent
+      ? '<div class="lb-toolbar"><div class="lb-toolbar-actions">' +
+        '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="refresh"' + (state.loading ? ' disabled' : '') + '>' + (state.loading ? 'جاري التحديث...' : 'تحديث') + '</button>' +
+        '</div></div>'
+      : '<div class="lb-toolbar">' +
+        '<input type="search" class="lb-search" data-lb-search="1" value="' + esc(state.searchQuery) + '" placeholder="بحث بالاسم أو الرقم الجامعي..." aria-label="بحث في الليدربورد" />' +
+        groupOpts +
+        '<select class="lb-select" data-lb-pagesize="1" aria-label="عدد الصفوف في الصفحة">' +
+        '<option value="25"' + (state.pageSize === 25 ? ' selected' : '') + '>25 صف</option>' +
+        '<option value="50"' + (state.pageSize === 50 ? ' selected' : '') + '>50 صف</option>' +
+        '</select>' +
+        '<div class="lb-toolbar-actions">' +
+        '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="copyDeepLink">نسخ الرابط</button>' +
+        '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="refresh"' + (state.loading ? ' disabled' : '') + '>' + (state.loading ? 'جاري التحديث...' : 'تحديث') + '</button>' +
+        '</div></div>';
 
-    const togglesRow = '<div class="lb-toggles-row">' +
-      '<button type="button" class="lb-toggle-btn' + (state.privacyMode ? ' is-on' : '') + '" data-lb-act="togglePrivacyMode" aria-pressed="' + (state.privacyMode ? 'true' : 'false') + '">وضع الخصوصية (إخفاء الزملاء)</button>' +
-      '<button type="button" class="lb-toggle-btn' + (anonActive ? ' is-on' : '') + '" data-lb-act="toggleAnonymousMode" aria-pressed="' + (anonActive ? 'true' : 'false') + '"' + (state.anonBusy ? ' disabled' : '') + '>الوضع المجهول (إخفاء هويتي)</button>' +
-      '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="toggleLookup">' + (viewerId ? ('ملفي: ' + esc(viewerId)) : 'تحديد ملفي') + '</button>' +
-      '</div>';
+    const togglesRow = globalHiddenForStudent
+      ? ''
+      : '<div class="lb-toggles-row">' +
+        adminPeersBtn +
+        '<button type="button" class="lb-toggle-btn' + (state.privacyMode ? ' is-on' : '') + '" data-lb-act="togglePrivacyMode" aria-pressed="' + (state.privacyMode ? 'true' : 'false') + '">وضع الخصوصية (إخفاء الزملاء)</button>' +
+        '<button type="button" class="lb-toggle-btn' + (anonActive ? ' is-on' : '') + '" data-lb-act="toggleAnonymousMode" aria-pressed="' + (anonActive ? 'true' : 'false') + '"' + (state.anonBusy ? ' disabled' : '') + '>الوضع المجهول (إخفاء هويتي)</button>' +
+        '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="toggleLookup">' + (viewerId ? ('ملفي: ' + esc(viewerId)) : 'تحديد ملفي') + '</button>' +
+        '</div>';
 
-    const lookupBar = state.showLookupBar
+    const lookupBar = (!globalHiddenForStudent && state.showLookupBar)
       ? '<div class="lb-lookup-bar">' +
         '<input type="text" class="lb-search" dir="ltr" data-lb-lookup-input="1" value="' + esc(state.lookupDraft || state.lookupViewerId) + '" placeholder="أدخل رقمك الجامعي (محلي فقط — لا يظهر في الرابط)" aria-label="تحديد رقمي الجامعي محلياً" />' +
         '<button type="button" class="lb-btn lb-btn-sm lb-btn-primary" data-lb-act="saveLookup">حفظ</button>' +
@@ -737,18 +773,67 @@
         '</div>'
       : '';
 
-    const honestAnonNote = (!isDesktop && state.localAnonPreview)
+    const honestAnonNote = (!globalHiddenForStudent && !isDesktop && state.localAnonPreview)
       ? '<div class="lb-honest-note">معاينة محلية فقط — تواصل مع الأدمن لإخفاء اسمك في النسخة المنشورة</div>'
       : '';
 
     const statusBar = (state.offlineUsed ? '<div class="pg-pill-offline">أوفلاين — آخر نسخة ليدربورد محفوظة</div>' : '')
       + (state.errorMsg ? '<div class="pg-alert err">' + esc(state.errorMsg) + '</div>' : '');
 
-    const bodyHtml = activeCourse
-      ? renderCourseView(activeCourse, viewerId)
-      : renderOverallView(u, viewerId);
+    let bodyHtml = '';
+    if (globalHiddenForStudent) {
+      const hiddenBanner = '<div class="lb-honest-note">وضع الخصوصية العام مُفعّل من الأدمن — ترى ترتيبك ومكانك وإحصائيات الدفعة فقط بدون عرض بيانات الزملاء.</div>';
+      if (activeCourse) {
+        const caStu = personalData && personalData.courseAnalytics && personalData.courseAnalytics[activeCourse.canonicalCourseId]
+          ? personalData.courseAnalytics[activeCourse.canonicalCourseId].student
+          : null;
+        const st = activeCourse.stats || {};
+        const cfg = activeCourse.config || {};
+        const cwMax = Number(cfg.officialCourseworkMax || 60);
+        const cohortN = Number(st.cohortSize || 0);
+        const selfCard = caStu && caStu.courseRank != null
+          ? '<div class="lb-pinned"><div class="lb-pinned-main">' +
+            '<span class="lb-rank ' + rankClass(caStu.courseRank) + '"><bdi dir="ltr" class="tabular-nums">#' + esc(caStu.courseRank) + '</bdi></span>' +
+            '<div class="lb-pinned-meta"><strong>ترتيبك في ' + esc(activeCourse.displayName) + '</strong>' +
+            '<span><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(caStu.effectiveScore)) + ' / ' + esc(fmtNum(cwMax)) + '</bdi> · ' + renderDelta(caStu.deltaFromEffectiveAvg) + '</span>' +
+            '<small>' + esc(formatPercentileLabel(caStu.coursePercentile, cohortN, caStu.courseRank)) + ' · <bdi dir="ltr" class="tabular-nums">#' + esc(caStu.courseRank) + ' / ' + esc(cohortN) + '</bdi></small>' +
+            '</div></div></div>'
+          : '<div class="lb-empty">لا توجد درجة مرصودة لك في هذه المادة بعد.</div>';
+        const statsStrip = '<div class="lb-stats-strip">' +
+          '<div class="lb-st-box"><small>الأعلى</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(st.rawMax)) + '</bdi></strong></div>' +
+          '<div class="lb-st-box"><small>الأدنى</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(st.rawMin)) + '</bdi></strong></div>' +
+          '<div class="lb-st-box"><small>المتوسط</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(st.effectiveAvg)) + '</bdi></strong></div>' +
+          '<div class="lb-st-box"><small>الوسيط</small><strong><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(st.effectiveMedian)) + '</bdi></strong></div>' +
+          '</div>';
+        bodyHtml = hiddenBanner + selfCard + statsStrip;
+      } else {
+        const myOv = state.overallRankSummary || (personalData && personalData.overallRankSummary) || null;
+        if (myOv && myOv.rank != null) {
+          const fakeRow = {
+            studentKey: '__self_private__',
+            breakdown: myOv.breakdown || [],
+          };
+          const exp = state.expandedKeys.has('__self_private__');
+          bodyHtml = hiddenBanner + '<div class="lb-pinned"><div class="lb-pinned-main">' +
+            '<span class="lb-rank ' + rankClass(myOv.rank) + '"><bdi dir="ltr" class="tabular-nums">#' + esc(myOv.rank) + '</bdi></span>' +
+            '<div class="lb-pinned-meta">' +
+            '<strong>ترتيبك العام الحالي ' + (myOv.tier === 'provisional' ? '<span class="lb-prov-chip">حمل جزئي</span>' : '<span class="lb-off-chip">رسمي</span>') + '</strong>' +
+            '<span><bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(myOv.overallPctDisplay)) + '%</bdi> — <bdi dir="ltr" class="tabular-nums">' + esc(myOv.gradedCourseCount) + '</bdi> مواد · <bdi dir="ltr" class="tabular-nums">' + esc(fmtNum(myOv.overallEffectiveSum)) + ' / ' + esc(fmtNum(myOv.overallEffectiveMaxSum)) + '</bdi></span>' +
+            '<small>' + esc(formatPercentileLabel(myOv.percentile, myOv.tierTotal, myOv.rank)) + ' · <bdi dir="ltr" class="tabular-nums">#' + esc(myOv.rank) + ' / ' + esc(myOv.tierTotal) + '</bdi></small>' +
+            '</div>' +
+            '<button type="button" class="lb-btn lb-btn-sm" data-lb-act="toggleExpand" data-v="__self_private__">' + (exp ? 'إخفاء التفاصيل' : 'تفاصيل المواد') + '</button>' +
+            '</div>' + renderBreakdownLazy(fakeRow) + '</div>';
+        } else {
+          bodyHtml = hiddenBanner + '<div class="lb-empty">اضغط تحديث لجلب ترتيبك الشخصي — بيانات الزملاء مخفية لحماية الخصوصية.</div>';
+        }
+      }
+    } else {
+      bodyHtml = activeCourse
+        ? renderCourseView(activeCourse, viewerId)
+        : renderOverallView(u, viewerId);
+    }
 
-    return '<div class="lb-wrap">' + scopePills + togglesRow + lookupBar + honestAnonNote + toolbar + statusBar + bodyHtml + '</div>';
+    return '<div class="lb-wrap">' + scopePills + togglesRow + adminHiddenNote + lookupBar + honestAnonNote + toolbar + statusBar + bodyHtml + '</div>';
   }
 
   async function refreshFromServer(onUpdate, opts) {
@@ -767,6 +852,9 @@
             viewerId: data.viewerId || '',
             viewerIsAnonymous: Boolean(data.viewerIsAnonymous),
             viewerTokenMap: (data.viewerTokenMap && typeof data.viewerTokenMap === 'object') ? data.viewerTokenMap : {},
+            peersHidden: Boolean(data.peersHidden),
+            canTogglePeersHidden: Boolean(data.canTogglePeersHidden),
+            overallRankSummary: data.overallRankSummary || null,
           });
           if (manual) notifyToast('تم تحديث الليدربورد ✓');
         } else {
@@ -885,6 +973,38 @@
         saveBool(LS_PRIVACY_MODE, state.privacyMode);
         state.page = 1;
         triggerRender();
+      } else if (act === 'toggleGlobalPeersHidden') {
+        if (!isDesktopServerMode()) return;
+        state.privacyBusy = true;
+        triggerRender();
+        try {
+          const resp = await fetch('/api/grades/leaderboard-privacy', {
+            method: 'POST',
+            headers: apiHeaders(),
+            body: JSON.stringify({ peersHidden: !state.peersHidden }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data.ok && data.payload) {
+            setPayload(data.payload, {
+              offline: false,
+              viewerId: data.viewerId || '',
+              viewerIsAnonymous: Boolean(data.viewerIsAnonymous),
+              viewerTokenMap: (data.viewerTokenMap && typeof data.viewerTokenMap === 'object') ? data.viewerTokenMap : {},
+              peersHidden: Boolean(data.peersHidden),
+              canTogglePeersHidden: Boolean(data.canTogglePeersHidden),
+            });
+            notifyToast(data.peersHidden
+              ? 'تم إخفاء ترتيب الزملاء عن جميع الطلاب (أنت كأدمن ترى الجميع) ✓'
+              : 'تم إظهار ترتيب الزملاء للجميع ✓');
+          } else {
+            notifyToast(data.error || 'تعذر تغيير وضع الخصوصية العام.');
+          }
+        } catch {
+          notifyToast('تعذر الاتصال بالسيرفر.');
+        } finally {
+          state.privacyBusy = false;
+          triggerRender();
+        }
       } else if (act === 'toggleAnonymousMode') {
         if (!isDesktopServerMode()) {
           state.localAnonPreview = !state.localAnonPreview;

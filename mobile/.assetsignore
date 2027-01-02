@@ -1,0 +1,5 @@
+firestore.rules
+firebase-config.js
+*.zip
+*.txt
+.vite

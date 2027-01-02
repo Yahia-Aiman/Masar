@@ -2199,6 +2199,7 @@ def build_per_student_grade_payloads(db: dict, target_student_ids=None) -> dict:
             "courseGradeConfigs": clean_overrides,
             "assessmentCategories": {str(k)[:80]: v for k, v in list(assess_cats.items())[:500] if v in ("coursework", "final")},
             "courseAnalytics": personal_analytics,
+            "overallRankSummary": grading_leaderboard_engine.build_student_overall_rank_summary(lb, norm_sid),
             "syncedAt": str(res.get("syncedAt") or utc_now_iso())[:40],
         }
     return out
@@ -2280,6 +2281,10 @@ def build_public_leaderboard_payload(db: dict) -> dict:
         assessment_categories=assess_cats,
     )
     payload["generatedAt"] = utc_now_iso()[:40]
+    if bool(settings.get("leaderboardPeersHidden")):
+        payload = grading_leaderboard_engine.strip_peers_from_leaderboard_payload(payload)
+    else:
+        payload["peersHidden"] = False
     return payload
 
 

@@ -149,6 +149,7 @@
     studio: { items: [], versions: [], schedules: [], activityLog: [], autosave: {} },
     catalogVersion: 0,
     cloudStatus: null,
+    supabaseStatus: null,
     alerts: [],
     integrations: [],
     queue: null,
@@ -745,11 +746,15 @@
         if (st.data.ownerUid !== undefined) state.ownerUid = String(st.data.ownerUid || '');
       }
       if (state.unlocked) {
-        const [res, csRes, gsRes] = await Promise.all([
+        const [res, csRes, gsRes, sbRes] = await Promise.all([
           apiReq('GET', '/api/admin/studio/state'),
           apiReq('GET', '/api/admin/studio/cloud-status'),
           apiReq('GET', '/api/grades/admin/sheets').catch(() => null),
+          apiReq('GET', '/api/cloud/supabase/status').catch(() => null),
         ]);
+        if (sbRes && sbRes.ok && sbRes.data && sbRes.data.ok) {
+          state.supabaseStatus = sbRes.data;
+        }
         if (gsRes && gsRes.ok && gsRes.data && Array.isArray(gsRes.data.sheets)) {
           state.adminGradeSheets = gsRes.data.sheets;
         }
@@ -896,7 +901,9 @@
         const curPort = (global.location && global.location.port) ? String(global.location.port) : '';
         if (curPort && u.port !== curPort) return '';
         const mode = u.searchParams.get('mode') || '';
+        const prov = u.searchParams.get('provider') || '';
         if (mode !== '' && mode !== 'drive' && mode !== 'deploy' && mode !== 'switch') return '';
+        if (prov !== '' && prov !== 'supabase') return '';
         return u.href;
       }
     } catch {}
@@ -2492,6 +2499,33 @@
         '<button type="button" class="outline" data-mas="switchGoogleAccount">تبديل الحساب</button>' +
         '</div></section>' +
 
+        /* 2b. Supabase Cloud & Cloudflare Pages Migration Card */
+        (() => {
+          const sb = state.supabaseStatus || {};
+          const activeProv = sb.cloudProvider === 'supabase' ? 'supabase' : 'firebase';
+          const sbConnected = Boolean(sb.supabaseSignedIn);
+          return '<section class="mas-card-panel">' +
+            '<div class="mas-panel-head"><div><h2>سحابة Supabase واستضافة Cloudflare Pages</h2><small>اربط حساب Google على Supabase، رحّل كل الدرجات والكتالوج بضغطة واحدة، وانشر الموبايل على Cloudflare Pages</small></div>' +
+            '<span class="mas-state-badge ' + (sbConnected ? 'is-ok' : 'is-warn') + '">' + (sbConnected ? 'Supabase متصل ✓' : 'غير متصل بعد') + '</span></div>' +
+            '<div class="mas-diff-row"><span class="muted">المزوّد النشط حالياً</span><strong dir="ltr">' + (activeProv === 'supabase' ? 'Supabase (PostgreSQL + RLS)' : 'Firebase (Firestore)') + '</strong></div>' +
+            (sb.supabaseUrl ? '<div class="mas-diff-row"><span class="muted">رابط Supabase</span><strong dir="ltr" style="font-size:.82rem">' + esc(sb.supabaseUrl) + '</strong></div>' : '') +
+            (sb.supabaseEmail ? '<div class="mas-diff-row"><span class="muted">حساب Supabase</span><strong dir="ltr">' + esc(sb.supabaseEmail) + '</strong></div>' : '') +
+            '<div class="row tight wrap">' +
+            '<button type="button" class="primary" data-mas="supabaseGoogleLogin">تسجيل الدخول بحساب Google (Supabase)</button>' +
+            '<button type="button" class="soft" data-mas="supabaseMigrateNow">ترحيل كل البيانات إلى Supabase الآن</button>' +
+            '<button type="button" class="outline" data-mas="toggleCloudProvider" data-v="' + (activeProv === 'supabase' ? 'firebase' : 'supabase') + '">' +
+            (activeProv === 'supabase' ? 'الرجوع إلى Firebase مؤقتاً' : 'تبديل المزوّد إلى Supabase') + '</button>' +
+            '</div>' +
+            '<form class="mas-settings-form" data-mas-form="cloudflarePages" style="margin-top:12px">' +
+            '<label class="field">Cloudflare Account ID<input name="accountId" dir="ltr" value="' + esc(sb.cloudflareAccountId || '') + '" placeholder="مثال: a1b2c3d4..."></label>' +
+            '<label class="field">اسم مشروع Cloudflare Pages<input name="projectName" dir="ltr" value="' + esc(sb.cloudflareProjectName || '') + '" placeholder="مثال: masar-pwa"></label>' +
+            '<label class="field">Cloudflare API Token (صلاحية Pages: Edit)<input name="apiToken" type="password" dir="ltr" placeholder="' + (sb.hasCloudflareToken ? 'محفوظ ✓ (اتركه فارغاً للإبقاء عليه)' : 'أدخل API Token') + '"></label>' +
+            '<div class="row tight wrap">' +
+            '<button type="submit" class="outline">حفظ إعدادات Cloudflare</button>' +
+            '<button type="button" class="soft" data-mas="deployCloudflarePages">نشر الموبايل على Cloudflare Pages</button>' +
+            '</div></form></section>';
+        })() +
+
         /* 3. Auto-Sync Extension & PDF Library */
         '<section class="mas-card-panel">' +
         '<div class="mas-panel-head"><div><h2>السحب التلقائي ومكتبة الـ PDF</h2><small>إضافة المتصفح لـ Teams وواتساب + مجلد حفظ ملفات الـ PDF التلقائي</small></div>' +
@@ -3498,6 +3532,53 @@
       else if (r.ok) showToast('تم تحديث موقع الموبايل بنجاح ✓');
       else showToast((r.data && r.data.error) || 'تعذر تحديث موقع الموبايل');
     }
+    else if (act === 'supabaseGoogleLogin') {
+      const port = (global.location && global.location.port) ? (':' + global.location.port) : '';
+      const loginUrl = 'http://localhost' + port + '/cloud-login?provider=supabase';
+      openAuthPopup(loginUrl, 'ربط حساب Supabase', true);
+    }
+    else if (act === 'supabaseMigrateNow') {
+      b.disabled = true;
+      showToast('جاري ترحيل الكتالوج والـ 888 طالب والليدربورد إلى Supabase...');
+      try {
+        const r = await apiReq('POST', '/api/cloud/supabase/migrate-now', {});
+        if (r && r.ok && r.data && r.data.ok) {
+          const gCnt = (r.data.grades && r.data.grades.pushedCount) || 0;
+          const mCnt = (r.data.legacyMigration && r.data.legacyMigration.upserted) || 0;
+          showToast('تم ترحيل كل البيانات بنجاح ✓ (' + gCnt + ' طالب + الكتالوج + الليدربورد + ' + mCnt + ' إيميل ترحيل)');
+          await refreshState();
+        } else {
+          showToast((r && r.data && r.data.error) || 'تعذر الترحيل — تأكد من تسجيل الدخول في Supabase أولاً');
+        }
+      } finally {
+        b.disabled = false;
+      }
+    }
+    else if (act === 'toggleCloudProvider') {
+      const nextProv = v === 'supabase' ? 'supabase' : 'firebase';
+      const r = await apiReq('POST', '/api/cloud/supabase/config', { cloudProvider: nextProv });
+      if (r && r.ok) {
+        showToast('تم تبديل المزوّد النشط إلى ' + (nextProv === 'supabase' ? 'Supabase' : 'Firebase') + ' ✓');
+        await refreshState();
+      } else {
+        showToast((r && r.data && r.data.error) || 'تعذر تبديل المزوّد');
+      }
+    }
+    else if (act === 'deployCloudflarePages') {
+      b.disabled = true;
+      showToast('جاري نشر تطبيق الموبايل على Cloudflare Pages...');
+      try {
+        const r = await apiReq('POST', '/api/cloud/cloudflare/deploy-web', {});
+        if (r && r.ok && r.data && r.data.ok) {
+          showToast('تم النشر على Cloudflare Pages ✓ ' + (r.data.hostingUrl || ''));
+          await refreshState();
+        } else {
+          showToast((r && r.data && r.data.error) || 'تأكد من حفظ إعدادات Cloudflare Pages أولاً');
+        }
+      } finally {
+        b.disabled = false;
+      }
+    }
     else if (act === 'openLegacyCatalog') { close(); if (global.MasarCatalog && global.MasarCatalog.open) global.MasarCatalog.open('admin'); }
     else if (act === 'openOneDriveSync') {
       navigateTo('publish', { subTab: 'onedrive' });
@@ -3949,6 +4030,18 @@
         await refreshState();
       } else {
         showToast((r.data && r.data.error) || 'تعذر تحديث بيانات دخول الأدمن');
+      }
+    } else if (kind === 'cloudflarePages') {
+      const fd = new FormData(form);
+      const accountId = String(fd.get('accountId') || '').trim();
+      const projectName = String(fd.get('projectName') || '').trim();
+      const apiToken = String(fd.get('apiToken') || '').trim();
+      const r = await apiReq('POST', '/api/cloud/cloudflare/config', { accountId, projectName, apiToken });
+      if (r && r.ok) {
+        showToast('تم حفظ إعدادات Cloudflare Pages ✓');
+        await refreshState();
+      } else {
+        showToast((r && r.data && r.data.error) || 'تعذر حفظ إعدادات Cloudflare Pages');
       }
     } else if (kind === 'pdfLibrary') {
       const fd = new FormData(form);

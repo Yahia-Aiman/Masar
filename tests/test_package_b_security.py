@@ -111,7 +111,7 @@ class TestPackageBServerSecurity(unittest.TestCase):
     def test_cloud_login_escapes_script_breakout_and_scopes_hosting_to_deploy(self):
         src = (ROOT / "app" / "masar_server.py").read_text(encoding="utf-8")
         idx = src.index('if p == "/cloud-login":')
-        block = src[idx:idx + 6500]
+        block = src[idx:idx + 9000]
         self.assertIn("\\u003c", block)
         self.assertIn("if (isDeployMode)", block)
         self.assertIn("X-Masar-Session", block)

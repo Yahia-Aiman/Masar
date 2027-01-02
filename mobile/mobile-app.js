@@ -1,9 +1,12 @@
 'use strict';
 
+import * as sbAdapter from './masar-supabase-adapter.js';
+const IS_SUPABASE_MODE = Boolean(sbAdapter.getSupabaseConfig());
+
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const APP_VERSION = '4.0.0';
-const APP_BUILD = '2027.01.01.44';
+const APP_BUILD = '2027.01.02.45';
 const safeHttpUrl = (u) => {
   const s = String(u || '').trim();
   if (!/^https?:\/\//i.test(s)) return '';
@@ -945,6 +948,26 @@ async function reportUserPresence({ force = false, diagNote = '' } = {}) {
       lastSyncError: String(syncStatus.error || '').slice(0, 240),
       diagNote: combinedDiag,
     };
+    if (IS_SUPABASE_MODE) {
+      await sbAdapter.upsertPresence({
+        user_id: String(currentUser.uid),
+        display_name: displayName,
+        email,
+        app_build: String(APP_BUILD).slice(0, 40),
+        device_type: detectMobileDeviceType().slice(0, 40),
+        catalog_version: Number(dbState.catalog?.version || 0),
+        enrolled_count: enrolledIds.length,
+        enrolled_course_ids: enrolledIds,
+        enrolled_course_names: enrolledNames,
+        has_university_id: Boolean(String(dbState.settings?.studentProfile?.universityId || '').trim()),
+        last_force_update_token: appliedFuToken,
+        last_seen_at: isoNow().slice(0, 40),
+        last_sync_at: String(syncStatus.lastAt || isoNow()).slice(0, 40),
+        last_sync_error: String(syncStatus.error || '').slice(0, 240),
+        diag_note: combinedDiag,
+      });
+      return { ok: true };
+    }
     const pRef = fbModules.doc(fbDb, 'user_presence', currentUser.uid);
     await fbModules.setDoc(pRef, payload);
     return { ok: true };
@@ -998,7 +1021,17 @@ async function clearUserSessionCaches() {
 }
 
 async function pullClaimPolicyFromCloud() {
-  if (!navigator.onLine || !currentUser || !fbDb || !fbModules) return false;
+  if (!navigator.onLine || !currentUser) return false;
+  if (IS_SUPABASE_MODE) {
+    try {
+      const reqFlag = await sbAdapter.pullClaimPolicy();
+      window.MASAR_REQUIRE_CLAIM_CODE = reqFlag;
+      return reqFlag;
+    } catch {
+      return Boolean(window.MASAR_REQUIRE_CLAIM_CODE);
+    }
+  }
+  if (!fbDb || !fbModules) return false;
   try {
     const polRef = fbModules.doc(fbDb, 'config', 'claim_policy');
     const polSnap = (typeof fbModules.getDocFromServer === 'function')
@@ -1013,7 +1046,22 @@ async function pullClaimPolicyFromCloud() {
 }
 
 async function resolveMobileAdminStatus({ forceServer = false } = {}) {
-  if (!currentUser || !fbDb || !fbModules) {
+  if (!currentUser) {
+    resetAdminState();
+    return { resolved: true, isAdmin: false, isOwner: false };
+  }
+  if (IS_SUPABASE_MODE) {
+    const uidSb = String(currentUser.uid || '');
+    if (!forceServer && adminCheckState.uid === uidSb && adminCheckState.resolved) {
+      window.MASAR_IS_MOBILE_ADMIN = adminCheckState.isAdmin;
+      return { resolved: true, isAdmin: adminCheckState.isAdmin, isOwner: adminCheckState.isOwner };
+    }
+    const res = await sbAdapter.getAdminStatus();
+    adminCheckState = { uid: uidSb, resolved: Boolean(res.resolved), isAdmin: Boolean(res.isAdmin), isOwner: Boolean(res.isOwner), promise: null };
+    window.MASAR_IS_MOBILE_ADMIN = Boolean(res.isAdmin);
+    return res;
+  }
+  if (!fbDb || !fbModules) {
     resetAdminState();
     return { resolved: true, isAdmin: false, isOwner: false };
   }
@@ -1107,6 +1155,31 @@ async function signInAdminWithPassword(username, password) {
 async function claimAndPullStudentGradesFromCloud(universityId, fullName, { forceServer = true, allowClaim = true, claimCode = '' } = {}) {
   if (!navigator.onLine) {
     return { ok: false, error: 'أنت أوفلاين حالياً — يلزم اتصال بالإنترنت لربط رقمك الجامعي وعرض درجاتك.' };
+  }
+  if (IS_SUPABASE_MODE) {
+    if (!currentUser) return { ok: false, error: 'سجّل الدخول بحساب جوجل أولاً لربط رقمك الجامعي وعرض درجاتك.' };
+    const sidSb = String(universityId || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    if (!/^[A-Z0-9]{4,15}$/.test(sidSb)) {
+      return { ok: false, error: 'أدخل رقم جامعي صحيح (4 إلى 15 خانة، أرقام أساسية).' };
+    }
+    const rpcRes = await sbAdapter.claimAndFetchStudentGrades(sidSb, claimCode);
+    if (!rpcRes || !rpcRes.ok) {
+      return { ok: false, error: (rpcRes && rpcRes.error) || 'تعذر جلب الدرجات.' };
+    }
+    const cleanNameSb = sanitizeStudentDisplayName(fullName || dbState.settings?.studentProfile?.fullName || '', 80);
+    dbState.settings = {
+      ...(dbState.settings || {}),
+      studentProfile: {
+        fullName: cleanNameSb,
+        universityId: String(rpcRes.universityId || sidSb),
+        updatedAt: isoNow(),
+      },
+    };
+    saveLocalState(false);
+    const dataObj = (rpcRes.payload && typeof rpcRes.payload === 'object') ? { ...rpcRes.payload } : { ok: true, courses: [] };
+    dataObj.profile = dbState.settings.studentProfile;
+    try { window.MasarPersonalGrades?.setSyncedData?.(dataObj, false); } catch {}
+    return { ok: true, data: dataObj };
   }
   if (!currentUser || !fbDb || !fbModules) {
     return { ok: false, error: 'سجّل الدخول بحساب جوجل أولاً لربط رقمك الجامعي وعرض درجاتك.' };
@@ -1235,7 +1308,22 @@ async function claimAndPullStudentGradesFromCloud(universityId, fullName, { forc
 }
 
 async function pullPublicLeaderboardFromCloud({ forceServer = true } = {}) {
-  if (!navigator.onLine || !currentUser || !fbDb || !fbModules) {
+  if (!navigator.onLine || !currentUser) {
+    return { ok: false, error: 'أوفلاين أو غير مسجّل الدخول.' };
+  }
+  if (IS_SUPABASE_MODE) {
+    const adm = await resolveMobileAdminStatus({ forceServer: false });
+    const res = await sbAdapter.pullLeaderboard(Boolean(adm.isAdmin));
+    if (!res || !res.ok) return res || { ok: false, error: 'تعذر جلب الليدربورد من Supabase.' };
+    return {
+      ok: true,
+      payload: res.payload,
+      peersHidden: Boolean(res.peersHidden),
+      canTogglePeersHidden: Boolean(res.canTogglePeersHidden),
+      viewerId: dbState.settings?.studentProfile?.universityId || '',
+    };
+  }
+  if (!fbDb || !fbModules) {
     return { ok: false, error: 'أوفلاين أو غير مسجّل الدخول.' };
   }
   try {
@@ -1464,6 +1552,81 @@ function updateSyncPill(kind, label) {
 }
 
 async function initFirebase() {
+  if (IS_SUPABASE_MODE) {
+    if (!navigator.onLine) {
+      updateSyncPill('offline', 'أوفلاين ✓');
+      render();
+      return;
+    }
+    try {
+      updateSyncPill('idle', 'جاري الاتصال بـ Supabase...');
+      const sb = await sbAdapter.getSupabaseClient();
+      if (!sb) { updateSyncPill('offline', 'اضغط للربط'); render(); return; }
+      const { data: sessData } = await sb.auth.getSession();
+      const applySbUser = async (rawUser) => {
+        const u = sbAdapter.normalizeSupabaseUser(rawUser);
+        currentUser = u;
+        resetAdminState();
+        if (!u) {
+          lastSignedInUid = '';
+          initialCloudExtrasUid = '';
+          await clearUserSessionCaches();
+          updateSyncPill('offline', 'سجّل بجوجل');
+          render();
+          return;
+        }
+        if (lastSignedInUid && lastSignedInUid !== u.uid) {
+          initialCloudExtrasUid = '';
+          await clearUserSessionCaches();
+        }
+        lastSignedInUid = u.uid;
+        updateSyncPill('live', 'متزامن ✓');
+        if (initialCloudExtrasUid !== u.uid) {
+          initialCloudExtrasUid = u.uid;
+          await sbAdapter.claimLegacyMigration().catch(() => {});
+          const admRes = await resolveMobileAdminStatus({ forceServer: true });
+          await pullClaimPolicyFromCloud();
+          const pubCat = await sbAdapter.pullPublicCatalog().catch(() => null);
+          if (pubCat && Array.isArray(pubCat.courses) && pubCat.courses.length) {
+            dbState.catalog = { version: Number(pubCat.version || 1), updatedAt: pubCat.updatedAt || isoNow(), courses: pubCat.courses.filter((c) => c && c.published !== false) };
+            saveLocalState(false);
+          }
+          const cloudSt = await sbAdapter.pullUserState(u.uid).catch(() => null);
+          if (cloudSt && typeof cloudSt === 'object') {
+            try { mergeCloudSnapshot(cloudSt); } catch {}
+          }
+          const linkedSid = await sbAdapter.getLinkedUniversityId(u.uid).catch(() => '');
+          const effSid = linkedSid || dbState.settings?.studentProfile?.universityId || '';
+          if (effSid) {
+            await claimAndPullStudentGradesFromCloud(effSid, dbState.settings?.studentProfile?.fullName || '', { forceServer: true, allowClaim: false });
+          }
+          try {
+            const lbRes = await sbAdapter.pullLeaderboard(Boolean(admRes.isAdmin));
+            if (lbRes && lbRes.ok && lbRes.payload && window.MasarLeaderboardHub?.setPayload) {
+              window.MasarLeaderboardHub.setPayload(lbRes.payload, {
+                offline: false,
+                viewerId: dbState.settings?.studentProfile?.universityId || '',
+                peersHidden: Boolean(lbRes.peersHidden),
+                canTogglePeersHidden: Boolean(lbRes.canTogglePeersHidden),
+                overallRankSummary: window.MasarPersonalGrades?.state?.data?.overallRankSummary || null,
+              });
+            }
+          } catch {}
+          void reportUserPresence({ force: true });
+        }
+        render();
+      };
+      await applySbUser(sessData?.session?.user || null);
+      sb.auth.onAuthStateChange((_ev, session) => {
+        void applySbUser(session?.user || null);
+      });
+    } catch (err) {
+      syncStatus.error = err?.message || String(err);
+      updateSyncPill('err', 'خطأ Supabase');
+      render();
+    }
+    return;
+  }
   fbConfig = loadFirebaseConfig();
   if (!fbConfig) {
     updateSyncPill('offline', 'اضغط للربط');
@@ -1586,6 +1749,14 @@ async function initFirebase() {
 }
 
 async function signInWithGoogle() {
+  if (IS_SUPABASE_MODE) {
+    try {
+      await sbAdapter.signInWithGoogle();
+    } catch (err) {
+      toast('تعذر تسجيل الدخول: ' + (err?.message || err));
+    }
+    return;
+  }
   if (!fbConfig) {
     cloudDialog();
     toast('أدخل إعدادات Firebase أولاً أو افتح الرابط من الكمبيوتر');
@@ -3344,6 +3515,7 @@ function specialListView(kind) {
     if (gradesSubTab === 'leaderboard' && window.MasarLeaderboardHub) {
       return topBanners() + subTabsHtml + window.MasarLeaderboardHub.renderHub({
         studentProfile: dbState.settings?.studentProfile,
+        personalData: window.MasarPersonalGrades?.state?.data || null,
       });
     }
     if (gradesSubTab === 'official' && pgMod) {
@@ -4391,6 +4563,7 @@ async function action(a, v) {
     case 'cloudSync': cloudDialog(); break;
     case 'googleLogin': await signInWithGoogle(); break;
     case 'googleLogout':
+      if (IS_SUPABASE_MODE) await sbAdapter.signOut().catch(() => {});
       if (fbAuth && fbModules) await fbModules.signOut(fbAuth).catch(() => {});
       currentUser = null;
       lastSignedInUid = '';

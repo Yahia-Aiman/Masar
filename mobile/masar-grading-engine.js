@@ -418,12 +418,16 @@
   function assignRanks(entries, metricFn, keyFn) {
     const n = entries.length;
     if (!n) return [];
-    const decorated = entries.map((e) => ({
-      rm: round2(metricFn(e)),
-      tb: fnv1a32(keyFn(e)),
-      e,
-    }));
-    decorated.sort((a, b) => (b.rm !== a.rm ? b.rm - a.rm : a.tb - b.tb));
+    const decorated = entries.map((e) => {
+      const m = Number(metricFn(e));
+      return {
+        rm: round2(m),
+        em: Math.round((m + Number.EPSILON) * 1e6) / 1e6,
+        tb: fnv1a32(keyFn(e)),
+        e,
+      };
+    });
+    decorated.sort((a, b) => (b.rm !== a.rm ? b.rm - a.rm : (b.em !== a.em ? b.em - a.em : a.tb - b.tb)));
     const vals = decorated.map((x) => x.rm);
     let prev = null;
     let rank = 0;

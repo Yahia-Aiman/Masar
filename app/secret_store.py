@@ -19,6 +19,8 @@ CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
 SECRET_SETTING_KEYS = (
     "firebaseRefreshToken",
+    "supabaseRefreshToken",
+    "cloudflareApiToken",
     "geminiApiKey",
     "telegramBotToken",
     "syncToken",
@@ -26,6 +28,8 @@ SECRET_SETTING_KEYS = (
 
 REDACTED_KEYS_FOR_EXPORT = frozenset((
     "firebaseRefreshToken",
+    "supabaseRefreshToken",
+    "cloudflareApiToken",
     "geminiApiKey",
     "telegramBotToken",
     "syncToken",
